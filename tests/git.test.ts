@@ -7,11 +7,12 @@ import { describe, it } from "node:test";
 import { GitStatusMonitor } from "../extensions/statusline/git.ts";
 
 function runGit(cwd: string, ...args: string[]): string {
-	return execFileSync("git", args, {
+	return execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", ...args], {
 		cwd,
 		encoding: "utf8",
 		env: {
 			...process.env,
+			GIT_CONFIG_GLOBAL: "/dev/null",
 			GIT_AUTHOR_NAME: "Test",
 			GIT_AUTHOR_EMAIL: "test@example.com",
 			GIT_COMMITTER_NAME: "Test",

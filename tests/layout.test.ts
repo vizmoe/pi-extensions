@@ -80,7 +80,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 				usingCredits: true,
 			},
 		],
-		balance: "39k credits",
+		balance: "39k",
 		resetCards: 2,
 		resetCardExpiresAtMs: NOW + (7 * 24 + 1) * 3_600_000,
 		updatedAtMs: NOW,
@@ -178,12 +178,13 @@ describe("responsive multi-line statusline layout", () => {
 		const idxLastRound = line1.indexOf("$0.287");
 		const idxQuota = line1.indexOf("12%");
 		assert.ok(idxContext < idxLastRound && idxLastRound < idxQuota, "Billing + speed should sit in Line 1 center");
-		// Line 1 Right: quota + fractional block bar + reset + credits + banked reset expiration
+		// Line 1 Right: quota + fractional block bar + reset + credits + banked reset bank icon & expiration
 		assert.match(line1, /[▏▎▍▌▋▊▉█]░+/);
 		assert.match(line1, /12%/);
 		assert.match(line1, /4d13h/);
-		assert.match(line1, /39k credits/);
-		assert.match(line1, /\uF0E2 2 \(7d1h\)/);
+		assert.match(line1, /\uF0D6 39k\b/);
+		assert.doesNotMatch(line1, /credits/i);
+		assert.match(line1, /\uF19C 2 \(7d1h\)/);
 
 		// Line 2: dir · git <---> subagents
 		assert.match(line2, /\uF07C/); // folder icon
@@ -262,9 +263,9 @@ describe("responsive multi-line statusline layout", () => {
 		const blueLine = renderWithExpiry(8 * D);
 		const amberLine = renderWithExpiry(5 * D);
 		const redLine = renderWithExpiry(24 * H);
-		assert.ok(blueLine.includes(paintTone(DARK_THEME, "mdLink", "\uF0E2 2 (8d)")));
-		assert.ok(amberLine.includes(paintTone(DARK_THEME, "amber", "\uF0E2 2 (5d)")));
-		assert.ok(redLine.includes(paintTone(DARK_THEME, "error", "\uF0E2 2 (1d)")));
+		assert.ok(blueLine.includes(paintTone(DARK_THEME, "mdLink", "\uF19C 2 (8d)")));
+		assert.ok(amberLine.includes(paintTone(DARK_THEME, "amber", "\uF19C 2 (5d)")));
+		assert.ok(redLine.includes(paintTone(DARK_THEME, "error", "\uF19C 2 (1d)")));
 
 		// Other semantic text tones
 		assert.equal(outputRateTone(80), "success");
@@ -291,7 +292,9 @@ describe("responsive multi-line statusline layout", () => {
 		assert.equal(balanceTone("$8.00"), "amber");
 		assert.equal(balanceTone("$25.00"), "success");
 		assert.equal(balanceTone("¥174.96"), "success");
-		assert.equal(balanceTone("39k credits"), "text");
+		assert.equal(balanceTone("39k"), "text");
+		assert.equal(balanceTone("800"), "amber");
+		assert.equal(balanceTone("80"), "error");
 
 		assert.equal(subagentElapsedTone(NOW - 30_000, NOW), "dim");
 		assert.equal(subagentElapsedTone(NOW - 120_000, NOW), "muted");

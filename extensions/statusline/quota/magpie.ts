@@ -111,12 +111,12 @@ export function formatMagpieBalance(raw: string | undefined): string | undefined
 	const trimmed = raw.trim();
 	if (!trimmed) return undefined;
 
-	// Compact large credit numbers: "39322.77 credits" -> "39k credits"
+	// Compact credit numbers without English suffix: "39322.77 credits" -> "39k"
 	const creditsMatch = /^([\d,]+(?:\.\d+)?)\s*credits?$/i.exec(trimmed);
 	if (creditsMatch?.[1]) {
 		const num = Number(creditsMatch[1].replace(/,/g, ""));
 		if (Number.isFinite(num)) {
-			return `${formatCompactNumber(num)} credits`;
+			return formatCompactNumber(num);
 		}
 	}
 	return trimmed;

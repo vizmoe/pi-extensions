@@ -22,7 +22,7 @@ export const ICONS = {
 	clock: "\uF017", // nf-fa-clock_o
 	balance: "\uF0D6", // nf-fa-money
 	route: "\uF074", // nf-fa-random
-	resetCard: "\uF0E2", // nf-fa-undo
+	resetCard: "\uF19C", // nf-fa-bank
 	speed: "\uF0E7", // nf-fa-bolt
 	lastRound: "\uF1DA", // nf-fa-history
 	tokenIn: "\uF431", // nf-oct-arrow_up
@@ -216,7 +216,7 @@ export function balanceTone(rawBalance: string | undefined): SemanticTone {
 		if (Number.isFinite(n)) return n <= 2 ? "error" : n <= 10 ? "amber" : "success";
 	}
 
-	const cr = /^([\d.]+)\s*([kKmM]?)\s*credits?$/i.exec(trimmed);
+	const cr = /^([\d.]+)\s*([kKmM]?)(?:\s*credits?)?$/i.exec(trimmed);
 	if (cr?.[1]) {
 		const mult = cr[2]?.toLowerCase() === "m" ? 1_000_000 : cr[2]?.toLowerCase() === "k" ? 1_000 : 1;
 		const n = Number(cr[1]) * mult;

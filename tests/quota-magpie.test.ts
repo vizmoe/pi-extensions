@@ -80,7 +80,7 @@ describe("Magpie native quota provider", () => {
 		assert.equal(snap.windows[0]!.remainingPercent, 12);
 		assert.equal(snap.windows[0]!.usedPercent, 88);
 		assert.equal(snap.windows[0]!.resetsAtMs, Date.parse("2026-12-10T07:38:49Z"));
-		assert.equal(snap.balance, "39k credits");
+		assert.equal(snap.balance, "39k");
 		assert.equal(snap.resetCards, 2);
 		assert.equal(snap.resetCardExpiresAtMs, Date.parse("2026-12-12T22:57:46Z"));
 		assert.equal(snap.viaLastServed, undefined);

@@ -195,7 +195,7 @@ export function parseCodexQuota(payload: unknown, nowMs: number): QuotaSnapshot 
 
 	const credits = asObj(root.credits);
 	const creditBal = asNum(credits?.balance);
-	const balance = creditBal !== undefined ? `${formatCompactNumber(creditBal)} credits` : undefined;
+	const balance = creditBal !== undefined ? formatCompactNumber(creditBal) : undefined;
 	const resetCreditsObj = asObj(root.rate_limit_reset_credits);
 	const resetCards = asNum(resetCreditsObj?.available_count);
 	let resetCardExpiresAtMs: number | undefined;
@@ -668,7 +668,7 @@ export function parseBasetenUsage(payload: unknown, nowMs: number): QuotaSnapsho
 		providerId: "baseten",
 		providerLabel: "baseten",
 		windows: [],
-		balance: `${formatCompactNumber(used)} cr/30d`,
+		balance: `${formatCompactNumber(used)}/30d`,
 		updatedAtMs: nowMs,
 	};
 }
