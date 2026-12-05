@@ -34,7 +34,8 @@ import {
 	thinkingIcon,
 	thinkingThemeColor,
 } from "./icons.ts";
-import type { QuotaSnapshot, QuotaWindow, StatuslineConfig, StatusSnapshot } from "./types.ts";
+import { isActiveSubagentState } from "./subagents.ts";
+import type { QuotaSnapshot, QuotaWindow, StatuslineConfig, StatusSnapshot, SubagentTaskItem } from "./types.ts";
 
 type DetailTier = "full" | "compact" | "minimal";
 type RowZone = "left" | "center" | "right";
@@ -531,7 +532,19 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 	};
 }
 
-function buildSubagentSegment(
+function formatCompactSubagentAction(item: SubagentTaskItem): string | undefined {
+	if (item.state === "attention" && item.statusNote) return item.statusNote;
+	if (item.progressText) return item.progressText.length > 26 ? `${item.progressText.slice(0, 23)}...` : item.progressText;
+	if (item.currentTool) {
+		const raw = item.currentToolArgs ? `${item.currentTool} ${item.currentToolArgs}` : item.currentTool;
+		return raw.length > 24 ? `${raw.slice(0, 21)}...` : raw;
+	}
+	if (item.task) return item.task.length > 24 ? `${item.task.slice(0, 21)}...` : item.task;
+	return undefined;
+}
+
+/** Compact inline summary used ONLY in 1-line `compact` layout mode. */
+function buildSubagentInlineSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["subagents"],
@@ -539,6 +552,9 @@ function buildSubagentSegment(
 ): RenderedSegment | undefined {
 	if (!cfg.enabled) return undefined;
 	const s = snap.subagents;
+	if (s.items.length === 0) return undefined;
+
+	const top = s.items[0]!;
 	const subGap = iconGap(ICONS.subagent);
 
 	if (s.activeCount > 0) {
@@ -547,19 +563,11 @@ function buildSubagentSegment(
 		const icon = paintTone(theme, iconTone, ICONS.subagent);
 		const countStr = paintTone(theme, iconTone, `${s.activeCount}`);
 		const warnBadge = attention ? ` ${theme.fg("error", ICONS.warning)}` : "";
-		const elapsed =
-			s.oldestStartedAtMs !== undefined
-				? ` ${paintTone(theme, subagentElapsedTone(s.oldestStartedAtMs, snap.nowMs), iconLabel(ICONS.clock, formatElapsed(s.oldestStartedAtMs, snap.nowMs)))}`
-				: "";
-
-		const namesFull =
-			s.activeNames.length > 0
-				? ` ${theme.fg("muted", `(${s.activeNames.slice(0, 3).join(", ")}${s.activeNames.length > 3 ? ",…" : ""})`)}`
-				: "";
-		const namesCompact =
-			s.activeNames.length > 0
-				? ` ${theme.fg("muted", `(${s.activeNames[0]}${s.activeNames.length > 1 ? ",…" : ""})`)}`
-				: "";
+		const action = formatCompactSubagentAction(top);
+		const topName = top.label && top.label.toLowerCase() !== top.agent.toLowerCase() ? top.label : top.agent;
+		const detail = action
+			? ` ${theme.fg("muted", `${topName}:`)} ${theme.fg("dim", action)}`
+			: ` ${theme.fg("muted", topName)}`;
 
 		return {
 			id: "subagents",
@@ -567,31 +575,212 @@ function buildSubagentSegment(
 			zone,
 			droppable: false,
 			variants: {
-				full: `${icon}${subGap}${countStr} ${theme.fg("muted", "active")}${namesFull}${elapsed}${warnBadge}`,
-				compact: `${icon}${subGap}${countStr}${namesCompact}${elapsed}${warnBadge}`,
+				full: `${icon}${subGap}${countStr}${detail}${warnBadge}`,
+				compact: `${icon}${subGap}${countStr} ${theme.fg("muted", topName)}${warnBadge}`,
 				minimal: `${icon}${subGap}${countStr}${warnBadge}`,
 			},
 		};
 	}
 
-	if (!cfg.showCompleted || s.completedCount <= 0) return undefined;
-
-	const icon = theme.fg("dim", ICONS.subagent);
-	const doneIcon = theme.fg("success", ICONS.clean);
-	const doneGap = iconGap(ICONS.clean);
-	const costPart = s.completedCost > 0 ? ` (${formatCost(s.completedCost)})` : "";
-
+	// Recently completed item retained for 30s
+	const doneTone = top.state === "failed" ? "error" : top.state === "stopped" ? "dim" : "success";
+	const badge = top.state === "completed" ? ICONS.clean : ICONS.failed;
+	const topName = top.label ?? top.agent;
 	return {
 		id: "subagents",
 		priority: 8,
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon}${subGap}${doneIcon}${doneGap}${theme.fg("dim", `${s.completedCount}${costPart}`)}`,
-			compact: `${icon}${subGap}${doneIcon}${doneGap}${theme.fg("dim", `${s.completedCount}`)}`,
-			minimal: `${icon}${subGap}${theme.fg("dim", `${s.completedCount}`)}`,
+			full: `${theme.fg(doneTone, ICONS.subagent)}${subGap}${theme.fg(doneTone, badge)}${iconGap(badge)}${theme.fg("muted", topName)}`,
+			compact: `${theme.fg(doneTone, ICONS.subagent)}${subGap}${theme.fg(doneTone, badge)}${iconGap(badge)}${theme.fg("dim", String(s.items.length))}`,
+			minimal: `${theme.fg(doneTone, ICONS.subagent)}${subGap}${theme.fg("dim", String(s.items.length))}`,
 		},
 	};
+}
+
+function truncatePlainAscii(text: string, maxChars: number): string {
+	if (maxChars <= 0) return "";
+	if (text.length <= maxChars) return text;
+	if (maxChars <= 3) return text.slice(0, maxChars);
+	return `${text.slice(0, maxChars - 3)}...`;
+}
+
+function renderSubagentTaskRow(
+	theme: Theme,
+	item: SubagentTaskItem,
+	nowMs: number,
+	totalWidth: number,
+	overflowCount: number,
+): string {
+	if (totalWidth <= 0) return "";
+	const outerPad = totalWidth >= 40 ? 1 : 0;
+	const innerWidth = totalWidth - outerPad * 2;
+	if (innerWidth <= 0) return "";
+
+	const active = isActiveSubagentState(item.state);
+	const sep = renderSep(theme);
+	const sepW = visibleWidth(sep);
+
+	// 1. Right-pinned duration (+ overflow count on last visible row)
+	const endRefMs = active ? nowMs : (item.endedAtMs ?? nowMs);
+	const elapsedText = formatElapsed(item.startedAtMs, endRefMs);
+	const elapsedTone = active ? subagentElapsedTone(item.startedAtMs, nowMs) : "dim";
+	const clockPart = paintTone(theme, elapsedTone, iconLabel(ICONS.clock, elapsedText));
+	const overflowPart = overflowCount > 0 ? `${sep}${theme.fg("accent", `+${overflowCount}`)}` : "";
+	const rightStr = `${clockPart}${overflowPart}`;
+	const rightW = visibleWidth(rightStr);
+
+	// 2. Lead icon + state badge + identity
+	const leadTone =
+		item.state === "attention" || item.state === "failed"
+			? "error"
+			: item.state === "paused"
+				? "amber"
+				: item.state === "completed"
+					? "success"
+					: item.state === "queued" || item.state === "stopped"
+						? "dim"
+						: "accent";
+
+	let statePrefix = "";
+	if (item.state === "completed") {
+		statePrefix = `${theme.fg("success", ICONS.clean)}${iconGap(ICONS.clean)}`;
+	} else if (item.state === "failed") {
+		statePrefix = `${theme.fg("error", ICONS.failed)}${iconGap(ICONS.failed)}`;
+	} else if (item.state === "stopped") {
+		statePrefix = `${theme.fg("dim", ICONS.failed)}${iconGap(ICONS.failed)}`;
+	} else if (item.state === "queued") {
+		statePrefix = `${theme.fg("dim", ICONS.queued)}${iconGap(ICONS.queued)}`;
+	} else if (item.state === "paused") {
+		statePrefix = `${paintTone(theme, "amber", ICONS.paused)}${iconGap(ICONS.paused)}`;
+	} else if (item.state === "attention") {
+		statePrefix = `${theme.fg("error", ICONS.warning)}${iconGap(ICONS.warning)}`;
+	}
+
+	const nameTone = active
+		? item.state === "attention"
+			? "error"
+			: item.state === "paused"
+				? "amber"
+				: item.state === "queued"
+					? "muted"
+					: "text"
+		: item.state === "failed"
+			? "error"
+			: "muted";
+
+	let identityText: string;
+	if (item.label && item.label.toLowerCase() !== item.agent.toLowerCase()) {
+		if (item.label.toLowerCase().includes(item.agent.toLowerCase())) {
+			identityText = paintTone(theme, nameTone, item.label);
+		} else {
+			identityText = `${paintTone(theme, nameTone, item.agent)} ${theme.fg("muted", `(${item.label})`)}`;
+		}
+	} else {
+		identityText = paintTone(theme, nameTone, item.agent);
+	}
+	if (item.phase) {
+		identityText += ` ${theme.fg("dim", `[${item.phase}]`)}`;
+	}
+	if (item.stepIndex !== undefined && item.stepTotal !== undefined && item.stepTotal > 1) {
+		identityText += ` ${theme.fg("dim", `(${item.stepIndex}/${item.stepTotal})`)}`;
+	}
+
+	const headStr = `${paintTone(theme, leadTone, ICONS.subagent)}${iconGap(ICONS.subagent)}${statePrefix}${identityText}`;
+	const headW = visibleWidth(headStr);
+
+	// 3. Live action / progress / alert text
+	let actionStr = "";
+	if ((item.state === "attention" || item.state === "failed") && item.statusNote) {
+		actionStr = theme.fg("error", item.statusNote);
+	} else if (active) {
+		const parts: string[] = [];
+		if (item.progressText) {
+			parts.push(
+				`${theme.fg("syntaxVariable", ICONS.progress)}${iconGap(ICONS.progress)}${theme.fg("syntaxVariable", truncatePlainAscii(item.progressText, 56))}`,
+			);
+		}
+		if (item.currentTool) {
+			const argsPart = item.currentToolArgs ? ` ${theme.fg("muted", item.currentToolArgs)}` : "";
+			parts.push(`${theme.fg("mdLink", ICONS.tool)}${iconGap(ICONS.tool)}${theme.fg("mdLink", item.currentTool)}${argsPart}`);
+		}
+		if (parts.length === 2) {
+			// Show both progress + active tool when wide enough; otherwise prefer human progress update
+			const combined = `${parts[0]!}${sep}${parts[1]!}`;
+			actionStr = innerWidth >= 120 ? combined : parts[0]!;
+		} else if (parts.length === 1) {
+			actionStr = parts[0]!;
+		} else if (item.state === "queued") {
+			actionStr = theme.fg("dim", "queued");
+		} else if (item.state === "paused") {
+			actionStr = paintTone(theme, "amber", "paused");
+		}
+	}
+
+	// 4. Allocate remaining horizontal budget between task description and live action
+	const leftMaxW = Math.max(0, innerWidth - rightW - MIN_ZONE_GAP);
+	let leftStr = headStr;
+
+	if (leftMaxW > headW) {
+		const actionW = actionStr ? visibleWidth(actionStr) : 0;
+		const hasTask = Boolean(item.task);
+		const taskTone = active ? "text" : "muted";
+
+		if (hasTask && actionStr) {
+			const roomForTask = leftMaxW - headW - sepW - actionW - sepW;
+			if (roomForTask >= 14) {
+				const taskFit = truncateToWidth(theme.fg(taskTone, item.task!), roomForTask, "...");
+				leftStr = `${headStr}${sep}${taskFit}${sep}${actionStr}`;
+			} else if (leftMaxW - headW - sepW >= 10) {
+				// Prioritize live progress/tool action when squeezed
+				const actFit = truncateToWidth(actionStr, leftMaxW - headW - sepW, "...");
+				leftStr = `${headStr}${sep}${actFit}`;
+			}
+		} else if (hasTask) {
+			const roomForTask = leftMaxW - headW - sepW;
+			if (roomForTask >= 8) {
+				const taskFit = truncateToWidth(theme.fg(taskTone, item.task!), roomForTask, "...");
+				leftStr = `${headStr}${sep}${taskFit}`;
+			}
+		} else if (actionStr) {
+			const roomForAct = leftMaxW - headW - sepW;
+			if (roomForAct >= 8) {
+				const actFit = truncateToWidth(actionStr, roomForAct, "...");
+				leftStr = `${headStr}${sep}${actFit}`;
+			}
+		}
+	}
+
+	const finalLeft = visibleWidth(leftStr) > leftMaxW ? truncateToWidth(leftStr, Math.max(1, leftMaxW), "...") : leftStr;
+	const finalLeftW = visibleWidth(finalLeft);
+	const minGap = MIN_ZONE_GAP + (endsWithWideIcon(finalLeft) ? 1 : 0);
+	const gap = Math.max(1, innerWidth - finalLeftW - rightW);
+
+	const innerLine =
+		finalLeftW + minGap + rightW <= innerWidth
+			? `${finalLeft}${" ".repeat(gap)}${rightStr}`
+			: finalLeftW + 1 + rightW <= innerWidth
+				? `${finalLeft}${" ".repeat(gap)}${rightStr}`
+				: truncateToWidth(`${finalLeft} ${rightStr}`, innerWidth, "...");
+
+	const padded = outerPad > 0 ? `${" ".repeat(outerPad)}${innerLine}` : innerLine;
+	return truncateToWidth(padded, totalWidth, "...");
+}
+
+function renderSubagentTaskRows(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["subagents"],
+	width: number,
+): string[] {
+	if (!cfg.enabled || snap.subagents.items.length === 0) return [];
+	const cap = Math.max(1, cfg.maxVisible);
+	const visible = snap.subagents.items.slice(0, cap);
+	const overflow = Math.max(0, snap.subagents.items.length - visible.length);
+	return visible.map((item, idx) =>
+		renderSubagentTaskRow(theme, item, snap.nowMs, width, idx === visible.length - 1 ? overflow : 0),
+	);
 }
 
 function buildExtensionStatusesSegment(
@@ -826,36 +1015,36 @@ export function renderStatusline(
 	const context = buildContextSegment(theme, snap, config.context);
 	const cwd = buildCwdSegment(theme, snap, config.showCwd);
 	const git = buildGitSegment(theme, snap, config.git);
-	const subagents = buildSubagentSegment(theme, snap, config.subagents, "right");
 	const extensions = buildExtensionStatusesSegment(theme, snap, config.showExtensionStatuses);
 
 	const rows: RenderedSegment[][] = [];
 
 	if (effectiveMaxLines <= 1) {
-		// Single-line compact mode
+		// Single-line compact mode: inline compact subagent summary on the same line
 		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
+		const subagentsInline = buildSubagentInlineSegment(theme, snap, config.subagents, "right");
 		rows.push(
-			[model, thinking, context, lastRound, sessionTotal, tps, quota, git, subagents, cwd, extensions].filter(
+			[model, thinking, context, lastRound, sessionTotal, tps, quota, git, subagentsInline, cwd, extensions].filter(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);
 	} else if (config.layout === "detailed" || (config.layout === "auto" && effectiveMaxLines >= 3 && width < 78)) {
-		// 3-line mode
+		// 3-line base mode + dynamic subagent task rows below
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "left");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "left");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
 
 		rows.push([model, thinking, context, quota].filter((s): s is RenderedSegment => s !== undefined));
-		rows.push([lastRound, sessionTotal, tps, subagents].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([lastRound, sessionTotal, tps].filter((s): s is RenderedSegment => s !== undefined));
 		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	} else {
-		// Balanced 2-line mode (default):
+		// Balanced 2-line base mode (default) + dynamic subagent task rows below (0 when idle, 1..maxVisible when active)
 		// Line 1: [Left] Model · Thinking · Context   [Center] Last Round · Session Total · tok/s   [Right] Quota
-		// Line 2: [Left] Dir · Git                    [Right] Subagents · Extensions
+		// Line 2: [Left] Dir · Git                    [Right] Extensions
 		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
@@ -866,7 +1055,7 @@ export function renderStatusline(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);
-		rows.push([cwd, git, subagents, extensions].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	}
 
 	const rendered: string[] = [];
@@ -876,5 +1065,10 @@ export function renderStatusline(
 		if (line.length > 0) rendered.push(line);
 	}
 
-	return rendered.slice(0, effectiveMaxLines);
+	const baseLines = rendered.slice(0, effectiveMaxLines);
+	if (effectiveMaxLines <= 1) return baseLines;
+
+	// Append dynamic per-task subagent rows (0 when idle, capped at config.subagents.maxVisible)
+	const subagentRows = renderSubagentTaskRows(theme, snap, config.subagents, width);
+	return [...baseLines, ...subagentRows];
 }

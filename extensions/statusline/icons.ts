@@ -46,6 +46,11 @@ export const ICONS = {
 	ahead: "\uF062", // nf-fa-arrow_up
 	behind: "\uF063", // nf-fa-arrow_down
 	subagent: "\uEE0D", // nf-fa-robot
+	tool: "\uF0AD", // nf-fa-wrench
+	progress: "\uF075", // nf-fa-comment
+	queued: "\uF252", // nf-fa-hourglass_half
+	paused: "\uF04C", // nf-fa-pause
+	failed: "\uF00D", // nf-fa-times
 	warning: "\uF071", // nf-fa-warning
 	plugin: "\uF12E", // nf-fa-puzzle_piece
 	sep: "·",
@@ -93,6 +98,8 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.staged,
 	ICONS.unstaged,
 	ICONS.subagent,
+	ICONS.tool,
+	ICONS.progress,
 	ICONS.warning,
 	ICONS.plugin,
 ]);

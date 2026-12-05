@@ -45,7 +45,8 @@ export interface StatuslineConfig {
 	};
 	subagents: {
 		enabled: boolean;
-		showCompleted: boolean;
+		maxVisible: number;
+		retainCompletedSec: number;
 	};
 }
 
@@ -149,23 +150,34 @@ export interface GitStatusSnapshot {
 	hasUpstream: boolean;
 }
 
-export interface ActiveSubagentRun {
+export type SubagentTaskState = "running" | "queued" | "attention" | "paused" | "completed" | "failed" | "stopped";
+
+export interface SubagentTaskItem {
 	id: string;
-	agents: string[];
-	coordinator?: boolean;
-	taskLabel?: string;
+	agent: string;
+	label?: string;
+	phase?: string;
+	stepIndex?: number;
+	stepTotal?: number;
+	task?: string;
+	progressText?: string;
+	progressUpdatedAtMs?: number;
+	currentTool?: string;
+	currentToolArgs?: string;
+	currentToolStartedAtMs?: number;
+	state: SubagentTaskState;
+	statusNote?: string;
 	startedAtMs: number;
-	needsAttention: boolean;
-	source: "events" | "tool" | "slash";
+	endedAtMs?: number;
+	expiresAtMs?: number;
+	source: "events" | "rpc" | "status_file" | "tool" | "slash";
 }
 
 export interface SubagentSnapshot {
 	activeCount: number;
-	activeNames: string[];
 	attentionCount: number;
-	oldestStartedAtMs?: number;
-	completedCount: number;
-	completedCost: number;
+	items: SubagentTaskItem[];
+	nextExpiryAtMs?: number;
 }
 
 export interface ModelSnapshot {

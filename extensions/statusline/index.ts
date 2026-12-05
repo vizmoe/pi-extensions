@@ -40,6 +40,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let gitMonitor: GitStatusMonitor | undefined;
 	let quotaManager: QuotaManager | undefined;
 	let subagentTimer: ReturnType<typeof setInterval> | undefined;
+	let subagentExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	let countdownTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const bumpAndRender = () => {
@@ -47,25 +48,56 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		activeTui?.requestRender();
 	};
 
-	const subagents = new SubagentTracker(() => {
-		syncSubagentTicker();
-		bumpAndRender();
-	});
+	const subagents = new SubagentTracker(
+		() => {
+			syncSubagentTicker();
+			bumpAndRender();
+		},
+		() => config.subagents.retainCompletedSec * 1000,
+	);
+
+	function clearSubagentExpiryTimer(): void {
+		if (subagentExpiryTimer) {
+			clearTimeout(subagentExpiryTimer);
+			subagentExpiryTimer = undefined;
+		}
+	}
 
 	function syncSubagentTicker(): void {
-		if (subagents.hasActiveRuns() && enabled && activeCtx?.mode === "tui") {
+		if (!enabled || activeCtx?.mode !== "tui") {
+			clearSubagentTicker();
+			clearSubagentExpiryTimer();
+			return;
+		}
+		if (subagents.hasActiveRuns()) {
+			clearSubagentExpiryTimer();
 			if (!subagentTimer) {
 				subagentTimer = setInterval(() => {
 					if (!subagents.hasActiveRuns()) {
 						clearSubagentTicker();
+						syncSubagentTicker();
+						bumpAndRender();
 						return;
 					}
 					bumpAndRender();
 				}, 1_000);
 				subagentTimer.unref?.();
 			}
-		} else {
-			clearSubagentTicker();
+			return;
+		}
+
+		clearSubagentTicker();
+		clearSubagentExpiryTimer();
+		const snap = subagents.getSnapshot(Date.now());
+		if (snap.nextExpiryAtMs !== undefined) {
+			const delayMs = Math.max(50, snap.nextExpiryAtMs - Date.now() + 50);
+			subagentExpiryTimer = setTimeout(() => {
+				subagentExpiryTimer = undefined;
+				subagents.pruneExpired(Date.now());
+				syncSubagentTicker();
+				bumpAndRender();
+			}, delayMs);
+			subagentExpiryTimer.unref?.();
 		}
 	}
 
@@ -115,6 +147,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	function teardownRuntime(): void {
 		clearSubagentTicker();
+		clearSubagentExpiryTimer();
 		clearCountdownTimer();
 		gitMonitor?.dispose();
 		gitMonitor = undefined;
@@ -208,7 +241,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					lastRound: usage.lastRound,
 					sessionTotal: usage.sessionTotal,
 					git: effectiveGit,
-					subagents: subagents.getSnapshot(usage.sessionTotal.subagentRuns, usage.sessionTotal.subagentCost),
+					subagents: subagents.getSnapshot(nowMs),
 					extensionStatuses: filterExtensionStatuses(footerData.getExtensionStatuses()),
 				};
 			};
@@ -383,8 +416,12 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		subagents.onToolStart(event.toolCallId, event.toolName, event.args);
 	});
 
+	pi.on("tool_execution_update", (event) => {
+		subagents.onToolUpdate(event.toolCallId, event.toolName, event.args, event.partialResult);
+	});
+
 	pi.on("tool_execution_end", (event) => {
-		subagents.onToolEnd(event.toolCallId, event.isError);
+		subagents.onToolEnd(event.toolCallId, event.toolName, event.result, event.isError);
 		if (FILE_MUTATING_TOOLS.has(event.toolName)) {
 			gitMonitor?.scheduleRefresh(350);
 		}
@@ -499,8 +536,10 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					? `${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`
 					: "not a git repo";
 				const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
+				const sub = subagents.getSnapshot(Date.now());
+				const subSummary = sub.items.length > 0 ? ` | Subagents: ${sub.activeCount} active (${sub.items.length} shown)` : "";
 				ctx.ui.notify(
-					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps} | Total: ${formatCost(u.sessionTotal.cost)}`,
+					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps} | Total: ${formatCost(u.sessionTotal.cost)}${subSummary}`,
 					"info",
 				);
 				return;

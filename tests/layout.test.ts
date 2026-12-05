@@ -132,11 +132,30 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 	},
 	subagents: {
 		activeCount: 2,
-		activeNames: ["explorer", "reviewer"],
 		attentionCount: 0,
-		oldestStartedAtMs: NOW - 14_000,
-		completedCount: 2,
-		completedCost: 0.14,
+		items: [
+			{
+				id: "run-1",
+				agent: "scout",
+				label: "review-auth",
+				task: "Audit OAuth token refresh and session boundaries",
+				currentTool: "read",
+				currentToolArgs: "src/auth.ts",
+				state: "running",
+				startedAtMs: NOW - 18_000,
+				source: "events",
+			},
+			{
+				id: "run-2",
+				agent: "reviewer",
+				phase: "audit",
+				task: "Check worktree concurrency and watcher races",
+				progressText: "Found 2 lock ordering issues",
+				state: "running",
+				startedAtMs: NOW - 42_000,
+				source: "events",
+			},
+		],
 	},
 	extensionStatuses: [],
 };
@@ -152,9 +171,13 @@ describe("responsive multi-line statusline layout", () => {
 				layout: mode,
 				maxLines: mode === "compact" ? 1 : mode === "detailed" ? 3 : 2,
 			};
+			const maxAllowed =
+				mode === "compact"
+					? 1
+					: cfg.maxLines + Math.min(cfg.subagents.maxVisible, RICH_SNAPSHOT.subagents.items.length);
 			for (const w of widths) {
 				const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, cfg, w);
-				assert.ok(lines.length >= 1 && lines.length <= cfg.maxLines, `mode=${mode} width=${w} lines=${lines.length}`);
+				assert.ok(lines.length >= 1 && lines.length <= maxAllowed, `mode=${mode} width=${w} lines=${lines.length}`);
 				for (const line of lines) {
 					const vw = visibleWidth(line);
 					assert.ok(vw <= w, `Overflow at mode=${mode} width=${w}: visibleWidth=${vw} line=${stripVTControlCharacters(line)}`);
@@ -163,15 +186,17 @@ describe("responsive multi-line statusline layout", () => {
 		}
 	});
 
-	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 182 cols", () => {
+	it("displays 3-zone Line 1 (billing + tok/s in center), Line 2 workspace, and dynamic per-task subagent rows below at 182 cols", () => {
 		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 182);
-		assert.equal(lines.length, 2);
+		assert.equal(lines.length, 4); // 2 base lines + 2 active subagent task rows
 		// No abrupt bold ANSI codes anywhere
 		for (const line of lines) {
 			assert.equal(/\x1b\[1m/.test(line), false, "Should not mix bold SGR codes");
 		}
 		const line1 = stripVTControlCharacters(lines[0]!);
 		const line2 = stripVTControlCharacters(lines[1]!);
+		const line3 = stripVTControlCharacters(lines[2]!);
+		const line4 = stripVTControlCharacters(lines[3]!);
 
 		// Line 1 Left: model · thinking · context (text style 473k/500k (94.7%), calibrated wide icon gaps)
 		assert.match(line1, /\uF2DB  codex\/gpt-6\.2-astra/);
@@ -192,19 +217,22 @@ describe("responsive multi-line statusline layout", () => {
 		assert.doesNotMatch(line1, /credits/i);
 		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Line 2: dir · git <---> subagents (wide folder/staged/unstaged/subagent get 2 spaces, narrow branch/untracked/ahead get 1 space)
+		// Line 2: dir · git (cleanly separated from dedicated subagent task rows)
 		assert.match(line2, /\uF07C  ~\/workspace\/pi-extensions/);
 		assert.match(line2, /\uE725 main/);
 		assert.match(line2, /\uF457  2/); // staged icon + 2
 		assert.match(line2, /\uF459  3/); // unstaged icon + 3
 		assert.match(line2, /\uF128 1/); // untracked icon + 1
 		assert.match(line2, /\uF062 1/); // ahead icon + 1
-		assert.match(line2, /\uEE0D  2 active/);
-		assert.match(line2, /explorer, reviewer/);
-		assert.match(line2, /\uF017  14s/);
+
+		// Line 3 & 4: dedicated per-subagent task rows with name, label/phase, task, tool/progress, and elapsed time
+		assert.match(line3, /\uEE0D  scout \(review-auth\) · Audit OAuth token refresh.* \uF0AD  read src\/auth\.ts/);
+		assert.match(line3, /\uF017  18s$/);
+		assert.match(line4, /\uEE0D  reviewer \[audit\] · Check worktree concurrency.* \uF075  Found 2 lock ordering issues/);
+		assert.match(line4, /\uF017  42s$/);
 	});
 
-	it("preserves critical segments and folder icon when squeezed to 52 cols", () => {
+	it("preserves critical segments, folder icon, and per-task subagent actions when squeezed to 52 cols", () => {
 		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 52);
 		const plain = lines.map((l) => stripVTControlCharacters(l)).join("\n");
 
@@ -212,8 +240,96 @@ describe("responsive multi-line statusline layout", () => {
 		assert.match(plain, /94\.7%/);
 		assert.match(plain, /12%/);
 		assert.match(plain, /main/);
-		assert.match(plain, /\b2\b/); // active subagent count preserved
+		assert.match(plain, /scout/); // task row preserved even at 52 cols
 		assert.match(plain, /\uF07C/); // folder icon kept even in narrow view
+	});
+
+	it("caps subagent task rows at maxVisible (3) with +N overflow, stays 2 lines when idle, and renders retained completion badges", () => {
+		// Idle -> strictly 2 lines (0 subagent rows, no idle cost clutter)
+		const idleSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			subagents: { activeCount: 0, attentionCount: 0, items: [] },
+		};
+		assert.equal(renderStatusline(DARK_THEME, idleSnap, DEFAULT_CONFIG, 140).length, 2);
+
+		// 5 tasks -> renders top 3 rows with `+2` on row 3 (index 4)
+		const busySnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			subagents: {
+				activeCount: 3,
+				attentionCount: 1,
+				items: [
+					{
+						id: "a1",
+						agent: "tester",
+						stepIndex: 2,
+						stepTotal: 3,
+						task: "Run integration test suite",
+						state: "attention",
+						statusNote: "bash waiting 2m",
+						startedAtMs: NOW - 134_000,
+						source: "events",
+					},
+					{
+						id: "a2",
+						agent: "scout",
+						label: "review-auth",
+						task: "Audit OAuth boundaries",
+						currentTool: "read",
+						currentToolArgs: "src/auth.ts",
+						state: "running",
+						startedAtMs: NOW - 18_000,
+						source: "events",
+					},
+					{
+						id: "a3",
+						agent: "worker",
+						task: "Refactor config parser",
+						state: "completed",
+						startedAtMs: NOW - 45_000,
+						endedAtMs: NOW - 5_000,
+						expiresAtMs: NOW + 25_000,
+						source: "events",
+					},
+					{
+						id: "a4",
+						agent: "docs",
+						task: "Update README",
+						state: "queued",
+						startedAtMs: NOW - 2_000,
+						source: "events",
+					},
+					{
+						id: "a5",
+						agent: "linter",
+						task: "Check formatting",
+						state: "failed",
+						statusNote: "exit 1",
+						startedAtMs: NOW - 30_000,
+						endedAtMs: NOW - 10_000,
+						expiresAtMs: NOW + 20_000,
+						source: "events",
+					},
+				],
+			},
+		};
+
+		const lines = renderStatusline(DARK_THEME, busySnap, DEFAULT_CONFIG, 160);
+		assert.equal(lines.length, 5); // 2 base + 3 capped task rows
+		const row1 = stripVTControlCharacters(lines[2]!);
+		const row2 = stripVTControlCharacters(lines[3]!);
+		const row3 = stripVTControlCharacters(lines[4]!);
+
+		assert.match(row1, /\uEE0D  \uF071  tester \(2\/3\).*bash waiting 2m/);
+		assert.match(row2, /\uEE0D  scout \(review-auth\).*\uF0AD  read src\/auth\.ts/);
+		assert.match(row3, /\uEE0D  \uF00C  worker · Refactor config parser/);
+		assert.match(row3, /\uF017  40s · \+2$/);
+
+		// Compact 1-line mode keeps strictly 1 row with inline summary
+		const compactLines = renderStatusline(DARK_THEME, busySnap, { ...DEFAULT_CONFIG, layout: "compact", maxLines: 1 }, 140);
+		assert.equal(compactLines.length, 1);
+		assert.ok(visibleWidth(compactLines[0]!) <= 140);
+		assert.match(stripVTControlCharacters(compactLines[0]!), /\uEE0D  3/);
 	});
 
 	it("supports quota used% mode cleanly", () => {
@@ -365,7 +481,7 @@ describe("responsive multi-line statusline layout", () => {
 		const linkedWtSnap: StatusSnapshot = {
 			...RICH_SNAPSHOT,
 			cwd: "/Users/shiro/workspace/.worktrees/pi-extensions/fix-auth",
-			subagents: { activeCount: 0, activeNames: [], attentionCount: 0, completedCount: 0, completedCost: 0 },
+			subagents: { activeCount: 0, attentionCount: 0, items: [] },
 			git: {
 				...RICH_SNAPSHOT.git,
 				repoRoot: "/Users/shiro/workspace/.worktrees/pi-extensions/fix-auth",
@@ -400,7 +516,7 @@ describe("responsive multi-line statusline layout", () => {
 		// Main checkout with active linked worktrees shows count badge in full tier
 		const mainWithWtSnap: StatusSnapshot = {
 			...RICH_SNAPSHOT,
-			subagents: { activeCount: 0, activeNames: [], attentionCount: 0, completedCount: 0, completedCost: 0 },
+			subagents: { activeCount: 0, attentionCount: 0, items: [] },
 			git: {
 				...RICH_SNAPSHOT.git,
 				isWorktree: false,

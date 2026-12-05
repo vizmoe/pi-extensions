@@ -62,7 +62,7 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
     "lastRound": { "enabled": true, "showCache": true },
     "sessionTotal": { "enabled": true, "showTokens": true },
     "git": { "enabled": true, "showAheadBehind": true, "showUntracked": true, "showWorktree": true, "refreshSec": 15 },
-    "subagents": { "enabled": true, "showCompleted": true }
+    "subagents": { "enabled": true, "maxVisible": 3, "retainCompletedSec": 30 }
   }
 }
 ```
