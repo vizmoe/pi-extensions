@@ -40,6 +40,7 @@ export const DEFAULT_CONFIG: StatuslineConfig = {
 		enabled: true,
 		showAheadBehind: true,
 		showUntracked: true,
+		showWorktree: true,
 		refreshSec: 15,
 	},
 	subagents: {
@@ -130,6 +131,7 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 			enabled: asBool(gitObj.enabled, DEFAULT_CONFIG.git.enabled),
 			showAheadBehind: asBool(gitObj.showAheadBehind, DEFAULT_CONFIG.git.showAheadBehind),
 			showUntracked: asBool(gitObj.showUntracked, DEFAULT_CONFIG.git.showUntracked),
+			showWorktree: asBool(gitObj.showWorktree, DEFAULT_CONFIG.git.showWorktree),
 			refreshSec: asInt(gitObj.refreshSec, 3, 120, DEFAULT_CONFIG.git.refreshSec),
 		},
 		subagents: {

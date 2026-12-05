@@ -119,6 +119,9 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		repoRoot: "/Users/shiro/workspace/pi-extensions",
 		branch: "main",
 		detached: false,
+		isWorktree: false,
+		worktreeLocked: false,
+		linkedWorktreeCount: 0,
 		staged: 2,
 		unstaged: 3,
 		untracked: 1,
@@ -356,5 +359,65 @@ describe("responsive multi-line statusline layout", () => {
 		const narrow = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 70)[0]!);
 		assert.ok(visibleWidth(narrow) <= 70);
 		assert.match(narrow, /93%/);
+	});
+
+	it("renders worktree badges for linked worktrees (repo name, count, lock) and main repos with active worktrees", () => {
+		const linkedWtSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			cwd: "/Users/shiro/workspace/.worktrees/pi-extensions/fix-auth",
+			subagents: { activeCount: 0, activeNames: [], attentionCount: 0, completedCount: 0, completedCost: 0 },
+			git: {
+				...RICH_SNAPSHOT.git,
+				repoRoot: "/Users/shiro/workspace/.worktrees/pi-extensions/fix-auth",
+				branch: "fix/auth",
+				isWorktree: true,
+				worktreeName: "fix-auth",
+				mainRepoName: "pi-extensions",
+				worktreeLocked: true,
+				linkedWorktreeCount: 3,
+				staged: 0,
+				unstaged: 2,
+				untracked: 0,
+				ahead: 1,
+			},
+		};
+
+		// Full tier: branch · flags · worktree icon + mainRepoName (count) + lock icon
+		const wideLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, DEFAULT_CONFIG, 140)[1]!);
+		assert.match(wideLine2, /\uE725 fix\/auth/);
+		assert.match(wideLine2, /\uF1BB  pi-extensions \(3\) \uF023/);
+
+		// Compact tier (when git degrades to compact while cwd collapsed to `fix-auth`): still preserves mainRepoName + lock
+		const midLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, DEFAULT_CONFIG, 58)[1]!);
+		assert.ok(visibleWidth(midLine2) <= 58);
+		assert.match(midLine2, /\uF1BB  pi-extensions \uF023/);
+
+		// Minimal tier: preserves worktree icon with zero collision after dirty icon
+		const tinyLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, DEFAULT_CONFIG, 34)[1]!);
+		assert.ok(visibleWidth(tinyLine2) <= 34);
+		assert.match(tinyLine2, /\uF1BB/);
+
+		// Main checkout with active linked worktrees shows count badge in full tier
+		const mainWithWtSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			subagents: { activeCount: 0, activeNames: [], attentionCount: 0, completedCount: 0, completedCost: 0 },
+			git: {
+				...RICH_SNAPSHOT.git,
+				isWorktree: false,
+				worktreeLocked: false,
+				linkedWorktreeCount: 2,
+				staged: 0,
+				unstaged: 0,
+				untracked: 0,
+				ahead: 0,
+			},
+		};
+		const mainLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, mainWithWtSnap, DEFAULT_CONFIG, 120)[1]!);
+		assert.match(mainLine2, /\uE725 main \uF00C  \uF1BB  2/);
+
+		// Can be disabled cleanly via git.showWorktree = false
+		const disabledCfg = { ...DEFAULT_CONFIG, git: { ...DEFAULT_CONFIG.git, showWorktree: false } };
+		const hiddenLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, disabledCfg, 140)[1]!);
+		assert.doesNotMatch(hiddenLine2, /\uF1BB/);
 	});
 });

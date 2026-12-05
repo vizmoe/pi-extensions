@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -148,7 +148,17 @@ describe("pure-TS zero-subprocess GitStatusMonitor", () => {
 			const sWt = await scanOnce(wt);
 			assert.equal(sWt.isRepo, true);
 			assert.equal(sWt.branch, "feat/wt");
+			assert.equal(sWt.isWorktree, true);
+			assert.equal(sWt.worktreeName, "wt");
+			assert.equal(sWt.mainRepoName, "repo");
+			assert.equal(sWt.worktreeLocked, false);
+			assert.equal(sWt.linkedWorktreeCount, 1);
 			assert.equal(sWt.untracked, 1);
+
+			// Main repo sees 1 active linked worktree
+			const sMainWithWt = await scanOnce(repo);
+			assert.equal(sMainWithWt.isWorktree, false);
+			assert.equal(sMainWithWt.linkedWorktreeCount, 1);
 
 			// Create a real merge conflict in the worktree
 			writeFileSync(join(wt, "file.txt"), "worktree edit\n");
@@ -162,6 +172,139 @@ describe("pure-TS zero-subprocess GitStatusMonitor", () => {
 			const sConflict = await scanOnce(wt);
 			assert.equal(sConflict.operation, "merge");
 			assert.equal(sConflict.conflicted, 1);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("handles local-tracking worktree ahead/behind, lock state, pruned worktrees, config.worktree, bare worktrees, and live setCwd", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-sl-wt-"));
+		const mainDir = join(root, "alpha-repo");
+		const wt1 = join(root, "wt-one");
+		const wt2 = join(root, "wt-two");
+		const bareDir = join(root, "bare-proj.git");
+		const bareWt = join(root, "bare-wt");
+		try {
+			// Ensure hermetic global gitignore during test
+			const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+			process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+			try {
+				mkdirSync(mainDir);
+				runGit(mainDir, "init", "-b", "main");
+				writeFileSync(join(mainDir, "run.sh"), "#!/bin/sh\necho hi\n");
+				runGit(mainDir, "add", "run.sh");
+				runGit(mainDir, "commit", "-m", "base");
+
+				// 1. Worktree tracking local branch (`remote = .`, `merge = refs/heads/main`)
+				runGit(mainDir, "worktree", "add", "-b", "feat/local-track", "--track", wt1, "main");
+				writeFileSync(join(wt1, "wt1.txt"), "ahead 1\n");
+				runGit(wt1, "add", "wt1.txt");
+				runGit(wt1, "commit", "-m", "wt1 commit");
+
+				// Advance main by 2 commits -> wt1 should be ahead 1, behind 2
+				writeFileSync(join(mainDir, "m1.txt"), "m1\n");
+				runGit(mainDir, "add", "m1.txt");
+				runGit(mainDir, "commit", "-m", "main +1");
+				writeFileSync(join(mainDir, "m2.txt"), "m2\n");
+				runGit(mainDir, "add", "m2.txt");
+				runGit(mainDir, "commit", "-m", "main +2");
+
+				// 2. Second worktree + lock state + stale/prunable filtering
+				runGit(mainDir, "worktree", "add", "-b", "feat/second", wt2, "main");
+				runGit(mainDir, "worktree", "lock", wt1);
+
+				const sWt1Locked = await scanOnce(wt1);
+				assert.equal(sWt1Locked.isWorktree, true);
+				assert.equal(sWt1Locked.mainRepoName, "alpha-repo");
+				assert.equal(sWt1Locked.worktreeLocked, true);
+				assert.equal(sWt1Locked.linkedWorktreeCount, 2);
+				assert.equal(sWt1Locked.hasUpstream, true);
+				assert.equal(sWt1Locked.ahead, 1);
+				assert.equal(sWt1Locked.behind, 2);
+
+				// Delete wt2 directory without `git worktree prune` -> count should drop to 1
+				rmSync(wt2, { recursive: true, force: true });
+				runGit(mainDir, "worktree", "unlock", wt1);
+				const sWt1After = await scanOnce(wt1);
+				assert.equal(sWt1After.worktreeLocked, false);
+				assert.equal(sWt1After.linkedWorktreeCount, 1);
+
+				// 3. Per-worktree `config.worktree` override (core.fileMode = false only in wt1)
+				runGit(mainDir, "config", "extensions.worktreeConfig", "true");
+				runGit(mainDir, "config", "core.fileMode", "true");
+				runGit(wt1, "config", "--worktree", "core.fileMode", "false");
+				chmodSync(join(wt1, "run.sh"), 0o755);
+				chmodSync(join(mainDir, "run.sh"), 0o755);
+
+				const sWt1FileMode = await scanOnce(wt1);
+				const sMainFileMode = await scanOnce(mainDir);
+				assert.equal(sWt1FileMode.unstaged, 0, "config.worktree core.fileMode=false should ignore chmod in wt1");
+				assert.equal(sMainFileMode.unstaged, 1, "main repo core.fileMode=true should detect chmod");
+
+				// 4. Bare repository worktree strips `.git` suffix cleanly for mainRepoName
+				runGit(root, "clone", "--bare", mainDir, bareDir);
+				runGit(bareDir, "worktree", "add", "-b", "feat/bare", bareWt, "main");
+				const sBareWt = await scanOnce(bareWt);
+				assert.equal(sBareWt.isRepo, true);
+				assert.equal(sBareWt.isWorktree, true);
+				assert.equal(sBareWt.branch, "feat/bare");
+				assert.equal(sBareWt.mainRepoName, "bare-proj");
+				assert.equal(sBareWt.linkedWorktreeCount, 1);
+
+				// 5. Dynamic setCwd switches monitor from main repo to linked worktree seamlessly + live fs.watch updates on slash branch
+				let watchTriggered = false;
+				let resolveWatch: (() => void) | undefined;
+				const watchedBehind3 = new Promise<void>((resolve) => {
+					resolveWatch = resolve;
+				});
+				const monitor = new GitStatusMonitor({
+					cwd: mainDir,
+					showAheadBehind: () => true,
+					showUntracked: () => true,
+					refreshIntervalMs: () => 60_000,
+					onChange: (snap) => {
+						if (snap.isWorktree && snap.behind === 3) {
+							watchTriggered = true;
+							resolveWatch?.();
+						}
+					},
+				});
+				try {
+					monitor.start();
+					const before = await monitor.refresh();
+					assert.equal(before.isWorktree, false);
+					assert.equal(before.branch, "main");
+					monitor.setCwd(wt1);
+					const after = await monitor.refresh();
+					assert.equal(after.isWorktree, true);
+					assert.equal(after.branch, "feat/local-track");
+					assert.equal(after.ahead, 1);
+					assert.equal(after.behind, 2);
+
+					// Commit on `main` from outside wt1 -> recursive refs/ watcher should push wt1 behind 2 -> 3 without polling
+					writeFileSync(join(mainDir, "m3.txt"), "m3\n");
+					runGit(mainDir, "add", "m3.txt");
+					runGit(mainDir, "commit", "-m", "main +3");
+
+					let timer: ReturnType<typeof setTimeout> | undefined;
+					try {
+						await Promise.race([
+							watchedBehind3,
+							new Promise<void>((r) => {
+								timer = setTimeout(r, 2_000);
+							}),
+						]);
+					} finally {
+						if (timer) clearTimeout(timer);
+					}
+					assert.equal(watchTriggered, true, "recursive refs/ watcher should detect external commit on tracked branch");
+				} finally {
+					monitor.dispose();
+				}
+			} finally {
+				if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+				else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+			}
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

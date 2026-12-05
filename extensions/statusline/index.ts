@@ -161,6 +161,8 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				const model = ctx.model;
 				const thinkingLevel = ctx.thinkingLevel ?? pi.getThinkingLevel();
 
+				const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
+				gitMonitor?.setCwd(effectiveCwd);
 				const gitSnap = gitMonitor?.getSnapshot() ?? EMPTY_GIT_SNAPSHOT;
 				// If gitMonitor hasn't resolved yet, fall back to footerData's immediate branch signal
 				const effectiveGit =
@@ -175,7 +177,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 				return {
 					nowMs,
-					cwd: ctx.sessionManager.getCwd() || ctx.cwd,
+					cwd: effectiveCwd,
 					sessionName: ctx.sessionManager.getSessionName(),
 					model: model
 						? {
@@ -353,6 +355,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		usageTracker.invalidate();
 		quotaManager?.notifyTurnSettled();
+		gitMonitor?.setCwd(ctx.sessionManager.getCwd() || ctx.cwd);
 		gitMonitor?.scheduleRefresh(300);
 		bumpAndRender();
 	});
@@ -487,8 +490,13 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				const qSummary = q
 					? `${q.source}:${q.providerLabel} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, Date.now())})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}${q.resetCards ? ` resets=${q.resetCards}${q.resetCardExpiresAtMs ? ` (${formatResetCountdown(q.resetCardExpiresAtMs, Date.now())})` : ""}` : ""}`
 					: "none";
+				const wtNote = g?.isWorktree
+					? ` [wt:${g.mainRepoName ?? g.worktreeName ?? "?"}${g.worktreeLocked ? ", locked" : ""}${g.linkedWorktreeCount > 1 ? `, ${g.linkedWorktreeCount} total` : ""}]`
+					: g && g.linkedWorktreeCount > 0
+						? ` [${g.linkedWorktreeCount} wt]`
+						: "";
 				const gSummary = g?.isRepo
-					? `${g.branch} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`
+					? `${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`
 					: "not a git repo";
 				const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
 				ctx.ui.notify(

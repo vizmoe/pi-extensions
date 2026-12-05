@@ -491,15 +491,42 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 				? ` ${theme.fg("success", ICONS.clean)}`
 				: "";
 
+	let wtFull = "";
+	let wtCompact = "";
+	let wtMinimal = "";
+	if (cfg.showWorktree) {
+		const wtIcon = theme.fg("syntaxVariable", ICONS.worktree);
+		const wtGap = iconGap(ICONS.worktree);
+		const lockIcon = paintTone(theme, "amber", ICONS.lock);
+		if (g.isWorktree) {
+			const countText = g.linkedWorktreeCount > 1 ? theme.fg("dim", `(${g.linkedWorktreeCount})`) : "";
+			if (g.mainRepoName) {
+				const repoText = theme.fg("muted", g.mainRepoName);
+				const countPart = countText ? ` ${countText}` : "";
+				const lockPart = g.worktreeLocked ? ` ${lockIcon}` : "";
+				wtFull = `  ${wtIcon}${wtGap}${repoText}${countPart}${lockPart}`;
+				wtCompact = `  ${wtIcon}${wtGap}${repoText}${lockPart}`;
+			} else {
+				const countPart = countText ? `${wtGap}${countText}` : "";
+				const lockPart = g.worktreeLocked ? `${countText ? " " : wtGap}${lockIcon}` : "";
+				wtFull = `  ${wtIcon}${countPart}${lockPart}`;
+				wtCompact = `  ${wtIcon}${g.worktreeLocked ? `${wtGap}${lockIcon}` : ""}`;
+			}
+			wtMinimal = `${minDirty ? "  " : " "}${wtIcon}`;
+		} else if (g.linkedWorktreeCount > 0) {
+			wtFull = `  ${wtIcon}${wtGap}${theme.fg("muted", String(g.linkedWorktreeCount))}`;
+		}
+	}
+
 	return {
 		id: "git",
 		priority: 3,
 		zone: "left",
 		droppable: true,
 		variants: {
-			full: `${icon}${gap}${branchText}${opBadge}${fullFlags}`,
-			compact: `${icon}${gap}${branchText}${opBadge}${compactSuffix}`,
-			minimal: `${icon}${gap}${branchText}${minDirty}`,
+			full: `${icon}${gap}${branchText}${opBadge}${fullFlags}${wtFull}`,
+			compact: `${icon}${gap}${branchText}${opBadge}${compactSuffix}${wtCompact}`,
+			minimal: `${icon}${gap}${branchText}${minDirty}${wtMinimal}`,
 		},
 	};
 }

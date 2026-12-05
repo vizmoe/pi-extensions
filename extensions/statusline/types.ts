@@ -40,6 +40,7 @@ export interface StatuslineConfig {
 		enabled: boolean;
 		showAheadBehind: boolean;
 		showUntracked: boolean;
+		showWorktree: boolean;
 		refreshSec: number;
 	};
 	subagents: {
@@ -129,6 +130,16 @@ export interface GitStatusSnapshot {
 	branch: string | null;
 	detached: boolean;
 	operation?: GitOperationState;
+	/** True when cwd is inside a linked worktree (`git worktree add`), not the main checkout. */
+	isWorktree: boolean;
+	/** Entry name under `<commonDir>/worktrees/<name>` when `isWorktree` is true. */
+	worktreeName?: string;
+	/** True when `<gitDir>/locked` exists (`git worktree lock`). */
+	worktreeLocked: boolean;
+	/** Basename of the main repository when inside a linked worktree (e.g. `pi-extensions`). */
+	mainRepoName?: string;
+	/** Number of active (non-prunable) linked worktrees attached to this repository. */
+	linkedWorktreeCount: number;
 	staged: number;
 	unstaged: number;
 	untracked: number;

@@ -37,6 +37,8 @@ export const ICONS = {
 	branch: "\uE725", // nf-dev-git_branch
 	detached: "\uF417", // nf-oct-git_commit
 	merge: "\uE727", // nf-dev-git_merge
+	worktree: "\uF1BB", // nf-fa-tree
+	lock: "\uF023", // nf-fa-lock
 	clean: "\uF00C", // nf-fa-check
 	staged: "\uF457", // nf-oct-diff_added
 	unstaged: "\uF459", // nf-oct-diff_modified
@@ -82,6 +84,8 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.folder,
 	ICONS.sessionTag,
 	ICONS.detached,
+	ICONS.worktree,
+	ICONS.lock,
 	ICONS.clean,
 	ICONS.staged,
 	ICONS.unstaged,

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, type FSWatcher, openSync, readdirSync, readFileSync, readSync, statSync, watch } from "node:fs";
 import { lstat, readdir, readFile, readlink, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { inflateSync } from "node:zlib";
 import type { GitOperationState, GitStatusSnapshot } from "./types.ts";
 
@@ -14,6 +15,9 @@ export interface ResolvedGitRepo {
 	repoRoot: string;
 	gitDir: string;
 	commonDir: string;
+	isWorktree: boolean;
+	worktreeName?: string;
+	mainRepoName?: string;
 	oidLength: 20 | 32;
 	fileMode: boolean;
 }
@@ -69,6 +73,9 @@ export const EMPTY_GIT_SNAPSHOT: GitStatusSnapshot = {
 	scanned: false,
 	branch: null,
 	detached: false,
+	isWorktree: false,
+	worktreeLocked: false,
+	linkedWorktreeCount: 0,
 	staged: 0,
 	unstaged: 0,
 	untracked: 0,
@@ -78,9 +85,34 @@ export const EMPTY_GIT_SNAPSHOT: GitStatusSnapshot = {
 	hasUpstream: false,
 };
 
+function deriveMainRepoName(commonDir: string): string | undefined {
+	const base = basename(commonDir);
+	if (base === ".git") return basename(dirname(commonDir)) || undefined;
+	return (base.endsWith(".git") ? base.slice(0, -4) : base) || undefined;
+}
+
+/** Count active (non-prunable) linked worktrees registered under `<commonDir>/worktrees/`. */
+export function countLinkedWorktrees(commonDir: string): number {
+	const worktreesDir = join(commonDir, "worktrees");
+	if (!existsSync(worktreesDir)) return 0;
+	let count = 0;
+	try {
+		for (const entry of readdirSync(worktreesDir, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const entryDir = join(worktreesDir, entry.name);
+			const gitdirPointer = readTextSafe(join(entryDir, "gitdir"))?.trim();
+			if (!gitdirPointer) continue;
+			if (existsSync(resolve(entryDir, gitdirPointer))) count += 1;
+		}
+	} catch {
+		// Ignore unreadable worktrees directory
+	}
+	return count;
+}
+
 /**
  * Resolve git directories by walking up from `cwd`.
- * Supports standard `.git` directories, git worktrees (`.git` file + `commondir`), and submodules.
+ * Supports standard `.git` directories, git worktrees (`.git` file + `commondir`, including bare repos), and submodules.
  */
 export function resolveGitRepo(cwd: string): ResolvedGitRepo | null {
 	let dir = resolve(cwd);
@@ -107,10 +139,20 @@ export function resolveGitRepo(cwd: string): ResolvedGitRepo | null {
 				}
 
 				if (gitDir && commonDir && existsSync(join(gitDir, "HEAD"))) {
-					const configText = readTextSafe(join(commonDir, "config")) ?? "";
-					const oidLength = parseObjectFormat(configText);
-					const fileMode = parseCoreFileMode(configText);
-					return { repoRoot: dir, gitDir, commonDir, oidLength, fileMode };
+					const isWorktree = gitDir !== commonDir && existsSync(join(gitDir, "gitdir"));
+					const configTexts = readRepoConfigTexts(gitDir, commonDir);
+					const oidLength = parseObjectFormat(configTexts);
+					const fileMode = parseCoreFileMode(configTexts);
+					return {
+						repoRoot: dir,
+						gitDir,
+						commonDir,
+						isWorktree,
+						worktreeName: isWorktree ? basename(gitDir) : undefined,
+						mainRepoName: isWorktree ? deriveMainRepoName(commonDir) : undefined,
+						oidLength,
+						fileMode,
+					};
 				}
 			} catch {
 				return null;
@@ -131,49 +173,148 @@ function readTextSafe(filePath: string): string | undefined {
 	}
 }
 
-function parseObjectFormat(configText: string): 20 | 32 {
-	const match = /^\s*objectformat\s*=\s*sha256\b/im.exec(configText);
-	return match ? 32 : 20;
+/**
+ * Read effective repository config layers in Git precedence order:
+ * `<commonDir>/config`, followed by `<gitDir>/config.worktree` when `extensions.worktreeConfig = true`.
+ */
+function readRepoConfigTexts(gitDir: string, commonDir: string): string[] {
+	const texts: string[] = [];
+	const commonConfig = readTextSafe(join(commonDir, "config"));
+	if (commonConfig) texts.push(commonConfig);
+
+	if (gitDir !== commonDir && parseBooleanConfig(texts, "extensions", "worktreeConfig") === true) {
+		const wtConfig = readTextSafe(join(gitDir, "config.worktree"));
+		if (wtConfig) texts.push(wtConfig);
+	}
+	return texts;
 }
 
-function parseCoreFileMode(configText: string): boolean {
-	let inCore = false;
-	for (const rawLine of configText.split(/\r?\n/)) {
-		const line = rawLine.trim();
-		if (line.startsWith("[")) {
-			inCore = /^\[core\]$/i.test(line);
-			continue;
-		}
-		if (!inCore) continue;
-		const match = /^filemode\s*=\s*(true|false)$/i.exec(line);
-		if (match?.[1]) return match[1].toLowerCase() === "true";
+function readGlobalConfigTexts(): string[] | null {
+	const envGlobal = process.env.GIT_CONFIG_GLOBAL;
+	if (envGlobal !== undefined) {
+		if (!envGlobal || envGlobal === "/dev/null") return null;
+		const text = readTextSafe(envGlobal);
+		return text ? [text] : [];
 	}
-	return process.platform !== "win32";
+	const texts: string[] = [];
+	const xdgConfig = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "config");
+	const xdgText = readTextSafe(xdgConfig);
+	if (xdgText) texts.push(xdgText);
+	const homeText = readTextSafe(join(homedir(), ".gitconfig"));
+	if (homeText) texts.push(homeText);
+	return texts;
+}
+
+function expandTildePath(p: string): string {
+	if (p === "~") return homedir();
+	if (p.startsWith("~/")) return join(homedir(), p.slice(2));
+	return p;
+}
+
+function parseBooleanConfig(
+	configTexts: readonly string[],
+	sectionName: string,
+	keyName: string,
+): boolean | undefined {
+	const targetHeader = `[${sectionName.toLowerCase()}]`;
+	const targetKey = keyName.toLowerCase();
+	let result: boolean | undefined;
+
+	for (const configText of configTexts) {
+		let inSection = false;
+		for (const rawLine of configText.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			if (line.startsWith("[")) {
+				inSection = line.toLowerCase() === targetHeader;
+				continue;
+			}
+			if (!inSection || line.startsWith("#") || line.startsWith(";")) continue;
+			const eq = line.indexOf("=");
+			if (eq < 0) continue;
+			if (line.slice(0, eq).trim().toLowerCase() !== targetKey) continue;
+			const val = line.slice(eq + 1).trim().toLowerCase();
+			if (val === "true" || val === "yes" || val === "on" || val === "1") result = true;
+			else if (val === "false" || val === "no" || val === "off" || val === "0") result = false;
+		}
+	}
+	return result;
+}
+
+function parseStringConfig(
+	configTexts: readonly string[],
+	sectionName: string,
+	keyName: string,
+): string | undefined {
+	const targetHeader = `[${sectionName.toLowerCase()}]`;
+	const targetKey = keyName.toLowerCase();
+	let result: string | undefined;
+
+	for (const configText of configTexts) {
+		let inSection = false;
+		for (const rawLine of configText.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			if (line.startsWith("[")) {
+				inSection = line.toLowerCase() === targetHeader;
+				continue;
+			}
+			if (!inSection || line.startsWith("#") || line.startsWith(";")) continue;
+			const eq = line.indexOf("=");
+			if (eq < 0) continue;
+			if (line.slice(0, eq).trim().toLowerCase() !== targetKey) continue;
+			let val = line.slice(eq + 1).trim();
+			if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+				val = val.slice(1, -1);
+			}
+			result = val;
+		}
+	}
+	return result;
+}
+
+function resolveGlobalExcludesPath(repoConfigTexts: readonly string[]): string | undefined {
+	const globalTexts = readGlobalConfigTexts();
+	const combined = globalTexts ? [...globalTexts, ...repoConfigTexts] : [...repoConfigTexts];
+	const configured = parseStringConfig(combined, "core", "excludesFile");
+	if (configured !== undefined) {
+		return configured.length > 0 ? expandTildePath(configured) : undefined;
+	}
+	if (globalTexts === null) return undefined;
+	return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "ignore");
+}
+
+function parseObjectFormat(configTexts: readonly string[]): 20 | 32 {
+	const fmt = parseStringConfig(configTexts, "extensions", "objectformat");
+	return fmt?.toLowerCase() === "sha256" ? 32 : 20;
+}
+
+function parseCoreFileMode(configTexts: readonly string[]): boolean {
+	return parseBooleanConfig(configTexts, "core", "filemode") ?? (process.platform !== "win32");
 }
 
 function parseBranchUpstream(
-	configText: string,
+	configTexts: readonly string[],
 	branch: string,
 ): { remote: string; mergeRef: string } | undefined {
 	const targetHeader = `[branch "${branch}"]`;
-	let inSection = false;
 	let remote: string | undefined;
 	let mergeRef: string | undefined;
 
-	for (const rawLine of configText.split(/\r?\n/)) {
-		const line = rawLine.trim();
-		if (line.startsWith("[")) {
-			if (inSection) break;
-			inSection = line === targetHeader;
-			continue;
+	for (const configText of configTexts) {
+		let inSection = false;
+		for (const rawLine of configText.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			if (line.startsWith("[")) {
+				inSection = line === targetHeader;
+				continue;
+			}
+			if (!inSection || line.startsWith("#") || line.startsWith(";")) continue;
+			const eq = line.indexOf("=");
+			if (eq < 0) continue;
+			const key = line.slice(0, eq).trim().toLowerCase();
+			const value = line.slice(eq + 1).trim();
+			if (key === "remote") remote = value;
+			else if (key === "merge") mergeRef = value;
 		}
-		if (!inSection || line.startsWith("#") || line.startsWith(";")) continue;
-		const eq = line.indexOf("=");
-		if (eq < 0) continue;
-		const key = line.slice(0, eq).trim().toLowerCase();
-		const value = line.slice(eq + 1).trim();
-		if (key === "remote") remote = value;
-		else if (key === "merge") mergeRef = value;
 	}
 
 	if (!remote || !mergeRef) return undefined;
@@ -321,6 +462,7 @@ class GitObjectStore {
 	private readonly objectsDir: string;
 	private readonly oidLength: 20 | 32;
 	private packs: PackIndex[] | undefined;
+	private packsDirMtimeMs = -1;
 
 	constructor(commonDir: string, oidLength: 20 | 32) {
 		this.objectsDir = join(commonDir, "objects");
@@ -329,12 +471,28 @@ class GitObjectStore {
 
 	invalidatePacks(): void {
 		this.packs = undefined;
+		this.packsDirMtimeMs = -1;
 	}
 
 	readObject(oid: string): GitObject | undefined {
 		const loose = this.readLoose(oid);
 		if (loose) return loose;
-		return this.readFromPacks(oid);
+		const packed = this.readFromPacks(oid);
+		if (packed) return packed;
+		if (this.packs !== undefined && this.hasPackDirChanged()) {
+			this.packs = undefined;
+			return this.readFromPacks(oid);
+		}
+		return undefined;
+	}
+
+	private hasPackDirChanged(): boolean {
+		const packDir = join(this.objectsDir, "pack");
+		try {
+			return statSync(packDir).mtimeMs !== this.packsDirMtimeMs;
+		} catch {
+			return this.packsDirMtimeMs !== -1;
+		}
 	}
 
 	private readLoose(oid: string): GitObject | undefined {
@@ -361,9 +519,11 @@ class GitObjectStore {
 		const result: PackIndex[] = [];
 		if (!existsSync(packDir)) {
 			this.packs = result;
+			this.packsDirMtimeMs = -1;
 			return result;
 		}
 		try {
+			this.packsDirMtimeMs = statSync(packDir).mtimeMs;
 			for (const name of readdirSync(packDir)) {
 				if (!name.endsWith(".idx")) continue;
 				const idxPath = join(packDir, name);
@@ -788,10 +948,13 @@ export class GitStatusMonitor {
 	private snapshot: GitStatusSnapshot = EMPTY_GIT_SNAPSHOT;
 
 	private watchers: FSWatcher[] = [];
+	private watchingWorktreesDir = false;
 	private debounceTimer: ReturnType<typeof setTimeout> | undefined;
 	private pollTimer: ReturnType<typeof setInterval> | undefined;
-	private scanning = false;
+	private activeScan: Promise<GitStatusSnapshot> | undefined;
 	private rescanPending = false;
+	private generation = 0;
+	private started = false;
 	private disposed = false;
 
 	private readonly showAheadBehind: () => boolean;
@@ -819,7 +982,9 @@ export class GitStatusMonitor {
 	}
 
 	start(): void {
-		if (this.disposed || !this.repo) return;
+		if (this.disposed) return;
+		this.started = true;
+		if (!this.repo) return;
 		this.setupWatchers();
 		this.setupPollTimer();
 		void this.refresh();
@@ -828,16 +993,27 @@ export class GitStatusMonitor {
 	setCwd(cwd: string): void {
 		if (cwd === this.cwd) return;
 		this.cwd = cwd;
+		this.generation += 1;
 		this.closeWatchers();
+		if (this.debounceTimer) {
+			clearTimeout(this.debounceTimer);
+			this.debounceTimer = undefined;
+		}
 		this.cachedIndex = undefined;
 		this.cachedHeadOid = undefined;
 		this.cachedHeadTree = undefined;
 		this.initRepo(cwd);
 		if (!this.disposed && this.repo) {
-			this.setupWatchers();
-			this.setupPollTimer();
-			void this.refresh();
+			if (this.started) {
+				this.setupWatchers();
+				this.setupPollTimer();
+				void this.refresh();
+			}
 		} else {
+			if (this.pollTimer) {
+				clearInterval(this.pollTimer);
+				this.pollTimer = undefined;
+			}
 			this.updateSnapshot(EMPTY_GIT_SNAPSHOT);
 		}
 	}
@@ -854,24 +1030,38 @@ export class GitStatusMonitor {
 
 	async refresh(): Promise<GitStatusSnapshot> {
 		if (this.disposed || !this.repo) return this.snapshot;
-		if (this.scanning) {
+		if (this.activeScan) {
 			this.rescanPending = true;
-			return this.snapshot;
+			await this.activeScan;
+			if (this.disposed || !this.repo) return this.snapshot;
+			if (!this.rescanPending) return this.snapshot;
 		}
-		this.scanning = true;
-		try {
-			const next = await this.scan(this.repo);
-			if (!this.disposed) this.updateSnapshot(next);
-			return this.snapshot;
-		} catch {
-			return this.snapshot;
-		} finally {
-			this.scanning = false;
-			if (this.rescanPending && !this.disposed) {
-				this.rescanPending = false;
-				this.scheduleRefresh(150);
+
+		const gen = this.generation;
+		const repo = this.repo;
+		this.rescanPending = false;
+
+		let run: Promise<GitStatusSnapshot> | undefined;
+		run = (async (): Promise<GitStatusSnapshot> => {
+			try {
+				const next = await this.scan(repo);
+				if (!this.disposed && this.generation === gen) {
+					this.updateSnapshot(next);
+				}
+				return this.snapshot;
+			} catch {
+				return this.snapshot;
+			} finally {
+				if (this.activeScan === run) this.activeScan = undefined;
+				if (this.rescanPending && !this.disposed && this.generation === gen) {
+					this.rescanPending = false;
+					this.scheduleRefresh(150);
+				}
 			}
-		}
+		})();
+
+		this.activeScan = run;
+		return run;
 	}
 
 	dispose(): void {
@@ -899,34 +1089,65 @@ export class GitStatusMonitor {
 				branch: head.branch,
 				detached: head.detached,
 				operation: detectOperation(this.repo.gitDir),
+				isWorktree: this.repo.isWorktree,
+				worktreeName: this.repo.worktreeName,
+				worktreeLocked: this.repo.isWorktree && existsSync(join(this.repo.gitDir, "locked")),
+				mainRepoName: this.repo.mainRepoName,
+				linkedWorktreeCount: countLinkedWorktrees(this.repo.commonDir),
 			};
 		} else {
 			this.snapshot = EMPTY_GIT_SNAPSHOT;
 		}
 	}
 
+	private attachWatcher(dir: string, recursive: boolean): boolean {
+		if (!existsSync(dir)) return false;
+		const onEvent = (_event: string, filename: string | Buffer | null) => {
+			const name = typeof filename === "string" ? filename : filename?.toString("utf8");
+			if (name && name.endsWith(".lock")) return;
+			this.scheduleRefresh(200);
+		};
+		try {
+			const watcher = watch(dir, { persistent: false, recursive }, onEvent);
+			watcher.on("error", () => {
+				// Watcher errors are non-fatal; periodic fallback poll remains active.
+			});
+			this.watchers.push(watcher);
+			return true;
+		} catch {
+			if (!recursive) return false;
+			try {
+				const watcher = watch(dir, { persistent: false }, onEvent);
+				watcher.on("error", () => {});
+				this.watchers.push(watcher);
+				return true;
+			} catch {
+				return false;
+			}
+		}
+	}
+
 	private setupWatchers(): void {
 		this.closeWatchers();
 		if (!this.repo) return;
-		const dirs = new Set<string>([this.repo.gitDir]);
-		const headsDir = join(this.repo.commonDir, "refs", "heads");
-		if (existsSync(headsDir)) dirs.add(headsDir);
 
-		for (const dir of dirs) {
-			try {
-				const watcher = watch(dir, { persistent: false }, (_event, filename) => {
-					// Skip lock-file chatter to avoid double scans
-					if (filename && filename.endsWith(".lock")) return;
-					this.scheduleRefresh(200);
-				});
-				watcher.on("error", () => {
-					// Watcher errors are non-fatal; periodic fallback poll remains active.
-				});
-				this.watchers.push(watcher);
-			} catch {
-				// Non-fatal on filesystems without fs.watch support
-			}
+		// Watch per-worktree gitDir (HEAD, index, MERGE_HEAD, rebase-*, locked, config.worktree)
+		this.attachWatcher(this.repo.gitDir, false);
+
+		// Watch shared commonDir (config, packed-refs, creation of worktrees/)
+		if (this.repo.commonDir !== this.repo.gitDir) {
+			this.attachWatcher(this.repo.commonDir, false);
 		}
+
+		// Recursively watch refs/ so slash-containing branches (feat/foo) and refs/remotes/* fire immediately
+		const refsDir = join(this.repo.commonDir, "refs");
+		if (!this.attachWatcher(refsDir, true)) {
+			this.attachWatcher(join(refsDir, "heads"), false);
+			this.attachWatcher(join(refsDir, "remotes"), false);
+		}
+
+		// Watch worktrees/ metadata for live add/remove/lock/unlock updates
+		this.watchingWorktreesDir = this.attachWatcher(join(this.repo.commonDir, "worktrees"), true);
 	}
 
 	private setupPollTimer(): void {
@@ -950,6 +1171,7 @@ export class GitStatusMonitor {
 			}
 		}
 		this.watchers = [];
+		this.watchingWorktreesDir = false;
 	}
 
 	private updateSnapshot(next: GitStatusSnapshot): void {
@@ -960,6 +1182,11 @@ export class GitStatusMonitor {
 			prev.branch !== next.branch ||
 			prev.detached !== next.detached ||
 			prev.operation !== next.operation ||
+			prev.isWorktree !== next.isWorktree ||
+			prev.worktreeName !== next.worktreeName ||
+			prev.worktreeLocked !== next.worktreeLocked ||
+			prev.mainRepoName !== next.mainRepoName ||
+			prev.linkedWorktreeCount !== next.linkedWorktreeCount ||
 			prev.staged !== next.staged ||
 			prev.unstaged !== next.unstaged ||
 			prev.untracked !== next.untracked ||
@@ -1017,20 +1244,33 @@ export class GitStatusMonitor {
 		const head = readHeadInfo(repo.gitDir);
 		const operation = detectOperation(repo.gitDir);
 		const headOid = head.directOid ?? (head.headRef ? resolveRef(repo.gitDir, repo.commonDir, head.headRef) : undefined);
+		const configTexts = readRepoConfigTexts(repo.gitDir, repo.commonDir);
+		const fileMode = parseCoreFileMode(configTexts);
+		const worktreeLocked = repo.isWorktree && existsSync(join(repo.gitDir, "locked"));
+		const linkedWorktreeCount = countLinkedWorktrees(repo.commonDir);
+		if (linkedWorktreeCount > 0 && !this.watchingWorktreesDir) {
+			this.watchingWorktreesDir = this.attachWatcher(join(repo.commonDir, "worktrees"), true);
+		}
 
-		// 1. Ahead / Behind upstream
+		// 1. Ahead / Behind upstream (supports both remote tracking and local branch tracking `remote = .`)
 		let ahead = 0;
 		let behind = 0;
 		let hasUpstream = false;
 		if (this.showAheadBehind() && !head.detached && head.branch && headOid && this.store) {
-			const configText = readTextSafe(join(repo.commonDir, "config")) ?? "";
-			const upstream = parseBranchUpstream(configText, head.branch);
+			const upstream = parseBranchUpstream(configTexts, head.branch);
 			if (upstream) {
-				const remoteBranch = upstream.mergeRef.startsWith("refs/heads/")
-					? upstream.mergeRef.slice("refs/heads/".length)
-					: upstream.mergeRef;
-				const remoteRef = `refs/remotes/${upstream.remote}/${remoteBranch}`;
-				const upstreamOid = resolveRef(repo.gitDir, repo.commonDir, remoteRef);
+				let upstreamRef: string;
+				if (upstream.remote === ".") {
+					upstreamRef = upstream.mergeRef.startsWith("refs/")
+						? upstream.mergeRef
+						: `refs/heads/${upstream.mergeRef}`;
+				} else {
+					const remoteBranch = upstream.mergeRef.startsWith("refs/heads/")
+						? upstream.mergeRef.slice("refs/heads/".length)
+						: upstream.mergeRef;
+					upstreamRef = `refs/remotes/${upstream.remote}/${remoteBranch}`;
+				}
+				const upstreamOid = resolveRef(repo.gitDir, repo.commonDir, upstreamRef);
 				if (upstreamOid) {
 					hasUpstream = true;
 					const ab = computeAheadBehind(this.store, headOid, upstreamOid);
@@ -1053,7 +1293,7 @@ export class GitStatusMonitor {
 				staged += 1;
 			} else if (
 				headEntry.oid !== entry.oid ||
-				(repo.fileMode && isExecutableMode(headEntry.mode) !== isExecutableMode(entry.mode))
+				(fileMode && isExecutableMode(headEntry.mode) !== isExecutableMode(entry.mode))
 			) {
 				staged += 1;
 			}
@@ -1100,7 +1340,7 @@ export class GitStatusMonitor {
 					unstaged += 1;
 					continue;
 				}
-				if (repo.fileMode && isExecutableMode(st.mode) !== isExecutableMode(entry.mode)) {
+				if (fileMode && isExecutableMode(st.mode) !== isExecutableMode(entry.mode)) {
 					unstaged += 1;
 					continue;
 				}
@@ -1120,10 +1360,12 @@ export class GitStatusMonitor {
 			}
 		}
 
-		// 4. Untracked files (respecting .git/info/exclude & .gitignore, time/count bounded)
+		// 4. Untracked files (respecting global excludes, .git/info/exclude & .gitignore, time/count bounded)
 		let untracked = 0;
 		if (this.showUntracked()) {
+			const globalExcludes = resolveGlobalExcludesPath(configTexts);
 			const baseRules: IgnoreRule[] = [
+				...(globalExcludes ? parseIgnoreFile(globalExcludes, "") : []),
 				...parseIgnoreFile(join(repo.commonDir, "info", "exclude"), ""),
 				...parseIgnoreFile(join(repo.repoRoot, ".gitignore"), ""),
 			];
@@ -1137,6 +1379,11 @@ export class GitStatusMonitor {
 			branch: head.branch,
 			detached: head.detached,
 			operation,
+			isWorktree: repo.isWorktree,
+			worktreeName: repo.worktreeName,
+			worktreeLocked,
+			mainRepoName: repo.mainRepoName,
+			linkedWorktreeCount,
 			staged,
 			unstaged,
 			untracked,
