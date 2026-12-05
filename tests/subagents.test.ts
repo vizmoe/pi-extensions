@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -266,5 +266,285 @@ describe("SubagentTracker", () => {
 		assert.equal(snap.items[0]!.currentTool, "read");
 
 		tracker.detach();
+	});
+
+	it("watches <asyncDir>/status.json directly without jobs-changed polling and extracts schedule/budget/deadline/long-tool alerts", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-watch-"));
+		try {
+			let changes = 0;
+			const tracker = new SubagentTracker(() => {
+				changes += 1;
+			}, () => 30_000);
+			const { bus, emit } = createFakeBus();
+			tracker.attach(bus);
+
+			const startedAt = Date.now() - 180_000;
+			const deadlineAt = Date.now() + 90_000;
+			writeFileSync(
+				join(dir, "status.json"),
+				JSON.stringify({
+					runId: "run-watch-1",
+					mode: "single",
+					state: "running",
+					startedAt,
+					deadlineAt,
+					scheduleOrigin: { id: "sched-nightly", name: "nightly-qa" },
+					steps: [
+						{
+							childId: "c-watch-1",
+							agent: "tester",
+							description: "Run nightly regression suite",
+							status: "running",
+							currentTool: "read",
+							currentToolArgs: "/repo/tests/e2e.test.ts",
+							currentToolStartedAt: Date.now() - 4_000,
+						},
+					],
+				}),
+			);
+
+			emit("subagent:async-started", { id: "run-watch-1", asyncDir: dir, agent: "tester" });
+			const s1 = tracker.getSnapshot();
+			assert.equal(s1.items.length, 1);
+			assert.equal(s1.items[0]!.scheduleOrigin, "nightly-qa");
+			assert.equal(s1.items[0]!.deadlineAtMs, deadlineAt);
+			assert.equal(s1.items[0]!.currentTool, "read");
+			assert.equal(s1.items[0]!.budgetAlert, undefined);
+
+			const beforeChanges = changes;
+			// Write updated status.json directly (NO jobs-changed event) -> fs.watch should pick it up in <500ms
+			writeFileSync(
+				join(dir, "status.json"),
+				JSON.stringify({
+					runId: "run-watch-1",
+					mode: "single",
+					state: "running",
+					startedAt,
+					deadlineAt,
+					wrapUpRequested: true,
+					scheduleOrigin: { id: "sched-nightly", name: "nightly-qa" },
+					steps: [
+						{
+							childId: "c-watch-1",
+							agent: "tester",
+							description: "Run nightly regression suite",
+							status: "running",
+							activityState: "active_long_running",
+							currentTool: "bash",
+							currentToolArgs: "npm run test:e2e",
+							currentToolStartedAt: Date.now() - 134_000,
+							toolBudget: { toolCount: 18, hard: 20, outcome: "soft-reached" },
+						},
+					],
+				}),
+			);
+
+			// Wait up to 800ms for fs.watch debounce + delivery
+			for (let i = 0; i < 16; i++) {
+				await new Promise((r) => setTimeout(r, 50));
+				if (tracker.getSnapshot().items[0]?.currentTool === "bash") break;
+			}
+
+			const s2 = tracker.getSnapshot();
+			assert.ok(changes > beforeChanges, "fs.watch should trigger onChange without jobs-changed");
+			assert.equal(s2.items[0]!.currentTool, "bash");
+			assert.equal(s2.items[0]!.currentToolArgs, "npm run test:e2e");
+			assert.equal(s2.items[0]!.longRunningTool, true);
+			assert.equal(s2.items[0]!.wrapUpRequested, true);
+			assert.deepEqual(s2.items[0]!.budgetAlert, { label: "tools 18/20", severity: "amber" });
+
+			tracker.detach();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("recovers missing asyncDir from PI_SUBAGENTS_TEMP_ROOT on reload and reconciles stale zombie runs against authoritative RPC", async () => {
+		const tempRoot = mkdtempSync(join(tmpdir(), "pi-sl-root-"));
+		const prevEnv = process.env.PI_SUBAGENTS_TEMP_ROOT;
+		process.env.PI_SUBAGENTS_TEMP_ROOT = tempRoot;
+		try {
+			const runDir = join(tempRoot, "async-subagent-runs", "run-recovered-1");
+			mkdirSync(runDir, { recursive: true });
+			writeFileSync(
+				join(runDir, "status.json"),
+				JSON.stringify({
+					runId: "run-recovered-1",
+					mode: "single",
+					state: "running",
+					startedAt: Date.now() - 45_000,
+					scheduleOrigin: { id: "daily", name: "daily-audit" },
+					usageBudget: { costUsd: { used: 0.9, hard: 1.0, outcome: "soft-exceeded" } },
+					steps: [
+						{
+							childId: "run-recovered-1",
+							agent: "auditor",
+							description: "Audit API auth tokens",
+							status: "running",
+							currentTool: "grep",
+							currentToolArgs: "verifyJwt",
+						},
+					],
+				}),
+			);
+
+			const tracker = new SubagentTracker(() => {}, () => 30_000);
+			const { bus, emit } = createFakeBus();
+
+			let rpcMode: "active" | "empty" = "active";
+			bus.on("subagents:rpc:v1:request", (raw) => {
+				const req = raw as { requestId: string; method: string };
+				if (req.method !== "status") return;
+				emit(`subagents:rpc:v1:reply:${req.requestId}`, {
+					version: 1,
+					requestId: req.requestId,
+					method: "status",
+					success: true,
+					data: {
+						asyncSnapshot: {
+							version: 1,
+							runs:
+								rpcMode === "active"
+									? [
+											{
+												id: "run-recovered-1",
+												kind: "subagent",
+												agent: "auditor",
+												label: "auditor",
+												state: "running",
+												startedAt: Date.now() - 45_000,
+												activity: { currentTool: "grep" },
+											},
+										]
+									: [],
+						},
+					},
+				});
+			});
+
+			tracker.attach(bus);
+			emit("subagents:rpc:v1:ready", { version: 1 });
+			await new Promise((r) => setTimeout(r, 150));
+
+			// Recovered rich disk metadata (description, args, scheduleOrigin, usageBudget) even though async-started never fired!
+			const recovered = tracker.getSnapshot();
+			assert.equal(recovered.activeCount, 1);
+			assert.equal(recovered.items[0]!.task, "Audit API auth tokens");
+			assert.equal(recovered.items[0]!.currentToolArgs, "verifyJwt");
+			assert.equal(recovered.items[0]!.scheduleOrigin, "daily-audit");
+			assert.deepEqual(recovered.items[0]!.budgetAlert, { label: "cost 90%", severity: "amber" });
+
+			// Add a brand-new async task (<2s grace window) and a foreground tool task
+			emit("subagent:async-started", { id: "run-fresh-2", agent: "scout", startedAt: Date.now() });
+			tracker.onToolStart("tc-fg-1", "subagent", { agent: "worker", task: "Foreground refactor" });
+
+			// Now RPC returns empty asyncSnapshot: stale run-recovered-1 (>2s old) should retire,
+			// while fresh run-fresh-2 (<2s) and foreground tc-fg-1 must survive!
+			rpcMode = "empty";
+			emit("subagent:jobs-changed", { version: 1 });
+			await new Promise((r) => setTimeout(r, 320));
+
+			const afterReconcile = tracker.getSnapshot();
+			const recItem = afterReconcile.items.find((i) => i.id === "run-recovered-1");
+			const freshItem = afterReconcile.items.find((i) => i.id === "run-fresh-2");
+			const fgItem = afterReconcile.items.find((i) => i.id === "tc-fg-1:0");
+
+			assert.equal(recItem?.state, "completed", "Zombie run older than grace window should retire cleanly");
+			assert.equal(freshItem?.state, "running", "Fresh run inside 2s launch grace window must not be prematurely retired");
+			assert.equal(fgItem?.state, "running", "Foreground tool runs must not be retired by asyncSnapshot");
+
+			tracker.detach();
+		} finally {
+			if (prevEnv === undefined) delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+			else process.env.PI_SUBAGENTS_TEMP_ROOT = prevEnv;
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("loads project schedules from disk, watches updates, merges RPC schedule.list, and avoids partial-record wipe on schedule.pause", async () => {
+		const projectDir = mkdtempSync(join(tmpdir(), "pi-sl-sched-"));
+		try {
+			const schedRoot = join(projectDir, ".pi", "subagents", "schedules");
+			mkdirSync(join(schedRoot, "nightly-qa"), { recursive: true });
+			mkdirSync(join(schedRoot, "dep-check"), { recursive: true });
+			mkdirSync(join(schedRoot, "paused-job"), { recursive: true });
+
+			const now = Date.now();
+			const soonIso = new Date(now + 14 * 60_000).toISOString();
+			const laterIso = new Date(now + 90 * 60_000).toISOString();
+
+			writeFileSync(
+				join(schedRoot, "nightly-qa", "schedule.json"),
+				JSON.stringify({
+					id: "nightly-qa",
+					name: "nightly",
+					paused: false,
+					trigger: { kind: "interval", every: "6h", nextRunAt: soonIso },
+				}),
+			);
+			writeFileSync(
+				join(schedRoot, "dep-check", "schedule.json"),
+				JSON.stringify({
+					id: "dep-check",
+					name: "deps",
+					paused: false,
+					trigger: { kind: "interval", every: "1d", nextRunAt: laterIso },
+				}),
+			);
+			writeFileSync(
+				join(schedRoot, "paused-job", "schedule.json"),
+				JSON.stringify({
+					id: "paused-job",
+					name: "old-job",
+					paused: true,
+					trigger: { kind: "interval", every: "1h", nextRunAt: new Date(now + 2 * 60_000).toISOString() },
+				}),
+			);
+
+			const tracker = new SubagentTracker(() => {}, () => 30_000);
+			const { bus } = createFakeBus();
+			tracker.attach(bus);
+			tracker.setCwd(projectDir);
+
+			const s1 = tracker.getSnapshot(now);
+			assert.equal(s1.schedules?.activeCount, 2);
+			assert.equal(s1.schedules?.pausedCount, 1);
+			assert.equal(s1.schedules?.nextName, "nightly");
+			assert.equal(s1.schedules?.nextRunAtMs, Date.parse(soonIso));
+
+			// Running schedule.pause returns only [singleSchedule] in details; must NOT wipe sibling schedules!
+			tracker.onToolStart("tc-sched-1", "subagent", { action: "schedule.pause", id: "nightly-qa" });
+			assert.equal(tracker.getSnapshot(now).items.length, 0, "schedule.* management calls must not create task rows");
+			tracker.onToolEnd(
+				"tc-sched-1",
+				"subagent",
+				{ details: { schedules: { records: [{ id: "nightly-qa", name: "nightly", paused: true }] } } },
+				false,
+			);
+			assert.equal(tracker.getSnapshot(now).schedules?.activeCount, 2, "disk truth still has 2 active schedules");
+
+			// Update both active schedules on disk to paused -> fs.watch should pick up all-paused summary
+			writeFileSync(
+				join(schedRoot, "nightly-qa", "schedule.json"),
+				JSON.stringify({ id: "nightly-qa", name: "nightly", paused: true, trigger: { kind: "interval" } }),
+			);
+			writeFileSync(
+				join(schedRoot, "dep-check", "schedule.json"),
+				JSON.stringify({ id: "dep-check", name: "deps", paused: true, trigger: { kind: "interval" } }),
+			);
+
+			for (let i = 0; i < 16; i++) {
+				await new Promise((r) => setTimeout(r, 50));
+				if (tracker.getSnapshot(Date.now()).schedules?.activeCount === 0) break;
+			}
+			const s2 = tracker.getSnapshot(Date.now());
+			assert.equal(s2.schedules?.activeCount, 0);
+			assert.equal(s2.schedules?.pausedCount, 3);
+			assert.equal(s2.schedules?.nextRunAtMs, undefined);
+
+			tracker.detach();
+		} finally {
+			rmSync(projectDir, { recursive: true, force: true });
+		}
 	});
 });

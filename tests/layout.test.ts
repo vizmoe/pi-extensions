@@ -536,4 +536,123 @@ describe("responsive multi-line statusline layout", () => {
 		const hiddenLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, disabledCfg, 140)[1]!);
 		assert.doesNotMatch(hiddenLine2, /\uF1BB/);
 	});
+
+	it("renders schedules on Line 2 Right plus scheduleOrigin, amber tool-hang durations, and deadline/wrap-up/budget alerts", () => {
+		const alertSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			subagents: {
+				activeCount: 3,
+				attentionCount: 0,
+				schedules: {
+					activeCount: 1,
+					pausedCount: 0,
+					runningCount: 1,
+					nextName: "nightly",
+					nextRunAtMs: NOW + 14 * 60_000,
+				},
+				items: [
+					{
+						id: "s-1",
+						agent: "tester",
+						label: "e2e",
+						task: "Run nightly integration tests",
+						scheduleOrigin: "nightly",
+						currentTool: "bash",
+						currentToolArgs: "npm test",
+						currentToolStartedAtMs: NOW - 134_000,
+						longRunningTool: true,
+						deadlineAtMs: NOW + 90_000,
+						state: "running",
+						startedAtMs: NOW - 180_000,
+						source: "status_file",
+					},
+					{
+						id: "s-2",
+						agent: "reviewer",
+						task: "Audit diff and security boundaries",
+						currentTool: "read",
+						currentToolArgs: "src/auth.ts",
+						currentToolStartedAtMs: NOW - 8_000,
+						wrapUpRequested: true,
+						state: "running",
+						startedAtMs: NOW - 65_000,
+						source: "status_file",
+					},
+					{
+						id: "s-3",
+						agent: "worker",
+						task: "Migrate config schema",
+						budgetAlert: { label: "tools 18/20", severity: "amber" },
+						state: "running",
+						startedAtMs: NOW - 40_000,
+						source: "status_file",
+					},
+				],
+			},
+		};
+
+		const lines = renderStatusline(DARK_THEME, alertSnap, DEFAULT_CONFIG, 168);
+		assert.equal(lines.length, 5);
+		const line2 = stripVTControlCharacters(lines[1]!);
+		const row1 = stripVTControlCharacters(lines[2]!);
+		const row2 = stripVTControlCharacters(lines[3]!);
+		const row3 = stripVTControlCharacters(lines[4]!);
+
+		// Line 2 Right shows single active schedule with name + countdown
+		assert.match(line2, /\uF073  nightly 14m$/);
+
+		// Row 1: schedule origin, amber hung tool with duration (2m14s), amber deadline (1m30s left)
+		assert.match(row1, /tester \(e2e\) \uF073  nightly/);
+		assert.match(row1, /\uF0AD  bash npm test \(2m14s\)/);
+		assert.ok(lines[2]!.includes(paintTone(DARK_THEME, "amber", "bash")), "Long-running tool should be amber");
+		assert.ok(lines[2]!.includes(paintTone(DARK_THEME, "amber", "1m30s left")), "Deadline <=2m should be amber");
+
+		// Row 2: normal tool (<30s, no tool duration) + amber wrap-up pill
+		assert.match(row2, /\uF0AD  read src\/auth\.ts/);
+		assert.doesNotMatch(row2, /\(8s\)/);
+		assert.ok(lines[3]!.includes(paintTone(DARK_THEME, "amber", "wrap-up")));
+
+		// Row 3: amber tool budget alert right-pinned before clock
+		assert.match(row3, /tools 18\/20 · \uF017  40s$/);
+
+		// Critical deadline <=30s turns red
+		const critSnap: StatusSnapshot = {
+			...alertSnap,
+			subagents: {
+				...alertSnap.subagents,
+				schedules: { activeCount: 2, pausedCount: 1, runningCount: 0, nextName: "nightly", nextRunAtMs: NOW + 3 * 60_000 },
+				items: [{ ...alertSnap.subagents.items[0]!, deadlineAtMs: NOW + 20_000 }],
+			},
+		};
+		const critLines = renderStatusline(DARK_THEME, critSnap, DEFAULT_CONFIG, 150);
+		assert.ok(critLines[1]!.includes(paintTone(DARK_THEME, "amber", "3m")), "Imminent schedule <=5m should be amber");
+		assert.match(stripVTControlCharacters(critLines[1]!), /\uF073  2 · 3m$/);
+		assert.ok(critLines[2]!.includes(paintTone(DARK_THEME, "error", "20s left")), "Deadline <=30s should be red");
+
+		// All-paused schedules show calm dim summary, and showSchedules=false hides badge
+		const pausedSnap: StatusSnapshot = {
+			...alertSnap,
+			subagents: {
+				activeCount: 0,
+				attentionCount: 0,
+				items: [],
+				schedules: { activeCount: 0, pausedCount: 2, runningCount: 0 },
+			},
+		};
+		const pausedLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, pausedSnap, DEFAULT_CONFIG, 140)[1]!);
+		assert.match(pausedLine2, /\uF073  2 paused$/);
+
+		const hiddenCfg = { ...DEFAULT_CONFIG, subagents: { ...DEFAULT_CONFIG.subagents, showSchedules: false } };
+		const hiddenLine2 = stripVTControlCharacters(renderStatusline(DARK_THEME, alertSnap, hiddenCfg, 168)[1]!);
+		assert.doesNotMatch(hiddenLine2, /\uF073/);
+
+		// Zero overflow & zero bold across all widths with schedules and alerts active
+		for (const w of [200, 140, 110, 90, 78, 64, 52, 40, 28]) {
+			const rendered = renderStatusline(DARK_THEME, alertSnap, DEFAULT_CONFIG, w);
+			for (const line of rendered) {
+				assert.ok(visibleWidth(line) <= w, `Overflow at width=${w}: ${stripVTControlCharacters(line)}`);
+				assert.equal(/\x1b\[1m/.test(line), false, "No bold SGR codes allowed");
+			}
+		}
+	});
 });

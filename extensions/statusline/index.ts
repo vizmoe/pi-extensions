@@ -42,6 +42,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let subagentTimer: ReturnType<typeof setInterval> | undefined;
 	let subagentExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	let countdownTimer: ReturnType<typeof setTimeout> | undefined;
+	let trackedScheduleNextAtMs: number | undefined;
 
 	const bumpAndRender = () => {
 		stateVersion += 1;
@@ -51,6 +52,14 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	const subagents = new SubagentTracker(
 		() => {
 			syncSubagentTicker();
+			const nextSchedAt =
+				config.subagents.enabled && config.subagents.showSchedules
+					? subagents.getSnapshot(Date.now()).schedules?.nextRunAtMs
+					: undefined;
+			if (nextSchedAt !== trackedScheduleNextAtMs) {
+				trackedScheduleNextAtMs = nextSchedAt;
+				scheduleCountdownTick();
+			}
 			bumpAndRender();
 		},
 		() => config.subagents.retainCompletedSec * 1000,
@@ -118,23 +127,33 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	function scheduleCountdownTick(): void {
 		clearCountdownTimer();
 		if (!enabled || activeCtx?.mode !== "tui") return;
-		const quota = quotaManager?.getSnapshot();
-		if (!quota || (quota.windows.length === 0 && quota.resetCardExpiresAtMs === undefined)) return;
-
 		const nowMs = Date.now();
+		const quota = quotaManager?.getSnapshot();
+		const nextScheduleAtMs =
+			config.subagents.enabled && config.subagents.showSchedules
+				? subagents.getSnapshot(nowMs).schedules?.nextRunAtMs
+				: undefined;
+		trackedScheduleNextAtMs = nextScheduleAtMs;
+
 		let soonestDeltaMs = Number.POSITIVE_INFINITY;
-		for (const win of quota.windows) {
-			if (win.resetsAtMs === undefined) continue;
-			const delta = win.resetsAtMs - nowMs;
-			if (delta < soonestDeltaMs) soonestDeltaMs = delta;
+		if (quota) {
+			for (const win of quota.windows) {
+				if (win.resetsAtMs === undefined) continue;
+				const delta = win.resetsAtMs - nowMs;
+				if (delta < soonestDeltaMs) soonestDeltaMs = delta;
+			}
+			if (quota.resetCardExpiresAtMs !== undefined) {
+				const delta = quota.resetCardExpiresAtMs - nowMs;
+				if (delta < soonestDeltaMs) soonestDeltaMs = delta;
+			}
 		}
-		if (quota.resetCardExpiresAtMs !== undefined) {
-			const delta = quota.resetCardExpiresAtMs - nowMs;
+		if (nextScheduleAtMs !== undefined) {
+			const delta = nextScheduleAtMs - nowMs;
 			if (delta < soonestDeltaMs) soonestDeltaMs = delta;
 		}
 		if (!Number.isFinite(soonestDeltaMs)) return;
 
-		// Adaptive cadence: 10s when <2m away, 30s when <1h away, 60s otherwise.
+		// Adaptive cadence: 10s when <=2m away, 30s when <=1h away, 60s otherwise.
 		const delayMs = soonestDeltaMs <= 120_000 ? 10_000 : soonestDeltaMs <= 3_600_000 ? 30_000 : 60_000;
 		countdownTimer = setTimeout(() => {
 			countdownTimer = undefined;
@@ -149,6 +168,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		clearSubagentTicker();
 		clearSubagentExpiryTimer();
 		clearCountdownTimer();
+		trackedScheduleNextAtMs = undefined;
 		gitMonitor?.dispose();
 		gitMonitor = undefined;
 		quotaManager?.dispose();
@@ -196,6 +216,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 				const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
 				gitMonitor?.setCwd(effectiveCwd);
+				subagents.setCwd(effectiveCwd);
 				const gitSnap = gitMonitor?.getSnapshot() ?? EMPTY_GIT_SNAPSHOT;
 				// If gitMonitor hasn't resolved yet, fall back to footerData's immediate branch signal
 				const effectiveGit =
@@ -285,11 +306,13 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	function startMonitors(ctx: ExtensionContext): void {
 		if (ctx.mode !== "tui" || !ctx.hasUI) return;
 
+		const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		subagents.attach(pi.events);
+		subagents.setCwd(effectiveCwd);
 
 		if (config.git.enabled) {
 			gitMonitor = new GitStatusMonitor({
-				cwd: ctx.sessionManager.getCwd() || ctx.cwd,
+				cwd: effectiveCwd,
 				showAheadBehind: () => config.git.showAheadBehind,
 				showUntracked: () => config.git.showUntracked,
 				refreshIntervalMs: () => config.git.refreshSec * 1000,
@@ -310,6 +333,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			modelRegistry: activeCtx!.modelRegistry,
 			latestResponseId,
 		}));
+		scheduleCountdownTick();
 	}
 
 	// -------------------------------------------------------------------------
@@ -388,7 +412,9 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		usageTracker.invalidate();
 		quotaManager?.notifyTurnSettled();
-		gitMonitor?.setCwd(ctx.sessionManager.getCwd() || ctx.cwd);
+		const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
+		gitMonitor?.setCwd(effectiveCwd);
+		subagents.setCwd(effectiveCwd);
 		gitMonitor?.scheduleRefresh(300);
 		bumpAndRender();
 	});
@@ -489,6 +515,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			const sub = parts[0]?.toLowerCase();
 
 			if (sub === "refresh") {
+				subagents.refresh();
 				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true)]);
 				bumpAndRender();
 				ctx.ui.notify("Statusline refreshed", "info");
@@ -536,10 +563,15 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					? `${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`
 					: "not a git repo";
 				const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
-				const sub = subagents.getSnapshot(Date.now());
+				const nowMs = Date.now();
+				const sub = subagents.getSnapshot(nowMs);
 				const subSummary = sub.items.length > 0 ? ` | Subagents: ${sub.activeCount} active (${sub.items.length} shown)` : "";
+				const sc = sub.schedules;
+				const schedSummary = sc
+					? ` | Schedules: ${sc.activeCount} active${sc.pausedCount > 0 ? `, ${sc.pausedCount} paused` : ""}${sc.nextRunAtMs ? ` (next: ${sc.nextName ?? "run"} in ${formatResetCountdown(sc.nextRunAtMs, nowMs)})` : ""}`
+					: "";
 				ctx.ui.notify(
-					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps} | Total: ${formatCost(u.sessionTotal.cost)}${subSummary}`,
+					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps} | Total: ${formatCost(u.sessionTotal.cost)}${subSummary}${schedSummary}`,
 					"info",
 				);
 				return;
@@ -557,6 +589,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			]);
 			if (!choice) return;
 			if (choice.startsWith("Refresh")) {
+				subagents.refresh();
 				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true)]);
 				bumpAndRender();
 				ctx.ui.notify("Statusline refreshed", "info");

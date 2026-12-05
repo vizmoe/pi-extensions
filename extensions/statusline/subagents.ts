@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, type FSWatcher, readdirSync, readFileSync, watch } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import type { EventBus } from "@earendil-works/pi-coding-agent";
-import type { SubagentSnapshot, SubagentTaskItem, SubagentTaskState } from "./types.ts";
+import type {
+	ScheduleSummary,
+	SubagentBudgetAlert,
+	SubagentSnapshot,
+	SubagentTaskItem,
+	SubagentTaskState,
+} from "./types.ts";
 
 const SUBAGENT_TOOL_NAME_RE = /^(subagent|delegate|spawn_agent)$/i;
 const REDACTED_TEXT_RE = /^(\[redacted\]|prompt_redacted|\.{3})$/i;
@@ -11,6 +18,16 @@ const RPC_READY_EVENT = "subagents:rpc:v1:ready";
 const RPC_REPLY_PREFIX = "subagents:rpc:v1:reply:";
 const RPC_DEBOUNCE_MS = 250;
 const RPC_TIMEOUT_MS = 1_500;
+const ASYNC_WATCH_DEBOUNCE_MS = 100;
+const STALE_RECONCILE_GRACE_MS = 2_000;
+
+interface ScheduleEntry {
+	id: string;
+	name: string;
+	paused: boolean;
+	activeRunId?: string;
+	nextRunAtMs?: number;
+}
 
 interface ToolPromptSpec {
 	agent?: string;
@@ -161,28 +178,147 @@ function extractToolSpecs(args: Record<string, unknown>): ToolPromptSpec[] {
 	return specs;
 }
 
+function extractBudgetAlert(
+	step: Record<string, unknown> | undefined,
+	run: Record<string, unknown> | undefined,
+): SubagentBudgetAlert | undefined {
+	// 1. Tool budget (step overrides run)
+	const toolBudget = asRecord(step?.toolBudget) ?? asRecord(run?.toolBudget);
+	if (toolBudget) {
+		const outcome = asNonEmptyString(toolBudget.outcome)?.toLowerCase();
+		const count = asFiniteNumber(toolBudget.toolCount) ?? 0;
+		const hard = asFiniteNumber(toolBudget.hard);
+		if (outcome === "hard-blocked" || outcome === "hard-reached" || (hard !== undefined && hard > 0 && count >= hard)) {
+			return { label: hard ? `tools ${count}/${hard}` : "tool limit", severity: "error" };
+		}
+		if (outcome === "soft-reached" || (hard !== undefined && hard > 0 && count / hard >= 0.8)) {
+			return { label: hard ? `tools ${count}/${hard}` : "tool soft", severity: "amber" };
+		}
+	}
+
+	// 2. Usage budget (tokens / costUsd)
+	const usageBudget = asRecord(step?.usageBudget) ?? asRecord(run?.usageBudget);
+	if (usageBudget) {
+		const cost = asRecord(usageBudget.costUsd);
+		const tokens = asRecord(usageBudget.tokens);
+		if (usageBudget.exhausted === true) {
+			const reason = asNonEmptyString(usageBudget.reason);
+			return { label: reason === "costUsd" ? "cost limit" : reason === "tokens" ? "tok limit" : "budget hit", severity: "error" };
+		}
+		if (cost) {
+			const used = asFiniteNumber(cost.used) ?? 0;
+			const hard = asFiniteNumber(cost.hard);
+			const out = asNonEmptyString(cost.outcome);
+			if (out === "hard-exceeded" || (hard !== undefined && hard > 0 && used >= hard)) {
+				return { label: "cost limit", severity: "error" };
+			}
+			if (out === "soft-exceeded" || (hard !== undefined && hard > 0 && used / hard >= 0.8)) {
+				const pct = hard ? Math.min(99, Math.round((used / hard) * 100)) : 80;
+				return { label: `cost ${pct}%`, severity: "amber" };
+			}
+		}
+		if (tokens) {
+			const used = asFiniteNumber(tokens.used) ?? 0;
+			const hard = asFiniteNumber(tokens.hard);
+			const out = asNonEmptyString(tokens.outcome);
+			if (out === "hard-exceeded" || (hard !== undefined && hard > 0 && used >= hard)) {
+				return { label: "tok limit", severity: "error" };
+			}
+			if (out === "soft-exceeded" || (hard !== undefined && hard > 0 && used / hard >= 0.8)) {
+				const pct = hard ? Math.min(99, Math.round((used / hard) * 100)) : 80;
+				return { label: `tok ${pct}%`, severity: "amber" };
+			}
+		}
+	}
+
+	// 3. Legacy turn budget (historical persisted runs)
+	const turnBudget = asRecord(step?.turnBudget) ?? asRecord(run?.turnBudget);
+	if (turnBudget) {
+		const outcome = asNonEmptyString(turnBudget.outcome)?.toLowerCase();
+		const count = asFiniteNumber(turnBudget.turnCount) ?? 0;
+		const maxTurns = asFiniteNumber(turnBudget.maxTurns);
+		if (outcome === "exceeded" || (maxTurns !== undefined && maxTurns > 0 && count >= maxTurns)) {
+			return { label: maxTurns ? `turns ${count}/${maxTurns}` : "turn limit", severity: "error" };
+		}
+		if (outcome === "wrap-up-requested" || (maxTurns !== undefined && maxTurns > 0 && count / maxTurns >= 0.8)) {
+			return { label: maxTurns ? `turns ${count}/${maxTurns}` : "turn soft", severity: "amber" };
+		}
+	}
+
+	return undefined;
+}
+
+function parseScheduleRecord(raw: unknown): ScheduleEntry | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const id = asNonEmptyString(rec.id);
+	if (!id) return undefined;
+	const name = cleanSingleLine(rec.name, 36) ?? id;
+	const paused = rec.paused === true;
+	const activeRunId = asNonEmptyString(rec.activeRunId);
+	const trigger = asRecord(rec.trigger);
+	const nextStr = asNonEmptyString(trigger?.nextRunAt);
+	const parsedNext = nextStr ? Date.parse(nextStr) : Number.NaN;
+	const nextRunAtMs = Number.isFinite(parsedNext) ? parsedNext : undefined;
+	return { id, name, paused, activeRunId, nextRunAtMs };
+}
+
+function findAsyncDirOnDisk(runId: string): string | undefined {
+	if (!runId || runId.includes("/") || runId.includes("\\") || runId.includes("..")) return undefined;
+	const configuredRoot = process.env.PI_SUBAGENTS_TEMP_ROOT?.trim();
+	const candidateRoots: string[] = [];
+	if (configuredRoot) {
+		candidateRoots.push(resolve(configuredRoot));
+	} else {
+		const tmp = tmpdir();
+		try {
+			for (const entry of readdirSync(tmp, { withFileTypes: true })) {
+				if (entry.isDirectory() && entry.name.startsWith("pi-subagents-")) {
+					candidateRoots.push(join(tmp, entry.name));
+				}
+			}
+		} catch {
+			// Ignore unreadable tmpdir
+		}
+	}
+	for (const root of candidateRoots) {
+		const candidate = join(root, "async-subagent-runs", runId);
+		if (existsSync(join(candidate, "status.json"))) return candidate;
+	}
+	return undefined;
+}
+
 /**
- * Tracks active and recently completed subagents with rich naming, task objectives,
- * live tool activity, supervisor progress updates, workflow steps, and attention alerts.
+ * Tracks active and recently completed subagents plus project schedules with rich naming,
+ * task objectives, live tool activity, supervisor progress updates, tool-hang durations,
+ * and deadline/wrap-up/budget pressure alerts.
  *
  * Zero subprocesses & zero timer polling:
  * 1. Foreground: Pi `tool_execution_start` / `tool_execution_update` / `tool_execution_end` + `task:subagent:lifecycle`
- * 2. Background & workflows: `pi-subagents` EventBus (`subagent:async-started`, `subagent:child-status`,
- *    `subagent:jobs-changed`, `subagent:control-event`, completion channels), `<asyncDir>/status.json`,
- *    and coalesced in-process RPC `subagents:rpc:v1:request` (`status`).
+ * 2. Background & workflows: `pi-subagents` EventBus, direct `<asyncDir>/status.json` `fs.watch`,
+ *    reload recovery via `PI_SUBAGENTS_TEMP_ROOT` / `tmpdir()`, and authoritative RPC `status` reconciliation.
+ * 3. Scheduled runs: `<cwd>/.pi/subagents/schedules/<id>/schedule.json` + `fs.watch` + RPC `manage` (`schedule.list`).
  */
 export class SubagentTracker {
 	private readonly tasks = new Map<string, TrackedTask>();
 	private readonly asyncDirs = new Map<string, string>();
+	private readonly asyncWatchers = new Map<string, FSWatcher>();
+	private readonly asyncWatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly toolPrompts = new Map<string, ToolPromptSpec[]>();
 	private readonly toolToRunId = new Map<string, string>();
 	private readonly asyncToolCallIds = new Set<string>();
+	private readonly scheduleToolCallActions = new Map<string, string>();
+	private readonly schedules = new Map<string, ScheduleEntry>();
 	private readonly unsubscribes: Array<() => void> = [];
 
+	private cwd: string | undefined;
+	private scheduleWatcher: FSWatcher | undefined;
+	private scheduleWatchTimer: ReturnType<typeof setTimeout> | undefined;
 	private events: EventBus | undefined;
 	private rpcDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	private rpcInFlight = false;
 	private rpcResyncNeeded = false;
+	private rpcSchedulesInFlight = false;
 
 	private readonly onChange: () => void;
 	private readonly getRetainMs: () => number;
@@ -190,6 +326,16 @@ export class SubagentTracker {
 	constructor(onChange: () => void, getRetainMs: () => number = () => 30_000) {
 		this.onChange = onChange;
 		this.getRetainMs = getRetainMs;
+	}
+
+	/** Bind workspace directory so project schedules under `<cwd>/.pi/subagents/schedules` are watched live. */
+	setCwd(cwd: string): void {
+		if (!cwd || cwd === this.cwd) return;
+		this.cwd = cwd;
+		this.closeScheduleWatcher();
+		this.readSchedulesFromDisk();
+		this.setupScheduleWatcher();
+		this.requestRpcSchedules();
 	}
 
 	attach(events: EventBus): void {
@@ -201,9 +347,10 @@ export class SubagentTracker {
 			if (typeof unsub === "function") this.unsubscribes.push(unsub);
 		};
 
-		// Trigger initial RPC snapshot once pi-subagents RPC bridge signals ready
+		// Trigger initial RPC snapshot & schedule list once pi-subagents RPC bridge signals ready
 		sub(RPC_READY_EVENT, () => {
 			this.scheduleRpcSync(50);
+			this.requestRpcSchedules();
 		});
 
 		// Background async run launched
@@ -214,7 +361,7 @@ export class SubagentTracker {
 
 			const now = Date.now();
 			const asyncDir = asNonEmptyString(data.asyncDir);
-			if (asyncDir) this.asyncDirs.set(runId, asyncDir);
+			if (asyncDir) this.registerAsyncDir(runId, asyncDir);
 
 			const toolCallId = asNonEmptyString(data.toolCallId);
 			let inheritedSpecs: ToolPromptSpec[] | undefined;
@@ -307,8 +454,8 @@ export class SubagentTracker {
 
 			const now = Date.now();
 			const asyncDir = asNonEmptyString(data.asyncDir);
-			if (asyncDir && runId) this.asyncDirs.set(runId, asyncDir);
-			if (asyncDir) this.asyncDirs.set(childId, asyncDir);
+			if (asyncDir && runId) this.registerAsyncDir(runId, asyncDir);
+			if (asyncDir) this.registerAsyncDir(childId, asyncDir);
 
 			if (status === "started") {
 				const stepIndex = asFiniteNumber(data.stepIndex);
@@ -370,7 +517,8 @@ export class SubagentTracker {
 			if (asyncDir) this.ingestStatusFile(runId, asyncDir, undefined, now);
 
 			if (this.finalizeByRunId(runId, terminal, note, now)) {
-				this.asyncDirs.delete(runId);
+				this.unregisterAsyncDir(runId);
+				this.requestRpcSchedules();
 				this.onChange();
 			}
 		};
@@ -511,14 +659,23 @@ export class SubagentTracker {
 			}
 		});
 
-		// One-shot initial status query so already-running background work appears immediately on session reload
+		// One-shot initial status & schedules query so already-running background work appears immediately on session reload
 		this.scheduleRpcSync(100);
+		this.requestRpcSchedules();
+		if (this.cwd) {
+			this.readSchedulesFromDisk();
+			this.setupScheduleWatcher();
+		}
 	}
 
 	onToolStart(toolCallId: string, toolName: string, args: unknown): void {
 		if (!SUBAGENT_TOOL_NAME_RE.test(toolName)) return;
 		const rec = asRecord(args);
 		const action = asNonEmptyString(rec?.action);
+		if (action?.startsWith("schedule.")) {
+			this.scheduleToolCallActions.set(toolCallId, action);
+			return;
+		}
 		// Ignore status/management queries that aren't launching work
 		if (action && !["run", "spawn", "resume", "chain", "parallel", "workflow"].includes(action)) {
 			return;
@@ -591,6 +748,7 @@ export class SubagentTracker {
 			const progressText = cleanSingleLine(p.progressText, 96);
 			const label = cleanSingleLine(p.sessionName ?? p.label, 40);
 			const task = cleanSingleLine(p.task, 120);
+			const longRunningTool = asNonEmptyString(p.activityState) === "active_long_running";
 
 			if (!isActiveSubagentState(state)) {
 				if (existing && isActiveSubagentState(existing.state)) {
@@ -614,7 +772,10 @@ export class SubagentTracker {
 				progressUpdatedAtMs: asFiniteNumber(p.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,
 				currentTool: tool,
 				currentToolArgs: tool ? toolArgs : undefined,
-				currentToolStartedAtMs: tool ? (asFiniteNumber(p.currentToolStartedAt) ?? existing?.currentToolStartedAtMs) : undefined,
+				currentToolStartedAtMs: tool
+					? (asFiniteNumber(p.currentToolStartedAt) ?? (tool === existing?.currentTool ? existing?.currentToolStartedAtMs : now))
+					: undefined,
+				longRunningTool: tool ? longRunningTool : false,
 				state: existing?.state === "attention" ? "attention" : state,
 				startedAtMs: existing?.startedAtMs ?? now,
 				source: "tool",
@@ -627,6 +788,24 @@ export class SubagentTracker {
 
 	onToolEnd(toolCallId: string, toolName: string, result: unknown, isError: boolean): void {
 		if (!SUBAGENT_TOOL_NAME_RE.test(toolName)) return;
+
+		const scheduleAction = this.scheduleToolCallActions.get(toolCallId);
+		if (scheduleAction) {
+			this.scheduleToolCallActions.delete(toolCallId);
+			let changed = false;
+			if (scheduleAction === "schedule.list") {
+				const res = asRecord(result);
+				const schedulesRec = asRecord(asRecord(res?.details)?.schedules);
+				if (Array.isArray(schedulesRec?.records)) {
+					changed = this.ingestScheduleRecords(schedulesRec.records);
+				}
+			}
+			if (this.readSchedulesFromDisk()) changed = true;
+			if (!this.scheduleWatcher) this.setupScheduleWatcher();
+			this.requestRpcSchedules();
+			if (changed) this.onChange();
+			return;
+		}
 
 		const res = asRecord(result);
 		const details = asRecord(res?.details);
@@ -687,18 +866,33 @@ export class SubagentTracker {
 		return removed;
 	}
 
+	/** Trigger an immediate refresh of schedules and background run status (used by `/statusline refresh`). */
+	refresh(): void {
+		const changed = this.readSchedulesFromDisk();
+		if (!this.scheduleWatcher) this.setupScheduleWatcher();
+		this.scheduleRpcSync(0);
+		this.requestRpcSchedules();
+		if (changed) this.onChange();
+	}
+
 	reset(): void {
 		this.tasks.clear();
+		this.closeAllAsyncWatchers();
+		this.closeScheduleWatcher();
 		this.asyncDirs.clear();
 		this.toolPrompts.clear();
 		this.toolToRunId.clear();
 		this.asyncToolCallIds.clear();
+		this.scheduleToolCallActions.clear();
+		this.schedules.clear();
+		this.cwd = undefined;
 		if (this.rpcDebounceTimer) {
 			clearTimeout(this.rpcDebounceTimer);
 			this.rpcDebounceTimer = undefined;
 		}
 		this.rpcInFlight = false;
 		this.rpcResyncNeeded = false;
+		this.rpcSchedulesInFlight = false;
 	}
 
 	detach(): void {
@@ -706,6 +900,8 @@ export class SubagentTracker {
 			clearTimeout(this.rpcDebounceTimer);
 			this.rpcDebounceTimer = undefined;
 		}
+		this.closeAllAsyncWatchers();
+		this.closeScheduleWatcher();
 		for (const unsub of this.unsubscribes) {
 			try {
 				unsub();
@@ -755,6 +951,11 @@ export class SubagentTracker {
 				...(item.currentTool ? { currentTool: item.currentTool } : {}),
 				...(item.currentToolArgs ? { currentToolArgs: item.currentToolArgs } : {}),
 				...(item.currentToolStartedAtMs !== undefined ? { currentToolStartedAtMs: item.currentToolStartedAtMs } : {}),
+				...(item.longRunningTool ? { longRunningTool: true } : {}),
+				...(item.scheduleOrigin ? { scheduleOrigin: item.scheduleOrigin } : {}),
+				...(item.deadlineAtMs !== undefined ? { deadlineAtMs: item.deadlineAtMs } : {}),
+				...(item.wrapUpRequested ? { wrapUpRequested: true } : {}),
+				...(item.budgetAlert ? { budgetAlert: item.budgetAlert } : {}),
 				state: item.state,
 				...(item.statusNote ? { statusNote: item.statusNote } : {}),
 				startedAtMs: item.startedAtMs,
@@ -774,11 +975,14 @@ export class SubagentTracker {
 			return a.startedAtMs - b.startedAtMs || a.id.localeCompare(b.id);
 		});
 
+		const schedules = this.buildScheduleSummary(nowMs);
+
 		return {
 			activeCount,
 			attentionCount,
 			items: visible,
 			...(nextExpiryAtMs !== undefined ? { nextExpiryAtMs } : {}),
+			...(schedules ? { schedules } : {}),
 		};
 	}
 
@@ -826,6 +1030,9 @@ export class SubagentTracker {
 		item.currentTool = undefined;
 		item.currentToolArgs = undefined;
 		item.currentToolStartedAtMs = undefined;
+		item.longRunningTool = undefined;
+		item.wrapUpRequested = undefined;
+		item.budgetAlert = undefined;
 		if (note) item.statusNote = note;
 		item.endedAtMs = item.endedAtMs ?? nowMs;
 		item.expiresAtMs = item.endedAtMs + retainMs;
@@ -866,6 +1073,17 @@ export class SubagentTracker {
 
 		const isChain = raw.mode === "chain";
 		const stepTotal = isChain && steps.length > 1 ? steps.length : asFiniteNumber(raw.chainStepCount);
+		const scheduleOriginRec = asRecord(raw.scheduleOrigin);
+		const scheduleOrigin = cleanSingleLine(scheduleOriginRec?.name ?? scheduleOriginRec?.id, 32);
+		const runStartedAt = asFiniteNumber(raw.startedAt);
+		const runTimeoutMs = asFiniteNumber(raw.timeoutMs);
+		const deadlineAtMs =
+			asFiniteNumber(raw.deadlineAt) ??
+			(runStartedAt !== undefined && runTimeoutMs !== undefined && runTimeoutMs > 0
+				? runStartedAt + runTimeoutMs
+				: undefined);
+		const runWrapUp = raw.wrapUpRequested === true;
+		const runActivityLong = asNonEmptyString(raw.activityState) === "active_long_running";
 		let changed = false;
 
 		for (let i = 0; i < steps.length; i++) {
@@ -898,7 +1116,12 @@ export class SubagentTracker {
 			const tool = asNonEmptyString(step.currentTool);
 			const toolArgs = compactToolArgs(tool, step.currentToolArgs ?? step.currentPath);
 			const progressText = cleanSingleLine(step.progressText, 96) ?? existing?.progressText;
-			const startedAtMs = asFiniteNumber(step.startedAt) ?? existing?.startedAtMs ?? asFiniteNumber(raw.startedAt) ?? nowMs;
+			const startedAtMs = asFiniteNumber(step.startedAt) ?? existing?.startedAtMs ?? runStartedAt ?? nowMs;
+			const stepActivityLong = asNonEmptyString(step.activityState) === "active_long_running" || runActivityLong;
+			const wrapUpRequested = step.wrapUpRequested === true || runWrapUp;
+			const budgetAlert = extractBudgetAlert(step, raw);
+			const resolvedScheduleOrigin = scheduleOrigin ?? existing?.scheduleOrigin;
+			const resolvedDeadline = deadlineAtMs ?? existing?.deadlineAtMs;
 
 			if (!isActiveSubagentState(state)) {
 				const endedAtMs = asFiniteNumber(step.endedAt) ?? existing?.endedAtMs ?? nowMs;
@@ -916,6 +1139,7 @@ export class SubagentTracker {
 						stepTotal: stepTotal && stepTotal > 1 ? stepTotal : existing?.stepTotal,
 						task,
 						progressText,
+						scheduleOrigin: resolvedScheduleOrigin,
 						state,
 						startedAtMs,
 						endedAtMs,
@@ -945,7 +1169,14 @@ export class SubagentTracker {
 				progressUpdatedAtMs: asFiniteNumber(step.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,
 				currentTool: tool,
 				currentToolArgs: tool ? toolArgs : undefined,
-				currentToolStartedAtMs: tool ? (asFiniteNumber(step.currentToolStartedAt) ?? existing?.currentToolStartedAtMs) : undefined,
+				currentToolStartedAtMs: tool
+					? (asFiniteNumber(step.currentToolStartedAt) ?? (tool === existing?.currentTool ? existing?.currentToolStartedAtMs : nowMs))
+					: undefined,
+				longRunningTool: tool ? stepActivityLong : false,
+				scheduleOrigin: resolvedScheduleOrigin,
+				deadlineAtMs: resolvedDeadline,
+				wrapUpRequested: wrapUpRequested || undefined,
+				budgetAlert,
 				state: existing?.state === "attention" ? "attention" : state,
 				statusNote: existing?.statusNote,
 				startedAtMs,
@@ -958,7 +1189,276 @@ export class SubagentTracker {
 		if (steps.length > 1 && this.tasks.get(runId)?.coordinator) {
 			this.tasks.delete(runId);
 		}
+		// Close watcher once the run itself reaches a terminal state
+		const runState = normalizeTaskState(raw.state);
+		if (!isActiveSubagentState(runState)) {
+			this.unregisterAsyncDir(runId);
+			if (scheduleOrigin) {
+				this.readSchedulesFromDisk();
+				this.requestRpcSchedules();
+			}
+		}
 		return changed;
+	}
+
+	// -------------------------------------------------------------------------
+	// Direct <asyncDir> fs.watch (<200ms refresh) & Project Schedule Watching
+	// -------------------------------------------------------------------------
+
+	private registerAsyncDir(runId: string, asyncDir: string): void {
+		this.asyncDirs.set(runId, asyncDir);
+		if (this.asyncWatchers.has(asyncDir) || !existsSync(asyncDir)) return;
+		try {
+			const watcher = watch(asyncDir, { persistent: false }, (_event, filename) => {
+				const name = filename ? String(filename) : undefined;
+				if (name && (name.endsWith(".lock") || name.endsWith(".tmp"))) return;
+				if (name && name !== "status.json") return;
+				const prev = this.asyncWatchTimers.get(asyncDir);
+				if (prev) clearTimeout(prev);
+				const timer = setTimeout(() => {
+					this.asyncWatchTimers.delete(asyncDir);
+					if (this.ingestStatusFile(runId, asyncDir, undefined, Date.now())) {
+						this.onChange();
+					}
+				}, ASYNC_WATCH_DEBOUNCE_MS);
+				timer.unref?.();
+				this.asyncWatchTimers.set(asyncDir, timer);
+			});
+			watcher.on("error", () => {
+				this.unwatchDir(asyncDir);
+			});
+			this.asyncWatchers.set(asyncDir, watcher);
+		} catch {
+			// Non-fatal on filesystems without fs.watch support
+		}
+	}
+
+	private unregisterAsyncDir(runId: string): void {
+		const asyncDir = this.asyncDirs.get(runId);
+		this.asyncDirs.delete(runId);
+		if (!asyncDir) return;
+		// Keep watcher only if another active runId still points to the same asyncDir
+		for (const dir of this.asyncDirs.values()) {
+			if (dir === asyncDir) return;
+		}
+		this.unwatchDir(asyncDir);
+	}
+
+	private unwatchDir(asyncDir: string): void {
+		const timer = this.asyncWatchTimers.get(asyncDir);
+		if (timer) {
+			clearTimeout(timer);
+			this.asyncWatchTimers.delete(asyncDir);
+		}
+		const watcher = this.asyncWatchers.get(asyncDir);
+		if (watcher) {
+			this.asyncWatchers.delete(asyncDir);
+			try {
+				watcher.close();
+			} catch {
+				// ignore
+			}
+		}
+	}
+
+	private closeAllAsyncWatchers(): void {
+		for (const timer of this.asyncWatchTimers.values()) clearTimeout(timer);
+		this.asyncWatchTimers.clear();
+		for (const watcher of this.asyncWatchers.values()) {
+			try {
+				watcher.close();
+			} catch {
+				// ignore
+			}
+		}
+		this.asyncWatchers.clear();
+	}
+
+	private readSchedulesFromDisk(): boolean {
+		if (!this.cwd) return false;
+		const schedulesDir = join(resolve(this.cwd), ".pi", "subagents", "schedules");
+		if (!existsSync(schedulesDir)) {
+			if (this.schedules.size > 0) {
+				this.schedules.clear();
+				return true;
+			}
+			return false;
+		}
+		const found: unknown[] = [];
+		try {
+			for (const entry of readdirSync(schedulesDir, { withFileTypes: true })) {
+				if (!entry.isDirectory()) continue;
+				const file = join(schedulesDir, entry.name, "schedule.json");
+				if (!existsSync(file)) continue;
+				try {
+					found.push(JSON.parse(readFileSync(file, "utf8")));
+				} catch {
+					// Skip malformed/mid-write schedule file
+				}
+			}
+		} catch {
+			return false;
+		}
+		return this.ingestScheduleRecords(found);
+	}
+
+	private setupScheduleWatcher(): void {
+		this.closeScheduleWatcher();
+		if (!this.cwd) return;
+		const schedulesDir = join(resolve(this.cwd), ".pi", "subagents", "schedules");
+		if (!existsSync(schedulesDir)) return;
+		const onFsEvent = (_event: string, filename: string | Buffer | null) => {
+			const name = typeof filename === "string" ? filename : filename?.toString("utf8");
+			if (name && (name.endsWith(".lock") || name.endsWith(".tmp"))) return;
+			if (this.scheduleWatchTimer) clearTimeout(this.scheduleWatchTimer);
+			this.scheduleWatchTimer = setTimeout(() => {
+				this.scheduleWatchTimer = undefined;
+				if (this.readSchedulesFromDisk()) this.onChange();
+			}, 150);
+			this.scheduleWatchTimer.unref?.();
+		};
+		try {
+			this.scheduleWatcher = watch(schedulesDir, { persistent: false, recursive: true }, onFsEvent);
+			this.scheduleWatcher.on("error", () => this.closeScheduleWatcher());
+		} catch {
+			try {
+				this.scheduleWatcher = watch(schedulesDir, { persistent: false }, onFsEvent);
+				this.scheduleWatcher.on("error", () => this.closeScheduleWatcher());
+			} catch {
+				// Non-fatal
+			}
+		}
+	}
+
+	private closeScheduleWatcher(): void {
+		if (this.scheduleWatchTimer) {
+			clearTimeout(this.scheduleWatchTimer);
+			this.scheduleWatchTimer = undefined;
+		}
+		if (this.scheduleWatcher) {
+			try {
+				this.scheduleWatcher.close();
+			} catch {
+				// ignore
+			}
+			this.scheduleWatcher = undefined;
+		}
+	}
+
+	private ingestScheduleRecords(records: readonly unknown[]): boolean {
+		const nextMap = new Map<string, ScheduleEntry>();
+		for (const raw of records) {
+			const parsed = parseScheduleRecord(raw);
+			if (parsed) nextMap.set(parsed.id, parsed);
+		}
+		let changed = nextMap.size !== this.schedules.size;
+		if (!changed) {
+			for (const [id, entry] of nextMap) {
+				const prev = this.schedules.get(id);
+				if (
+					!prev ||
+					prev.name !== entry.name ||
+					prev.paused !== entry.paused ||
+					prev.activeRunId !== entry.activeRunId ||
+					prev.nextRunAtMs !== entry.nextRunAtMs
+				) {
+					changed = true;
+					break;
+				}
+			}
+		}
+		if (changed) {
+			this.schedules.clear();
+			for (const [id, entry] of nextMap) this.schedules.set(id, entry);
+		}
+		return changed;
+	}
+
+	private buildScheduleSummary(nowMs: number): ScheduleSummary | undefined {
+		if (this.schedules.size === 0) return undefined;
+		let activeCount = 0;
+		let pausedCount = 0;
+		let runningCount = 0;
+		let nextName: string | undefined;
+		let nextRunAtMs: number | undefined;
+
+		for (const sched of this.schedules.values()) {
+			if (sched.paused) {
+				pausedCount += 1;
+				continue;
+			}
+			activeCount += 1;
+			if (sched.activeRunId) runningCount += 1;
+			if (sched.nextRunAtMs !== undefined && sched.nextRunAtMs > nowMs - 60_000) {
+				if (nextRunAtMs === undefined || sched.nextRunAtMs < nextRunAtMs) {
+					nextRunAtMs = sched.nextRunAtMs;
+					nextName = sched.name;
+				}
+			}
+		}
+
+		if (activeCount === 0 && pausedCount === 0) return undefined;
+		return {
+			activeCount,
+			pausedCount,
+			runningCount,
+			...(nextName ? { nextName } : {}),
+			...(nextRunAtMs !== undefined ? { nextRunAtMs } : {}),
+		};
+	}
+
+	private requestRpcSchedules(): void {
+		const events = this.events;
+		if (!events || this.rpcSchedulesInFlight) return;
+		this.rpcSchedulesInFlight = true;
+
+		const requestId = `sl-sched-${randomUUID()}`;
+		const replyChannel = `${RPC_REPLY_PREFIX}${requestId}`;
+		let settled = false;
+		let unsub: (() => void) | undefined;
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			if (timeout) clearTimeout(timeout);
+			try {
+				unsub?.();
+			} catch {
+				// ignore
+			}
+			this.rpcSchedulesInFlight = false;
+		};
+
+		const maybeUnsub = events.on(replyChannel, (raw) => {
+			const reply = asRecord(raw);
+			if (reply?.success === true) {
+				const schedulesRec = asRecord(asRecord(asRecord(reply.data)?.details)?.schedules);
+				if (Array.isArray(schedulesRec?.records)) {
+					if (!this.scheduleWatcher) this.setupScheduleWatcher();
+					if (this.ingestScheduleRecords(schedulesRec.records)) {
+						this.onChange();
+					}
+				}
+			}
+			finish();
+		});
+		if (typeof maybeUnsub === "function") unsub = maybeUnsub;
+
+		timeout = setTimeout(finish, RPC_TIMEOUT_MS);
+		timeout.unref?.();
+
+		try {
+			events.emit(RPC_REQUEST_EVENT, {
+				version: 1,
+				requestId,
+				method: "manage",
+				params: { action: "schedule.list" },
+				source: { extension: "statusline" },
+			});
+		} catch {
+			finish();
+		}
 	}
 
 	/** Coalesced in-process RPC `status` fetch (no polling timer; follows pi-subagents host guidance). */
@@ -1033,7 +1533,10 @@ export class SubagentTracker {
 
 	private ingestRpcStatus(data: Record<string, unknown>, nowMs: number): boolean {
 		const snapshot = asRecord(data.asyncSnapshot);
-		const runs = Array.isArray(snapshot?.runs) ? snapshot.runs : [];
+		const hasAuthoritativeSnapshot = snapshot !== undefined && Array.isArray(snapshot.runs);
+		const runs = hasAuthoritativeSnapshot ? (snapshot.runs as unknown[]) : [];
+		const seenActiveIds = new Set<string>();
+		const seenActiveRunIds = new Set<string>();
 		let changed = false;
 
 		const walkNode = (nodeRaw: unknown, parentRunId?: string): void => {
@@ -1046,18 +1549,34 @@ export class SubagentTracker {
 			const children = Array.isArray(node.children) ? node.children : [];
 			const runId = parentRunId ?? id;
 
+			// Reload recovery: if we don't know this active run's asyncDir yet, locate status.json on disk
+			if (!this.asyncDirs.has(runId)) {
+				const discoveredDir = findAsyncDirOnDisk(runId);
+				if (discoveredDir) {
+					this.registerAsyncDir(runId, discoveredDir);
+					if (this.ingestStatusFile(runId, discoveredDir, undefined, nowMs)) {
+						changed = true;
+					}
+				}
+			}
+
 			// Recurse into child step/nested nodes; skip container workflow shells that have children
 			if (children.length > 0 && (kind === "workflow" || kind === "subagent")) {
+				seenActiveRunIds.add(runId);
 				for (const child of children) walkNode(child, runId);
 				if (this.tasks.get(id)?.coordinator) this.tasks.delete(id);
 				return;
 			}
-			if (kind === "workflow") return;
+			if (kind === "workflow") {
+				seenActiveRunIds.add(runId);
+				return;
+			}
 
 			const state = normalizeTaskState(node.state);
 			const existing = this.tasks.get(id);
 			const activity = asRecord(node.activity);
 			const tool = asNonEmptyString(activity?.currentTool);
+			const longRunningTool = asNonEmptyString(activity?.state) === "active_long_running";
 			const progressText = cleanSingleLine(node.progressText, 96) ?? existing?.progressText;
 			const agent = asNonEmptyString(node.agent) ?? existing?.agent ?? cleanSingleLine(node.label, 40) ?? "subagent";
 			const rawLabel = cleanSingleLine(node.label, 40);
@@ -1089,6 +1608,9 @@ export class SubagentTracker {
 				return;
 			}
 
+			seenActiveIds.add(id);
+			seenActiveRunIds.add(runId);
+
 			this.upsertTask(id, {
 				...(existing ?? {}),
 				id,
@@ -1099,7 +1621,10 @@ export class SubagentTracker {
 				progressUpdatedAtMs: asFiniteNumber(node.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,
 				currentTool: tool ?? existing?.currentTool,
 				currentToolArgs: tool ? (tool === existing?.currentTool ? existing?.currentToolArgs : undefined) : undefined,
-				currentToolStartedAtMs: asFiniteNumber(activity?.currentToolStartedAt) ?? existing?.currentToolStartedAtMs,
+				currentToolStartedAtMs: tool
+					? (asFiniteNumber(activity?.currentToolStartedAt) ?? existing?.currentToolStartedAtMs)
+					: undefined,
+				longRunningTool: tool ? (longRunningTool || existing?.longRunningTool || false) : false,
 				state: existing?.state === "attention" ? "attention" : state,
 				startedAtMs,
 				source: existing?.source === "status_file" ? "status_file" : "rpc",
@@ -1121,6 +1646,7 @@ export class SubagentTracker {
 				const key = asNonEmptyString(entry.key);
 				const agent = asNonEmptyString(entry.agent);
 				if (!key || !agent || agent === "workflow") continue;
+				seenActiveIds.add(key);
 				// Don't duplicate an already-tracked active item for the same agent from tool/events
 				const alreadyTracked = [...this.tasks.values()].some(
 					(t) => isActiveSubagentState(t.state) && t.agent === agent && t.source !== "rpc",
@@ -1138,6 +1664,31 @@ export class SubagentTracker {
 					source: "rpc",
 				});
 				changed = true;
+			}
+		}
+
+		// Authoritative stale reconciliation: retire zombie async tasks missing from snapshot after launch grace window
+		if (hasAuthoritativeSnapshot) {
+			for (const [key, item] of [...this.tasks.entries()]) {
+				if (item.source === "tool" || item.source === "slash") continue;
+				if (!isActiveSubagentState(item.state)) continue;
+				if (seenActiveIds.has(item.id) || (item.runId && seenActiveRunIds.has(item.runId))) continue;
+				if (nowMs - item.startedAtMs < STALE_RECONCILE_GRACE_MS) continue;
+
+				// Re-check disk status.json once before retiring so we preserve final failed/completed status
+				const asyncDir = item.asyncDir ?? (item.runId ? this.asyncDirs.get(item.runId) : undefined);
+				if (asyncDir && item.runId) {
+					this.ingestStatusFile(item.runId, asyncDir, undefined, nowMs);
+					const refreshed = this.tasks.get(key);
+					if (!refreshed || !isActiveSubagentState(refreshed.state)) {
+						changed = true;
+						continue;
+					}
+				}
+				if (this.finalizeTask(key, "completed", undefined, nowMs)) {
+					if (item.runId) this.unregisterAsyncDir(item.runId);
+					changed = true;
+				}
 			}
 		}
 

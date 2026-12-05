@@ -47,6 +47,7 @@ export interface StatuslineConfig {
 		enabled: boolean;
 		maxVisible: number;
 		retainCompletedSec: number;
+		showSchedules: boolean;
 	};
 }
 
@@ -152,6 +153,11 @@ export interface GitStatusSnapshot {
 
 export type SubagentTaskState = "running" | "queued" | "attention" | "paused" | "completed" | "failed" | "stopped";
 
+export interface SubagentBudgetAlert {
+	label: string;
+	severity: "amber" | "error";
+}
+
 export interface SubagentTaskItem {
 	id: string;
 	agent: string;
@@ -165,6 +171,11 @@ export interface SubagentTaskItem {
 	currentTool?: string;
 	currentToolArgs?: string;
 	currentToolStartedAtMs?: number;
+	longRunningTool?: boolean;
+	scheduleOrigin?: string;
+	deadlineAtMs?: number;
+	wrapUpRequested?: boolean;
+	budgetAlert?: SubagentBudgetAlert;
 	state: SubagentTaskState;
 	statusNote?: string;
 	startedAtMs: number;
@@ -173,11 +184,20 @@ export interface SubagentTaskItem {
 	source: "events" | "rpc" | "status_file" | "tool" | "slash";
 }
 
+export interface ScheduleSummary {
+	activeCount: number;
+	pausedCount: number;
+	runningCount: number;
+	nextName?: string;
+	nextRunAtMs?: number;
+}
+
 export interface SubagentSnapshot {
 	activeCount: number;
 	attentionCount: number;
 	items: SubagentTaskItem[];
 	nextExpiryAtMs?: number;
+	schedules?: ScheduleSummary;
 }
 
 export interface ModelSnapshot {

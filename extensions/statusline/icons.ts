@@ -51,6 +51,7 @@ export const ICONS = {
 	queued: "\uF252", // nf-fa-hourglass_half
 	paused: "\uF04C", // nf-fa-pause
 	failed: "\uF00D", // nf-fa-times
+	schedule: "\uF073", // nf-fa-calendar
 	warning: "\uF071", // nf-fa-warning
 	plugin: "\uF12E", // nf-fa-puzzle_piece
 	sep: "·",
@@ -100,6 +101,7 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.subagent,
 	ICONS.tool,
 	ICONS.progress,
+	ICONS.schedule,
 	ICONS.warning,
 	ICONS.plugin,
 ]);

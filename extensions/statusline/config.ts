@@ -47,6 +47,7 @@ export const DEFAULT_CONFIG: StatuslineConfig = {
 		enabled: true,
 		maxVisible: 3,
 		retainCompletedSec: 30,
+		showSchedules: true,
 	},
 };
 
@@ -139,6 +140,7 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 			enabled: asBool(subObj.enabled, DEFAULT_CONFIG.subagents.enabled),
 			maxVisible: asInt(subObj.maxVisible, 1, 5, DEFAULT_CONFIG.subagents.maxVisible),
 			retainCompletedSec: asInt(subObj.retainCompletedSec, 0, 300, DEFAULT_CONFIG.subagents.retainCompletedSec),
+			showSchedules: asBool(subObj.showSchedules, DEFAULT_CONFIG.subagents.showSchedules),
 		},
 	};
 }
