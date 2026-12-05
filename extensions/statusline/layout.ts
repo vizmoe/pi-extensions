@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
@@ -19,6 +20,9 @@ import {
 	contextSeverityColor,
 	costTone,
 	ICONS,
+	iconGap,
+	iconLabel,
+	isWideIcon,
 	outputRateTone,
 	paintTone,
 	quotaResetTone,
@@ -54,8 +58,9 @@ const MIN_ZONE_GAP = 2;
 // ---------------------------------------------------------------------------
 
 function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment {
+	const gap = iconGap(ICONS.model);
 	if (!snap.model) {
-		const fallback = `${theme.fg("dim", ICONS.model)} ${theme.fg("muted", "no-model")}`;
+		const fallback = `${theme.fg("dim", ICONS.model)}${gap}${theme.fg("muted", "no-model")}`;
 		return {
 			id: "model",
 			priority: 1,
@@ -77,9 +82,9 @@ function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment 
 		zone: "left",
 		droppable: false,
 		variants: {
-			full: `${icon} ${theme.fg("text", fullLabel)}`,
-			compact: `${icon} ${theme.fg("text", compactLabel)}`,
-			minimal: `${icon} ${theme.fg("text", minimalLabel)}`,
+			full: `${icon}${gap}${theme.fg("text", fullLabel)}`,
+			compact: `${icon}${gap}${theme.fg("text", compactLabel)}`,
+			minimal: `${icon}${gap}${theme.fg("text", minimalLabel)}`,
 		},
 	};
 }
@@ -90,6 +95,7 @@ function buildThinkingSegment(theme: Theme, snap: StatusSnapshot): RenderedSegme
 	const color = thinkingThemeColor(level);
 	const icon = thinkingIcon(level);
 	const label = THINKING_LABELS[level];
+	const gap = iconGap(icon);
 
 	return {
 		id: "thinking",
@@ -97,8 +103,8 @@ function buildThinkingSegment(theme: Theme, snap: StatusSnapshot): RenderedSegme
 		zone: "left",
 		droppable: true,
 		variants: {
-			full: `${theme.fg(color, icon)} ${theme.fg(color, label)}`,
-			compact: `${theme.fg(color, icon)} ${theme.fg(color, label)}`,
+			full: `${theme.fg(color, icon)}${gap}${theme.fg(color, label)}`,
+			compact: `${theme.fg(color, icon)}${gap}${theme.fg(color, label)}`,
 			minimal: theme.fg(color, icon),
 		},
 	};
@@ -115,6 +121,7 @@ function buildContextSegment(
 
 	const tone = contextSeverityColor(percent);
 	const icon = paintTone(theme, tone, ICONS.context);
+	const gap = iconGap(ICONS.context);
 	const winStr = contextWindow > 0 ? formatCompactNumber(contextWindow) : "?";
 	const autoBadge = cfg.showAutoCompact && autoCompactEnabled ? ` ${theme.fg("muted", ICONS.autoCompact)}` : "";
 
@@ -127,9 +134,9 @@ function buildContextSegment(
 			zone: "left",
 			droppable: false,
 			variants: {
-				full: `${icon} ${ratio} ${pct}${autoBadge}`,
-				compact: `${icon} ${ratio} ${pct}`,
-				minimal: `${icon} ${theme.fg("muted", "?")}`,
+				full: `${icon}${gap}${ratio} ${pct}${autoBadge}`,
+				compact: `${icon}${gap}${ratio} ${pct}`,
+				minimal: `${icon}${gap}${theme.fg("muted", "?")}`,
 			},
 		};
 	}
@@ -146,9 +153,9 @@ function buildContextSegment(
 		zone: "left",
 		droppable: false,
 		variants: {
-			full: `${icon} ${bar}${ratioText} ${pctText}${autoBadge}`,
-			compact: `${icon} ${ratioText} ${pctText}`,
-			minimal: `${icon} ${paintTone(theme, tone, formatContextPercent(percent))}`,
+			full: `${icon}${gap}${bar}${ratioText} ${pctText}${autoBadge}`,
+			compact: `${icon}${gap}${ratioText} ${pctText}`,
+			minimal: `${icon}${gap}${paintTone(theme, tone, formatContextPercent(percent))}`,
 		},
 	};
 }
@@ -172,7 +179,7 @@ function formatQuotaWindowFull(
 	const label = theme.fg("muted", win.label);
 	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
 	const resetTone = quotaResetTone(win.remainingPercent, win.resetsAtMs, nowMs);
-	const resetStr = reset ? ` ${paintTone(theme, resetTone, `${ICONS.reset} ${reset}`)}` : "";
+	const resetStr = reset ? ` ${paintTone(theme, resetTone, iconLabel(ICONS.reset, reset))}` : "";
 	return `${label} ${bar}${pctStr}${resetStr}`;
 }
 
@@ -187,7 +194,7 @@ function formatQuotaWindowCompact(
 	const pctStr = paintTone(theme, tone, formatPercent(pctValue));
 	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
 	const resetTone = quotaResetTone(win.remainingPercent, win.resetsAtMs, nowMs);
-	const resetStr = reset ? ` ${paintTone(theme, resetTone, `${ICONS.reset} ${reset}`)}` : "";
+	const resetStr = reset ? ` ${paintTone(theme, resetTone, iconLabel(ICONS.reset, reset))}` : "";
 	return `${theme.fg("muted", win.label)} ${pctStr}${resetStr}`;
 }
 
@@ -201,15 +208,15 @@ function formatGroupPeerCompact(
 	if (!primary && peer.balance) {
 		const bTone = balanceTone(peer.balance);
 		const balIcon = paintTone(theme, bTone === "text" ? "success" : bTone, ICONS.balance);
-		return `${balIcon} ${theme.fg("muted", peer.providerLabel)} ${paintTone(theme, bTone, peer.balance)}`;
+		return `${balIcon}${iconGap(ICONS.balance)}${theme.fg("muted", peer.providerLabel)} ${paintTone(theme, bTone, peer.balance)}`;
 	}
 	if (!primary) return undefined;
 	const tone = quotaSeverityColor(primary.remainingPercent);
 	const pctValue = cfg.display === "remaining" ? primary.remainingPercent : primary.usedPercent;
 	const reset = cfg.showResetTime ? formatResetCountdown(primary.resetsAtMs, nowMs) : undefined;
 	const resetTone = quotaResetTone(primary.remainingPercent, primary.resetsAtMs, nowMs);
-	const resetStr = reset ? ` ${paintTone(theme, resetTone, `${ICONS.reset} ${reset}`)}` : "";
-	return `${paintTone(theme, tone, ICONS.quota)} ${theme.fg("muted", peer.providerLabel)} ${theme.fg("muted", primary.label)} ${paintTone(theme, tone, formatPercent(pctValue))}${resetStr}`;
+	const resetStr = reset ? ` ${paintTone(theme, resetTone, iconLabel(ICONS.reset, reset))}` : "";
+	return `${paintTone(theme, tone, ICONS.quota)}${iconGap(ICONS.quota)}${theme.fg("muted", peer.providerLabel)} ${theme.fg("muted", primary.label)} ${paintTone(theme, tone, formatPercent(pctValue))}${resetStr}`;
 }
 
 function buildQuotaSegment(
@@ -224,8 +231,9 @@ function buildQuotaSegment(
 
 	const iconTone = primary ? quotaSeverityColor(primary.remainingPercent) : "success";
 	const icon = paintTone(theme, q.stale ? "dim" : iconTone, ICONS.quota);
+	const quotaGap = iconGap(ICONS.quota);
 	const staleTag = q.stale ? theme.fg("dim", "~") : "";
-	const routeBadge = q.viaLastServed ? `${theme.fg("muted", ICONS.route)} ` : "";
+	const routeBadge = q.viaLastServed ? `${theme.fg("muted", ICONS.route)}${iconGap(ICONS.route)}` : "";
 	const providerTag = `${routeBadge}${theme.fg("muted", q.providerLabel)}`;
 
 	// Format secondary peers in a routing group (shown in full tier when space permits)
@@ -239,6 +247,7 @@ function buildQuotaSegment(
 	if (!primary && q.balance) {
 		const bTone = q.stale ? "dim" : balanceTone(q.balance);
 		const balIcon = paintTone(theme, bTone === "text" ? "success" : bTone, ICONS.balance);
+		const balGap = iconGap(ICONS.balance);
 		const bal = paintTone(theme, bTone, q.balance);
 		return {
 			id: "quota",
@@ -246,9 +255,9 @@ function buildQuotaSegment(
 			zone,
 			droppable: true,
 			variants: {
-				full: `${balIcon} ${providerTag} ${bal}${staleTag}${peersSuffix}`,
-				compact: `${balIcon} ${routeBadge}${bal}${staleTag}`,
-				minimal: `${balIcon} ${bal}`,
+				full: `${balIcon}${balGap}${providerTag} ${bal}${staleTag}${peersSuffix}`,
+				compact: `${balIcon}${balGap}${routeBadge}${bal}${staleTag}`,
+				minimal: `${balIcon}${balGap}${bal}`,
 			},
 		};
 	}
@@ -265,15 +274,17 @@ function buildQuotaSegment(
 		const bTone = balanceTone(q.balance);
 		const balIconTone = bTone === "text" ? "syntaxString" : bTone;
 		const balTextTone = bTone === "text" ? "muted" : bTone;
-		extras.push(`${paintTone(theme, balIconTone, ICONS.balance)} ${paintTone(theme, balTextTone, q.balance)}`);
+		extras.push(
+			`${paintTone(theme, balIconTone, ICONS.balance)}${iconGap(ICONS.balance)}${paintTone(theme, balTextTone, q.balance)}`,
+		);
 	}
 	if (q.resetCards && q.resetCards > 0) {
 		const resetTone = bankedResetTone(q.resetCardExpiresAtMs, snap.nowMs);
 		const exp = cfg.showResetTime ? formatResetCountdown(q.resetCardExpiresAtMs, snap.nowMs) : undefined;
 		const expText = exp ? ` (${exp})` : "";
-		extras.push(paintTone(theme, resetTone, `${ICONS.resetCard} ${q.resetCards}${expText}`));
+		extras.push(paintTone(theme, resetTone, iconLabel(ICONS.resetCard, `${q.resetCards}${expText}`)));
 	}
-	const extraText = extras.length > 0 ? ` ${extras.join(" ")}` : "";
+	const extraText = extras.length > 0 ? `  ${extras.join("  ")}` : "";
 
 	// Compact tier: most constrained window + reset countdown (single active member)
 	const compactWin = formatQuotaWindowCompact(theme, primary, cfg, snap.nowMs);
@@ -285,8 +296,8 @@ function buildQuotaSegment(
 	const minReset = cfg.showResetTime ? formatResetCountdown(primary.resetsAtMs, snap.nowMs) : undefined;
 	const minResetTone = quotaResetTone(primary.remainingPercent, primary.resetsAtMs, snap.nowMs);
 	const minimal = minReset
-		? `${icon} ${minPct} ${paintTone(theme, minResetTone, `${ICONS.reset} ${minReset}`)}`
-		: `${icon} ${minPct}`;
+		? `${icon}${quotaGap}${minPct} ${paintTone(theme, minResetTone, iconLabel(ICONS.reset, minReset))}`
+		: `${icon}${quotaGap}${minPct}`;
 
 	return {
 		id: "quota",
@@ -294,8 +305,8 @@ function buildQuotaSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${providerTag} ${winParts.join(theme.fg("dim", " / "))}${extraText}${staleTag}${peersSuffix}`,
-			compact: `${icon} ${compactWin}${staleTag}`,
+			full: `${icon}${quotaGap}${providerTag} ${winParts.join(theme.fg("dim", " / "))}${extraText}${staleTag}${peersSuffix}`,
+			compact: `${icon}${quotaGap}${compactWin}${staleTag}`,
 			minimal,
 		},
 	};
@@ -314,6 +325,7 @@ function buildTokensPerSecondSegment(
 	const rateTone = outputRateTone(tokensPerSecond);
 	const iconTone = rateTone === "text" ? "syntaxVariable" : rateTone;
 	const icon = paintTone(theme, iconTone, ICONS.speed);
+	const gap = iconGap(ICONS.speed);
 	const fullVal = formatTokensPerSecond(tokensPerSecond, false);
 	const compactVal = formatTokensPerSecond(tokensPerSecond, true);
 	const rawNum = tokensPerSecond < 10 ? tokensPerSecond.toFixed(1) : `${Math.round(tokensPerSecond)}`;
@@ -329,9 +341,9 @@ function buildTokensPerSecondSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${paintTone(theme, rateTone, numPart)} ${theme.fg("dim", unitPart)}`,
-			compact: `${icon} ${paintTone(theme, rateTone, compactNum)}${theme.fg("dim", compactUnit)}`,
-			minimal: `${icon} ${paintTone(theme, rateTone, rawNum)}${theme.fg("dim", "t/s")}`,
+			full: `${icon}${gap}${paintTone(theme, rateTone, numPart)} ${theme.fg("dim", unitPart)}`,
+			compact: `${icon}${gap}${paintTone(theme, rateTone, compactNum)}${theme.fg("dim", compactUnit)}`,
+			minimal: `${icon}${gap}${paintTone(theme, rateTone, rawNum)}${theme.fg("dim", "t/s")}`,
 		},
 	};
 }
@@ -345,18 +357,23 @@ function buildLastRoundSegment(
 	if (!cfg.enabled || !snap.lastRound) return undefined;
 	const r = snap.lastRound;
 	const icon = theme.fg("mdLink", ICONS.lastRound);
+	const gap = iconGap(ICONS.lastRound);
 	const costStr = paintTone(theme, costTone(r.cost, "round"), formatCost(r.cost));
 	const partialMark = r.partial ? ` ${paintTone(theme, "amber", ICONS.spinner)}` : "";
 
-	const inPart = `${theme.fg("mdLink", ICONS.tokenIn)}${theme.fg("dim", formatCompactNumber(r.input))}`;
-	const outPart = `${theme.fg("success", ICONS.tokenOut)}${theme.fg("dim", formatCompactNumber(r.output))}`;
+	const inPart = `${theme.fg("mdLink", ICONS.tokenIn)}${iconGap(ICONS.tokenIn)}${theme.fg("dim", formatCompactNumber(r.input))}`;
+	const outPart = `${theme.fg("success", ICONS.tokenOut)}${iconGap(ICONS.tokenOut)}${theme.fg("dim", formatCompactNumber(r.output))}`;
 	const tokenParts = [inPart, outPart];
 	if (cfg.showCache && r.cacheRead > 0) {
 		const hitTone = cacheHitTone(r.cacheRead, r.input, r.cacheWrite);
-		tokenParts.push(`${paintTone(theme, hitTone, ICONS.cacheRead)}${paintTone(theme, hitTone === "success" ? "success" : "dim", formatCompactNumber(r.cacheRead))}`);
+		tokenParts.push(
+			`${paintTone(theme, hitTone, ICONS.cacheRead)}${iconGap(ICONS.cacheRead)}${paintTone(theme, hitTone === "success" ? "success" : "dim", formatCompactNumber(r.cacheRead))}`,
+		);
 	}
 	if (cfg.showCache && r.cacheWrite > 0) {
-		tokenParts.push(`${theme.fg("accent", ICONS.cacheWrite)}${theme.fg("dim", formatCompactNumber(r.cacheWrite))}`);
+		tokenParts.push(
+			`${theme.fg("accent", ICONS.cacheWrite)}${iconGap(ICONS.cacheWrite)}${theme.fg("dim", formatCompactNumber(r.cacheWrite))}`,
+		);
 	}
 
 	return {
@@ -365,9 +382,9 @@ function buildLastRoundSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${tokenParts.join(" ")} ${costStr}${partialMark}`,
-			compact: `${icon} ${inPart} ${outPart} ${costStr}${partialMark}`,
-			minimal: `${icon} ${costStr}${partialMark}`,
+			full: `${icon}${gap}${tokenParts.join(" ")} ${costStr}${partialMark}`,
+			compact: `${icon}${gap}${inPart} ${outPart} ${costStr}${partialMark}`,
+			minimal: `${icon}${gap}${costStr}${partialMark}`,
 		},
 	};
 }
@@ -384,9 +401,10 @@ function buildSessionTotalSegment(
 
 	const spendTone = costTone(s.cost, "session");
 	const icon = paintTone(theme, spendTone === "text" ? "syntaxString" : spendTone, ICONS.sessionTotal);
+	const gap = iconGap(ICONS.sessionTotal);
 	const costStr = paintTone(theme, spendTone, formatCost(s.cost));
 	const tokStr = cfg.showTokens
-		? `${theme.fg("muted", ICONS.tokens)} ${theme.fg("dim", formatCompactNumber(s.totalTokens))} `
+		? `${theme.fg("muted", ICONS.tokens)}${iconGap(ICONS.tokens)}${theme.fg("dim", formatCompactNumber(s.totalTokens))} `
 		: "";
 
 	return {
@@ -395,9 +413,9 @@ function buildSessionTotalSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${tokStr}${costStr}`,
-			compact: `${icon} ${costStr}`,
-			minimal: `${icon} ${costStr}`,
+			full: `${icon}${gap}${tokStr}${costStr}`,
+			compact: `${icon}${gap}${costStr}`,
+			minimal: `${icon}${gap}${costStr}`,
 		},
 	};
 }
@@ -405,10 +423,11 @@ function buildSessionTotalSegment(
 function buildCwdSegment(theme: Theme, snap: StatusSnapshot, enabled: boolean): RenderedSegment | undefined {
 	if (!enabled || !snap.cwd) return undefined;
 	const icon = theme.fg("mdLink", ICONS.folder);
+	const gap = iconGap(ICONS.folder);
 	const fullPath = formatCwd(snap.cwd, "full");
 	const shortPath = formatCwd(snap.cwd, "compact");
 	const sessionSuffix = snap.sessionName
-		? ` ${theme.fg("accent", ICONS.sessionTag)} ${theme.fg("dim", snap.sessionName)}`
+		? ` ${theme.fg("accent", ICONS.sessionTag)}${iconGap(ICONS.sessionTag)}${theme.fg("dim", snap.sessionName)}`
 		: "";
 
 	return {
@@ -417,9 +436,9 @@ function buildCwdSegment(theme: Theme, snap: StatusSnapshot, enabled: boolean): 
 		zone: "left",
 		droppable: true,
 		variants: {
-			full: `${icon} ${theme.fg("muted", fullPath)}${sessionSuffix}`,
-			compact: `${icon} ${theme.fg("muted", shortPath)}`,
-			minimal: `${icon} ${theme.fg("muted", shortPath)}`,
+			full: `${icon}${gap}${theme.fg("muted", fullPath)}${sessionSuffix}`,
+			compact: `${icon}${gap}${theme.fg("muted", shortPath)}`,
+			minimal: `${icon}${gap}${theme.fg("muted", shortPath)}`,
 		},
 	};
 }
@@ -432,27 +451,35 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 	const hasConflictOrOp = g.conflicted > 0 || g.operation !== undefined;
 
 	const iconTone = hasConflictOrOp ? "error" : dirtyTotal > 0 ? "amber" : "success";
-	const icon = paintTone(theme, iconTone, g.detached ? ICONS.detached : ICONS.branch);
+	const rawIcon = g.detached ? ICONS.detached : ICONS.branch;
+	const icon = paintTone(theme, iconTone, rawIcon);
+	const gap = iconGap(rawIcon);
 	const branchTone = hasConflictOrOp ? "error" : g.detached ? "amber" : "text";
 	const branchText = paintTone(theme, branchTone, branch);
-	const opBadge = g.operation ? ` ${theme.fg("error", `${ICONS.merge} ${g.operation.toUpperCase()}`)}` : "";
+	const opBadge = g.operation ? ` ${theme.fg("error", iconLabel(ICONS.merge, g.operation.toUpperCase()))}` : "";
 
 	const flags: string[] = [];
-	if (g.conflicted > 0) flags.push(theme.fg("error", `${ICONS.warning}${g.conflicted}`));
-	if (g.staged > 0) flags.push(theme.fg("toolDiffAdded", `${ICONS.staged}${g.staged}`));
-	if (g.unstaged > 0) flags.push(paintTone(theme, "amber", `${ICONS.unstaged}${g.unstaged}`));
-	if (cfg.showUntracked && g.untracked > 0) flags.push(theme.fg("muted", `${ICONS.untracked}${g.untracked}`));
-	if (cfg.showAheadBehind && g.ahead > 0) flags.push(theme.fg("mdLink", `${ICONS.ahead}${g.ahead}`));
-	if (cfg.showAheadBehind && g.behind > 0) flags.push(paintTone(theme, "amber", `${ICONS.behind}${g.behind}`));
+	if (g.conflicted > 0) flags.push(theme.fg("error", iconLabel(ICONS.warning, String(g.conflicted))));
+	if (g.staged > 0) flags.push(theme.fg("toolDiffAdded", iconLabel(ICONS.staged, String(g.staged))));
+	if (g.unstaged > 0) flags.push(paintTone(theme, "amber", iconLabel(ICONS.unstaged, String(g.unstaged))));
+	if (cfg.showUntracked && g.untracked > 0) {
+		flags.push(theme.fg("muted", iconLabel(ICONS.untracked, String(g.untracked))));
+	}
+	if (cfg.showAheadBehind && g.ahead > 0) flags.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
+	if (cfg.showAheadBehind && g.behind > 0) {
+		flags.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
+	}
 
 	const fullFlags =
-		flags.length > 0 ? ` ${flags.join(" ")}` : g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
+		flags.length > 0 ? `  ${flags.join("  ")}` : g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
 
 	const compactParts: string[] = [];
-	if (g.conflicted > 0) compactParts.push(theme.fg("error", `${ICONS.warning}${g.conflicted}`));
-	else if (dirtyTotal > 0) compactParts.push(paintTone(theme, "amber", `${ICONS.unstaged}${dirtyTotal}`));
-	if (cfg.showAheadBehind && g.ahead > 0) compactParts.push(theme.fg("mdLink", `${ICONS.ahead}${g.ahead}`));
-	if (cfg.showAheadBehind && g.behind > 0) compactParts.push(paintTone(theme, "amber", `${ICONS.behind}${g.behind}`));
+	if (g.conflicted > 0) compactParts.push(theme.fg("error", iconLabel(ICONS.warning, String(g.conflicted))));
+	else if (dirtyTotal > 0) compactParts.push(paintTone(theme, "amber", iconLabel(ICONS.unstaged, String(dirtyTotal))));
+	if (cfg.showAheadBehind && g.ahead > 0) compactParts.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
+	if (cfg.showAheadBehind && g.behind > 0) {
+		compactParts.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
+	}
 	const compactSuffix =
 		compactParts.length > 0 ? ` ${compactParts.join(" ")}` : g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
 
@@ -470,9 +497,9 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 		zone: "left",
 		droppable: true,
 		variants: {
-			full: `${icon} ${branchText}${opBadge}${fullFlags}`,
-			compact: `${icon} ${branchText}${opBadge}${compactSuffix}`,
-			minimal: `${icon} ${branchText}${minDirty}`,
+			full: `${icon}${gap}${branchText}${opBadge}${fullFlags}`,
+			compact: `${icon}${gap}${branchText}${opBadge}${compactSuffix}`,
+			minimal: `${icon}${gap}${branchText}${minDirty}`,
 		},
 	};
 }
@@ -485,6 +512,7 @@ function buildSubagentSegment(
 ): RenderedSegment | undefined {
 	if (!cfg.enabled) return undefined;
 	const s = snap.subagents;
+	const subGap = iconGap(ICONS.subagent);
 
 	if (s.activeCount > 0) {
 		const attention = s.attentionCount > 0;
@@ -494,7 +522,7 @@ function buildSubagentSegment(
 		const warnBadge = attention ? ` ${theme.fg("error", ICONS.warning)}` : "";
 		const elapsed =
 			s.oldestStartedAtMs !== undefined
-				? ` ${paintTone(theme, subagentElapsedTone(s.oldestStartedAtMs, snap.nowMs), `${ICONS.clock} ${formatElapsed(s.oldestStartedAtMs, snap.nowMs)}`)}`
+				? ` ${paintTone(theme, subagentElapsedTone(s.oldestStartedAtMs, snap.nowMs), iconLabel(ICONS.clock, formatElapsed(s.oldestStartedAtMs, snap.nowMs)))}`
 				: "";
 
 		const namesFull =
@@ -512,9 +540,9 @@ function buildSubagentSegment(
 			zone,
 			droppable: false,
 			variants: {
-				full: `${icon} ${countStr} ${theme.fg("muted", "active")}${namesFull}${elapsed}${warnBadge}`,
-				compact: `${icon} ${countStr}${namesCompact}${elapsed}${warnBadge}`,
-				minimal: `${icon} ${countStr}${warnBadge}`,
+				full: `${icon}${subGap}${countStr} ${theme.fg("muted", "active")}${namesFull}${elapsed}${warnBadge}`,
+				compact: `${icon}${subGap}${countStr}${namesCompact}${elapsed}${warnBadge}`,
+				minimal: `${icon}${subGap}${countStr}${warnBadge}`,
 			},
 		};
 	}
@@ -523,6 +551,7 @@ function buildSubagentSegment(
 
 	const icon = theme.fg("dim", ICONS.subagent);
 	const doneIcon = theme.fg("success", ICONS.clean);
+	const doneGap = iconGap(ICONS.clean);
 	const costPart = s.completedCost > 0 ? ` (${formatCost(s.completedCost)})` : "";
 
 	return {
@@ -531,9 +560,9 @@ function buildSubagentSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${doneIcon} ${theme.fg("dim", `${s.completedCount}${costPart}`)}`,
-			compact: `${icon} ${doneIcon} ${theme.fg("dim", `${s.completedCount}`)}`,
-			minimal: `${icon} ${theme.fg("dim", `${s.completedCount}`)}`,
+			full: `${icon}${subGap}${doneIcon}${doneGap}${theme.fg("dim", `${s.completedCount}${costPart}`)}`,
+			compact: `${icon}${subGap}${doneIcon}${doneGap}${theme.fg("dim", `${s.completedCount}`)}`,
+			minimal: `${icon}${subGap}${theme.fg("dim", `${s.completedCount}`)}`,
 		},
 	};
 }
@@ -550,8 +579,9 @@ function buildExtensionStatusesSegment(
 	if (cleaned.length === 0) return undefined;
 
 	const icon = theme.fg("muted", ICONS.plugin);
-	const fullText = `${icon} ${theme.fg("dim", cleaned.join(" · "))}`;
-	const firstText = `${icon} ${theme.fg("dim", cleaned[0]!)}`;
+	const gap = iconGap(ICONS.plugin);
+	const fullText = `${icon}${gap}${theme.fg("dim", cleaned.join(" · "))}`;
+	const firstText = `${icon}${gap}${theme.fg("dim", cleaned[0]!)}`;
 
 	return {
 		id: "extensions",
@@ -576,14 +606,21 @@ interface ActiveItem {
 	tierIdx: number; // 0 = full, 1 = compact, 2 = minimal
 }
 
+function endsWithWideIcon(styled: string): boolean {
+	const plain = stripVTControlCharacters(styled);
+	return plain.length > 0 && isWideIcon(plain[plain.length - 1]!);
+}
+
 function measureZone(items: readonly ActiveItem[], sepWidth: number): number {
 	if (items.length === 0) return 0;
 	let total = 0;
 	for (let i = 0; i < items.length; i++) {
 		const item = items[i]!;
-		const tier = TIER_ORDER[item.tierIdx]!;
-		total += visibleWidth(item.seg.variants[tier]);
-		if (i > 0) total += sepWidth;
+		const text = item.seg.variants[TIER_ORDER[item.tierIdx]!];
+		total += visibleWidth(text);
+		if (i < items.length - 1) {
+			total += sepWidth + (endsWithWideIcon(text) ? 1 : 0);
+		}
 	}
 	return total;
 }
@@ -604,7 +641,15 @@ function measureZones(
 }
 
 function renderZone(items: readonly ActiveItem[], sep: string): string {
-	return items.map((i) => i.seg.variants[TIER_ORDER[i.tierIdx]!]).join(sep);
+	let out = "";
+	for (let i = 0; i < items.length; i++) {
+		const text = items[i]!.seg.variants[TIER_ORDER[items[i]!.tierIdx]!];
+		out += text;
+		if (i < items.length - 1) {
+			out += (endsWithWideIcon(text) ? " " : "") + sep;
+		}
+	}
+	return out;
 }
 
 function packRow(theme: Theme, segments: readonly RenderedSegment[], totalWidth: number): string {

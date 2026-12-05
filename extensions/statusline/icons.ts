@@ -51,6 +51,59 @@ export const ICONS = {
 	barEmpty: "░",
 } as const;
 
+/**
+ * Nerd Font glyphs whose visual ink overflows past 1 cell into the following
+ * space cell (~1.5–2.0 cells in Sarasa Mono / JetBrains Mono / CaskaydiaCove NF).
+ * Because terminals report wcwidth === 1 for PUA codepoints, a single trailing
+ * space is visually absorbed by the glyph; pairing these icons with 2 spaces
+ * produces a uniform ~1-cell visual gap matching narrow 1-cell icons.
+ */
+const WIDE_ICONS: ReadonlySet<string> = new Set([
+	ICONS.model,
+	ICONS.thinkingOff,
+	ICONS.thinkingMinimal,
+	ICONS.thinkingLow,
+	ICONS.thinkingMedium,
+	ICONS.thinkingXhigh,
+	ICONS.thinkingMax,
+	ICONS.context,
+	ICONS.autoCompact,
+	ICONS.quota,
+	ICONS.reset,
+	ICONS.clock,
+	ICONS.balance,
+	ICONS.route,
+	ICONS.resetCard,
+	ICONS.lastRound,
+	ICONS.cacheRead,
+	ICONS.cacheWrite,
+	ICONS.spinner,
+	ICONS.tokens,
+	ICONS.folder,
+	ICONS.sessionTag,
+	ICONS.detached,
+	ICONS.clean,
+	ICONS.staged,
+	ICONS.unstaged,
+	ICONS.subagent,
+	ICONS.warning,
+	ICONS.plugin,
+]);
+
+export function isWideIcon(glyph: string): boolean {
+	return WIDE_ICONS.has(glyph);
+}
+
+/** Trailing gap calibrated so wide and narrow Nerd Font icons leave a uniform ~1-cell visual space. */
+export function iconGap(icon: string): string {
+	return WIDE_ICONS.has(icon) ? "  " : " ";
+}
+
+/** Pair an icon and label using the icon's calibrated gap (for same-color icon + text). */
+export function iconLabel(icon: string, label: string): string {
+	return `${icon}${iconGap(icon)}${label}`;
+}
+
 const BAR_EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"] as const;
 
 const HOUR_MS = 3_600_000;

@@ -11,6 +11,9 @@ import {
 	bankedResetTone,
 	cacheHitTone,
 	costTone,
+	ICONS,
+	iconGap,
+	isWideIcon,
 	outputRateTone,
 	paintTone,
 	quotaResetTone,
@@ -157,8 +160,8 @@ describe("responsive multi-line statusline layout", () => {
 		}
 	});
 
-	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 176 cols", () => {
-		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 176);
+	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 180 cols", () => {
+		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 180);
 		assert.equal(lines.length, 2);
 		// No abrupt bold ANSI codes anywhere
 		for (const line of lines) {
@@ -167,34 +170,35 @@ describe("responsive multi-line statusline layout", () => {
 		const line1 = stripVTControlCharacters(lines[0]!);
 		const line2 = stripVTControlCharacters(lines[1]!);
 
-		// Line 1 Left: model · thinking · context (text style 473k/500k (94.7%), no bar)
-		assert.match(line1, /codex\/gpt-6\.2-astra/);
-		assert.match(line1, /max/);
-		assert.match(line1, /473k\/500k \(94\.7%\)/);
+		// Line 1 Left: model · thinking · context (text style 473k/500k (94.7%), calibrated wide icon gaps)
+		assert.match(line1, /\uF2DB  codex\/gpt-6\.2-astra/);
+		assert.match(line1, /\uF135  max/);
+		assert.match(line1, /\uF1C0  473k\/500k \(94\.7%\)/);
 		assert.match(line1, /\uF066/); // auto-compact icon
 		// Line 1 Center: lastRound · sessionTotal · tok/s grouped together between context and quota
-		assert.match(line1, /\$0\.287.*\$3\.42.*68\.4 tok\/s/);
+		assert.match(line1, /\uF1DA  \uF431 18k \uF433 451 \uF1B2  21k \$0\.287/);
+		assert.match(line1, /\uF155 \uE26B  1\.4M \$3\.42/);
+		assert.match(line1, /\uF0E7 68\.4 tok\/s/);
 		const idxContext = line1.indexOf("473k/500k");
 		const idxLastRound = line1.indexOf("$0.287");
 		const idxQuota = line1.indexOf("12%");
 		assert.ok(idxContext < idxLastRound && idxLastRound < idxQuota, "Billing + speed should sit in Line 1 center");
 		// Line 1 Right: quota + fractional block bar + reset + credits + banked reset bank icon & expiration
-		assert.match(line1, /[▏▎▍▌▋▊▉█]░+/);
-		assert.match(line1, /12%/);
-		assert.match(line1, /4d13h/);
-		assert.match(line1, /\uF0D6 39k\b/);
+		assert.match(line1, /\uF0E4  codex 7d [▏▎▍▌▋▊▉█]░+ 12% \uF021  4d13h/);
+		assert.match(line1, /\uF0D6  39k\b/);
 		assert.doesNotMatch(line1, /credits/i);
-		assert.match(line1, /\uF19C 2 \(7d1h\)/);
+		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Line 2: dir · git <---> subagents
-		assert.match(line2, /\uF07C/); // folder icon
-		assert.match(line2, /main/);
-		assert.match(line2, /\uF4572/); // staged icon + 2
-		assert.match(line2, /\uF4593/); // unstaged icon + 3
-		assert.match(line2, /\uF1281/); // untracked icon + 1
-		assert.match(line2, /\uF0621/); // ahead icon + 1
-		assert.match(line2, /2 active/);
+		// Line 2: dir · git <---> subagents (wide folder/staged/unstaged/subagent get 2 spaces, narrow branch/untracked/ahead get 1 space)
+		assert.match(line2, /\uF07C  ~\/workspace\/pi-extensions/);
+		assert.match(line2, /\uE725 main/);
+		assert.match(line2, /\uF457  2/); // staged icon + 2
+		assert.match(line2, /\uF459  3/); // unstaged icon + 3
+		assert.match(line2, /\uF128 1/); // untracked icon + 1
+		assert.match(line2, /\uF062 1/); // ahead icon + 1
+		assert.match(line2, /\uEE0D  2 active/);
 		assert.match(line2, /explorer, reviewer/);
+		assert.match(line2, /\uF017  14s/);
 	});
 
 	it("preserves critical segments and folder icon when squeezed to 52 cols", () => {
@@ -231,9 +235,23 @@ describe("responsive multi-line statusline layout", () => {
 				...RICH_SNAPSHOT,
 				model: { ...RICH_SNAPSHOT.model!, thinkingLevel: level },
 			};
-			const plain = stripVTControlCharacters(renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 176)[0]!);
-			assert.ok(plain.includes(`${icon} ${label}`), `Expected "${icon} ${label}" in "${plain}"`);
+			const plain = stripVTControlCharacters(renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 180)[0]!);
+			const expectedPair = `${icon}${iconGap(icon)}${label}`;
+			assert.ok(plain.includes(expectedPair), `Expected "${expectedPair}" in "${plain}"`);
 		}
+		assert.equal(isWideIcon(ICONS.thinkingMax), true);
+		assert.equal(isWideIcon(ICONS.thinkingHigh), false);
+		assert.equal(iconGap(ICONS.folder), "  ");
+		assert.equal(iconGap(ICONS.branch), " ");
+	});
+
+	it("pads trailing wide icons before module separators so glyphs never touch the dot", () => {
+		const streamingSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			lastRound: { ...RICH_SNAPSHOT.lastRound!, partial: true },
+		};
+		const line1 = stripVTControlCharacters(renderStatusline(DARK_THEME, streamingSnap, DEFAULT_CONFIG, 184)[0]!);
+		assert.match(line1, /\uF110  · /);
 	});
 
 	it("applies exact semantic text color rules for banked reset expiration, speed, spend, cache hit, quota reset, and balance", () => {
@@ -263,9 +281,9 @@ describe("responsive multi-line statusline layout", () => {
 		const blueLine = renderWithExpiry(8 * D);
 		const amberLine = renderWithExpiry(5 * D);
 		const redLine = renderWithExpiry(24 * H);
-		assert.ok(blueLine.includes(paintTone(DARK_THEME, "mdLink", "\uF19C 2 (8d)")));
-		assert.ok(amberLine.includes(paintTone(DARK_THEME, "amber", "\uF19C 2 (5d)")));
-		assert.ok(redLine.includes(paintTone(DARK_THEME, "error", "\uF19C 2 (1d)")));
+		assert.ok(blueLine.includes(paintTone(DARK_THEME, "mdLink", "\uF19C  2 (8d)")));
+		assert.ok(amberLine.includes(paintTone(DARK_THEME, "amber", "\uF19C  2 (5d)")));
+		assert.ok(redLine.includes(paintTone(DARK_THEME, "error", "\uF19C  2 (1d)")));
 
 		// Other semantic text tones
 		assert.equal(outputRateTone(80), "success");
@@ -331,9 +349,9 @@ describe("responsive multi-line statusline layout", () => {
 			},
 		};
 
-		const wide = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 150)[0]!);
-		assert.match(wide, /\uF074 opencode-go/);
-		assert.match(wide, /deepseek ¥174\.44/);
+		const wide = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 156)[0]!);
+		assert.match(wide, /\uF0E4  \uF074  opencode-go/);
+		assert.match(wide, /\uF0D6  deepseek ¥174\.44/);
 
 		const narrow = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 70)[0]!);
 		assert.ok(visibleWidth(narrow) <= 70);
