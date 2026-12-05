@@ -40,7 +40,7 @@ describe("Pi 1.8.0 built-in provider quota parsers", () => {
 			],
 		);
 		assert.equal(snap.windows[0]!.resetsAtMs, 1_796_500_000_000);
-		assert.equal(snap.balance, "1.5k cr");
+		assert.equal(snap.balance, "1.5k credits");
 		assert.equal(snap.resetCards, 1);
 	});
 

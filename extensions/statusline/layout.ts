@@ -2,6 +2,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	formatCompactNumber,
+	formatContextPercent,
 	formatCost,
 	formatCwd,
 	formatElapsed,
@@ -17,7 +18,6 @@ import {
 	quotaSeverityColor,
 	renderBar,
 	renderSep,
-	renderTightSep,
 	THINKING_LABELS,
 	thinkingIcon,
 	thinkingThemeColor,
@@ -25,31 +25,33 @@ import {
 import type { QuotaSnapshot, QuotaWindow, StatuslineConfig, StatusSnapshot } from "./types.ts";
 
 type DetailTier = "full" | "compact" | "minimal";
+type RowZone = "left" | "center" | "right";
 
 export interface RenderedSegment {
 	id: string;
 	/** Lower number = higher importance (1 = critical, 9 = auxiliary). */
 	priority: number;
-	side: "left" | "right";
+	zone: RowZone;
 	/** Whether the segment can be dropped completely when space is exhausted. */
 	droppable: boolean;
 	variants: Record<DetailTier, string>;
 }
 
 const TIER_ORDER: readonly DetailTier[] = ["full", "compact", "minimal"];
-const MIN_ALIGN_GAP = 2;
+const MIN_ZONE_GAP = 2;
 
 // ---------------------------------------------------------------------------
-// Individual Segment Renderers (Minimalist, Colored Nerd Font Icons, High Salience)
+// Individual Segment Renderers
+// Uniform regular weight (no abrupt bolding), colored Nerd Font icons, crisp hierarchy.
 // ---------------------------------------------------------------------------
 
-function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment | undefined {
+function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment {
 	if (!snap.model) {
 		const fallback = `${theme.fg("dim", ICONS.model)} ${theme.fg("muted", "no-model")}`;
 		return {
 			id: "model",
 			priority: 1,
-			side: "left",
+			zone: "left",
 			droppable: false,
 			variants: { full: fallback, compact: fallback, minimal: fallback },
 		};
@@ -64,12 +66,12 @@ function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment 
 	return {
 		id: "model",
 		priority: 1,
-		side: "left",
+		zone: "left",
 		droppable: false,
 		variants: {
-			full: `${icon} ${theme.style(fullLabel, { fg: "text", bold: true })}`,
-			compact: `${icon} ${theme.style(compactLabel, { fg: "text", bold: true })}`,
-			minimal: `${icon} ${theme.style(minimalLabel, { fg: "text", bold: true })}`,
+			full: `${icon} ${theme.fg("text", fullLabel)}`,
+			compact: `${icon} ${theme.fg("text", compactLabel)}`,
+			minimal: `${icon} ${theme.fg("text", minimalLabel)}`,
 		},
 	};
 }
@@ -80,60 +82,63 @@ function buildThinkingSegment(theme: Theme, snap: StatusSnapshot): RenderedSegme
 	const color = thinkingThemeColor(level);
 	const icon = thinkingIcon(level);
 	const label = THINKING_LABELS[level];
-	const bold = level === "high" || level === "xhigh" || level === "max";
 
 	return {
 		id: "thinking",
 		priority: 3,
-		side: "left",
+		zone: "left",
 		droppable: true,
 		variants: {
-			full: theme.style(`${icon} ${label}`, { fg: color, bold }),
-			compact: theme.style(`${icon}${label}`, { fg: color, bold }),
-			minimal: theme.style(icon, { fg: color, bold }),
+			full: `${theme.fg(color, icon)} ${theme.fg(color, label)}`,
+			compact: `${theme.fg(color, icon)} ${theme.fg(color, label)}`,
+			minimal: theme.fg(color, icon),
 		},
 	};
 }
 
-function buildContextSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConfig["context"]): RenderedSegment | undefined {
+function buildContextSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["context"],
+): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.context) return undefined;
 	const { tokens, contextWindow, percent, autoCompactEnabled } = snap.context;
 	if (contextWindow <= 0 && tokens === null) return undefined;
 
 	const color = contextSeverityColor(percent);
-	const urgent = percent !== null && percent >= 80;
 	const icon = theme.fg(color, ICONS.context);
 	const winStr = contextWindow > 0 ? formatCompactNumber(contextWindow) : "?";
 	const autoBadge = cfg.showAutoCompact && autoCompactEnabled ? ` ${theme.fg("muted", ICONS.autoCompact)}` : "";
 
 	if (percent === null || tokens === null) {
-		const unknown = `${icon} ${theme.fg("muted", `?/${winStr}`)}${autoBadge}`;
+		const ratio = theme.fg("muted", `?/${winStr}`);
+		const pct = theme.fg("dim", "(?)");
 		return {
 			id: "context",
 			priority: 1,
-			side: "left",
+			zone: "left",
 			droppable: false,
 			variants: {
-				full: unknown,
-				compact: `${icon} ${theme.fg("muted", `?/${winStr}`)}`,
+				full: `${icon} ${ratio} ${pct}${autoBadge}`,
+				compact: `${icon} ${ratio} ${pct}`,
 				minimal: `${icon} ${theme.fg("muted", "?")}`,
 			},
 		};
 	}
 
-	const pctText = theme.style(formatPercent(percent), { fg: color, bold: urgent });
-	const detailText = theme.fg("dim", `${formatCompactNumber(tokens)}/${winStr}`);
+	const ratioText = theme.fg("text", `${formatCompactNumber(tokens)}/${winStr}`);
+	const pctText = theme.fg(color, `(${formatContextPercent(percent)})`);
 	const bar = cfg.showBar ? `${renderBar(theme, percent, cfg.barWidth, color)} ` : "";
 
 	return {
 		id: "context",
 		priority: 1,
-		side: "left",
+		zone: "left",
 		droppable: false,
 		variants: {
-			full: `${icon} ${bar}${pctText} ${detailText}${autoBadge}`,
-			compact: `${icon} ${pctText} ${detailText}`,
-			minimal: `${icon} ${pctText}`,
+			full: `${icon} ${bar}${ratioText} ${pctText}${autoBadge}`,
+			compact: `${icon} ${ratioText} ${pctText}`,
+			minimal: `${icon} ${theme.fg(color, formatContextPercent(percent))}`,
 		},
 	};
 }
@@ -151,13 +156,12 @@ function formatQuotaWindowFull(
 	includeBar: boolean,
 ): string {
 	const color = quotaSeverityColor(win.remainingPercent);
-	const urgent = win.remainingPercent <= 10;
 	const pctValue = cfg.display === "remaining" ? win.remainingPercent : win.usedPercent;
 	const bar = includeBar && cfg.showBar ? `${renderBar(theme, pctValue, cfg.barWidth, color)} ` : "";
-	const pctStr = theme.style(formatPercent(pctValue), { fg: color, bold: urgent });
+	const pctStr = theme.fg(color, formatPercent(pctValue));
 	const label = theme.fg("muted", win.label);
 	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
-	const resetStr = reset ? ` ${theme.fg("dim", `${ICONS.reset}${reset}`)}` : "";
+	const resetStr = reset ? ` ${theme.fg("dim", `${ICONS.reset} ${reset}`)}` : "";
 	return `${label} ${bar}${pctStr}${resetStr}`;
 }
 
@@ -168,11 +172,10 @@ function formatQuotaWindowCompact(
 	nowMs: number,
 ): string {
 	const color = quotaSeverityColor(win.remainingPercent);
-	const urgent = win.remainingPercent <= 10;
 	const pctValue = cfg.display === "remaining" ? win.remainingPercent : win.usedPercent;
-	const pctStr = theme.style(formatPercent(pctValue), { fg: color, bold: urgent });
+	const pctStr = theme.fg(color, formatPercent(pctValue));
 	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
-	const resetStr = reset ? ` ${theme.fg("dim", `${ICONS.reset}${reset}`)}` : "";
+	const resetStr = reset ? ` ${theme.fg("dim", `${ICONS.reset} ${reset}`)}` : "";
 	return `${theme.fg("muted", win.label)} ${pctStr}${resetStr}`;
 }
 
@@ -180,7 +183,7 @@ function buildQuotaSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["quota"],
-	side: "left" | "right" = "left",
+	zone: RowZone = "right",
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.quota) return undefined;
 	const q: QuotaSnapshot = snap.quota;
@@ -189,17 +192,17 @@ function buildQuotaSegment(
 	const iconColor = primary ? quotaSeverityColor(primary.remainingPercent) : "success";
 	const icon = theme.fg(q.stale ? "dim" : iconColor, ICONS.quota);
 	const staleTag = q.stale ? theme.fg("dim", "~") : "";
-	const routeBadge = q.viaLastServed ? `${theme.fg("muted", ICONS.route)}` : "";
-	const providerTag = `${routeBadge}${theme.fg("dim", q.providerLabel)}`;
+	const routeBadge = q.viaLastServed ? `${theme.fg("muted", ICONS.route)} ` : "";
+	const providerTag = `${routeBadge}${theme.fg("muted", q.providerLabel)}`;
 
 	// Balance-only provider (e.g. DeepSeek ¥174.96, OpenRouter $11.55)
 	if (!primary && q.balance) {
 		const balIcon = theme.fg(q.stale ? "dim" : "success", ICONS.balance);
-		const bal = theme.style(q.balance, { fg: "text", bold: true });
+		const bal = theme.fg("text", q.balance);
 		return {
 			id: "quota",
 			priority: 2,
-			side,
+			zone,
 			droppable: true,
 			variants: {
 				full: `${balIcon} ${providerTag} ${bal}${staleTag}`,
@@ -211,37 +214,37 @@ function buildQuotaSegment(
 
 	if (!primary) return undefined;
 
-	// Full tier: show up to 2 most relevant windows (bar on single window or primary constrained window)
+	// Full tier: up to 2 windows + optional extra credits & reset cards
 	const visibleWindows = q.windows.slice(0, 2);
 	const winParts = visibleWindows.map((win, idx) =>
 		formatQuotaWindowFull(theme, win, cfg, snap.nowMs, visibleWindows.length === 1 || idx === 0),
 	);
 	const extras: string[] = [];
 	if (q.balance && visibleWindows.length === 1) {
-		extras.push(`${theme.fg("syntaxString", ICONS.balance)}${theme.fg("dim", q.balance)}`);
+		extras.push(`${theme.fg("syntaxString", ICONS.balance)} ${theme.fg("dim", q.balance)}`);
 	}
 	if (q.resetCards && q.resetCards > 0) {
-		extras.push(`${theme.fg("mdLink", ICONS.resetCard)}${theme.fg("dim", String(q.resetCards))}`);
+		extras.push(`${theme.fg("mdLink", ICONS.resetCard)} ${theme.fg("dim", String(q.resetCards))}`);
 	}
 	const extraText = extras.length > 0 ? ` ${extras.join(" ")}` : "";
 
-	// Compact tier: single most-constrained window + reset countdown
+	// Compact tier: most constrained window + reset countdown
 	const compactWin = formatQuotaWindowCompact(theme, primary, cfg, snap.nowMs);
 
-	// Minimal tier: icon + percentage (+ reset icon & countdown if available)
+	// Minimal tier: icon + percentage (+ reset countdown)
 	const pctValue = cfg.display === "remaining" ? primary.remainingPercent : primary.usedPercent;
 	const minColor = quotaSeverityColor(primary.remainingPercent);
-	const minPct = theme.style(formatPercent(pctValue), { fg: minColor, bold: primary.remainingPercent <= 10 });
+	const minPct = theme.fg(minColor, formatPercent(pctValue));
 	const minReset = cfg.showResetTime ? formatResetCountdown(primary.resetsAtMs, snap.nowMs) : undefined;
-	const minimal = minReset ? `${icon} ${minPct} ${theme.fg("dim", `${ICONS.reset}${minReset}`)}` : `${icon} ${minPct}`;
+	const minimal = minReset ? `${icon} ${minPct} ${theme.fg("dim", `${ICONS.reset} ${minReset}`)}` : `${icon} ${minPct}`;
 
 	return {
 		id: "quota",
 		priority: 2,
-		side,
+		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${providerTag} ${winParts.join(theme.fg("dim", " "))}${extraText}${staleTag}`,
+			full: `${icon} ${providerTag} ${winParts.join(theme.fg("dim", " / "))}${extraText}${staleTag}`,
 			compact: `${icon} ${compactWin}${staleTag}`,
 			minimal,
 		},
@@ -252,7 +255,7 @@ function buildTokensPerSecondSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["tokensPerSecond"],
-	side: "left" | "right" = "right",
+	zone: RowZone = "center",
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.outputRate) return undefined;
 	const { tokensPerSecond } = snap.outputRate;
@@ -271,12 +274,12 @@ function buildTokensPerSecondSegment(
 	return {
 		id: "tokens_per_second",
 		priority: 5,
-		side,
+		zone,
 		droppable: true,
 		variants: {
 			full: `${icon} ${theme.fg("text", numPart)} ${theme.fg("dim", unitPart)}`,
 			compact: `${icon} ${theme.fg("text", compactNum)}${theme.fg("dim", compactUnit)}`,
-			minimal: `${icon}${theme.fg("text", rawNum)}${theme.fg("dim", "t/s")}`,
+			minimal: `${icon} ${theme.fg("text", rawNum)}${theme.fg("dim", "t/s")}`,
 		},
 	};
 }
@@ -285,7 +288,7 @@ function buildLastRoundSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["lastRound"],
-	side: "left" | "right" = "right",
+	zone: RowZone = "center",
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.lastRound) return undefined;
 	const r = snap.lastRound;
@@ -306,7 +309,7 @@ function buildLastRoundSegment(
 	return {
 		id: "last_round",
 		priority: 4,
-		side,
+		zone,
 		droppable: true,
 		variants: {
 			full: `${icon} ${tokenParts.join(" ")} ${costStr}${partialMark}`,
@@ -320,27 +323,27 @@ function buildSessionTotalSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["sessionTotal"],
-	side: "left" | "right" = "right",
+	zone: RowZone = "center",
 ): RenderedSegment | undefined {
 	if (!cfg.enabled) return undefined;
 	const s = snap.sessionTotal;
 	if (s.totalTokens <= 0 && s.cost <= 0) return undefined;
 
 	const icon = theme.fg("syntaxString", ICONS.sessionTotal);
-	const costStr = theme.style(formatCost(s.cost), { fg: "text", bold: s.cost >= 1 });
+	const costStr = theme.fg("text", formatCost(s.cost));
 	const tokStr = cfg.showTokens
-		? `${theme.fg("muted", ICONS.tokens)}${theme.fg("dim", formatCompactNumber(s.totalTokens))} `
+		? `${theme.fg("muted", ICONS.tokens)} ${theme.fg("dim", formatCompactNumber(s.totalTokens))} `
 		: "";
 
 	return {
 		id: "session_total",
 		priority: 4,
-		side,
+		zone,
 		droppable: true,
 		variants: {
 			full: `${icon} ${tokStr}${costStr}`,
 			compact: `${icon} ${costStr}`,
-			minimal: `${icon}${costStr}`,
+			minimal: `${icon} ${costStr}`,
 		},
 	};
 }
@@ -357,7 +360,7 @@ function buildCwdSegment(theme: Theme, snap: StatusSnapshot, enabled: boolean): 
 	return {
 		id: "cwd",
 		priority: 7,
-		side: "left",
+		zone: "left",
 		droppable: true,
 		variants: {
 			full: `${icon} ${theme.fg("muted", fullPath)}${sessionSuffix}`,
@@ -377,12 +380,10 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 	const iconColor = hasConflictOrOp ? "error" : dirtyTotal > 0 ? "warning" : "success";
 	const icon = theme.fg(iconColor, g.detached ? ICONS.detached : ICONS.branch);
 	const branchText = theme.fg(g.detached ? "warning" : "text", branch);
-	const opBadge = g.operation
-		? ` ${theme.style(`${ICONS.merge} ${g.operation.toUpperCase()}`, { fg: "error", bold: true })}`
-		: "";
+	const opBadge = g.operation ? ` ${theme.fg("error", `${ICONS.merge} ${g.operation.toUpperCase()}`)}` : "";
 
 	const flags: string[] = [];
-	if (g.conflicted > 0) flags.push(theme.style(`${ICONS.warning}${g.conflicted}`, { fg: "error", bold: true }));
+	if (g.conflicted > 0) flags.push(theme.fg("error", `${ICONS.warning}${g.conflicted}`));
 	if (g.staged > 0) flags.push(theme.fg("toolDiffAdded", `${ICONS.staged}${g.staged}`));
 	if (g.unstaged > 0) flags.push(theme.fg("warning", `${ICONS.unstaged}${g.unstaged}`));
 	if (cfg.showUntracked && g.untracked > 0) flags.push(theme.fg("muted", `${ICONS.untracked}${g.untracked}`));
@@ -411,7 +412,7 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 	return {
 		id: "git",
 		priority: 3,
-		side: "left",
+		zone: "left",
 		droppable: true,
 		variants: {
 			full: `${icon} ${branchText}${opBadge}${fullFlags}`,
@@ -425,7 +426,7 @@ function buildSubagentSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["subagents"],
-	side: "left" | "right" = "left",
+	zone: RowZone = "right",
 ): RenderedSegment | undefined {
 	if (!cfg.enabled) return undefined;
 	const s = snap.subagents;
@@ -434,11 +435,11 @@ function buildSubagentSegment(
 		const attention = s.attentionCount > 0;
 		const iconColor = attention ? "warning" : "accent";
 		const icon = theme.fg(iconColor, ICONS.subagent);
-		const countStr = theme.style(`${s.activeCount}`, { fg: iconColor, bold: true });
-		const warnBadge = attention ? ` ${theme.style(ICONS.warning, { fg: "warning", bold: true })}` : "";
+		const countStr = theme.fg(iconColor, `${s.activeCount}`);
+		const warnBadge = attention ? ` ${theme.fg("warning", ICONS.warning)}` : "";
 		const elapsed =
 			s.oldestStartedAtMs !== undefined
-				? ` ${theme.fg("dim", `${ICONS.clock}${formatElapsed(s.oldestStartedAtMs, snap.nowMs)}`)}`
+				? ` ${theme.fg("dim", `${ICONS.clock} ${formatElapsed(s.oldestStartedAtMs, snap.nowMs)}`)}`
 				: "";
 
 		const namesFull =
@@ -452,9 +453,8 @@ function buildSubagentSegment(
 
 		return {
 			id: "subagents",
-			// Active subagents are elevated to high priority so live background tasks stay visible!
 			priority: 2,
-			side,
+			zone,
 			droppable: false,
 			variants: {
 				full: `${icon} ${countStr} ${theme.fg("muted", "active")}${namesFull}${elapsed}${warnBadge}`,
@@ -473,11 +473,11 @@ function buildSubagentSegment(
 	return {
 		id: "subagents",
 		priority: 8,
-		side,
+		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${doneIcon}${theme.fg("dim", `${s.completedCount}${costPart}`)}`,
-			compact: `${icon} ${doneIcon}${theme.fg("dim", `${s.completedCount}`)}`,
+			full: `${icon} ${doneIcon} ${theme.fg("dim", `${s.completedCount}${costPart}`)}`,
+			compact: `${icon} ${doneIcon} ${theme.fg("dim", `${s.completedCount}`)}`,
 			minimal: `${icon} ${theme.fg("dim", `${s.completedCount}`)}`,
 		},
 	};
@@ -501,7 +501,7 @@ function buildExtensionStatusesSegment(
 	return {
 		id: "extensions",
 		priority: 9,
-		side: "right",
+		zone: "right",
 		droppable: true,
 		variants: {
 			full: fullText,
@@ -512,7 +512,8 @@ function buildExtensionStatusesSegment(
 }
 
 // ---------------------------------------------------------------------------
-// Priority-Driven Responsive Row Packer
+// Priority-Driven 3-Zone Responsive Row Packer (Left · Center · Right)
+// Always uses uniform ` · ` separators between modules.
 // ---------------------------------------------------------------------------
 
 interface ActiveItem {
@@ -520,7 +521,7 @@ interface ActiveItem {
 	tierIdx: number; // 0 = full, 1 = compact, 2 = minimal
 }
 
-function measureSide(items: readonly ActiveItem[], sepWidth: number): number {
+function measureZone(items: readonly ActiveItem[], sepWidth: number): number {
 	if (items.length === 0) return 0;
 	let total = 0;
 	for (let i = 0; i < items.length; i++) {
@@ -532,30 +533,45 @@ function measureSide(items: readonly ActiveItem[], sepWidth: number): number {
 	return total;
 }
 
-function measureRow(left: readonly ActiveItem[], right: readonly ActiveItem[], sepWidth: number): number {
-	const lw = measureSide(left, sepWidth);
-	const rw = measureSide(right, sepWidth);
-	if (lw > 0 && rw > 0) return lw + MIN_ALIGN_GAP + rw;
-	return lw + rw;
+function measureZones(
+	left: readonly ActiveItem[],
+	center: readonly ActiveItem[],
+	right: readonly ActiveItem[],
+	sepWidth: number,
+): number {
+	const widths = [
+		measureZone(left, sepWidth),
+		measureZone(center, sepWidth),
+		measureZone(right, sepWidth),
+	].filter((w) => w > 0);
+	if (widths.length === 0) return 0;
+	return widths.reduce((a, b) => a + b, 0) + MIN_ZONE_GAP * (widths.length - 1);
 }
 
-function packRow(theme: Theme, segments: readonly RenderedSegment[], width: number): string {
-	if (segments.length === 0 || width <= 0) return "";
+function renderZone(items: readonly ActiveItem[], sep: string): string {
+	return items.map((i) => i.seg.variants[TIER_ORDER[i.tierIdx]!]).join(sep);
+}
 
-	let left: ActiveItem[] = segments.filter((s) => s.side === "left").map((seg) => ({ seg, tierIdx: 0 }));
-	let right: ActiveItem[] = segments.filter((s) => s.side === "right").map((seg) => ({ seg, tierIdx: 0 }));
+function packRow(theme: Theme, segments: readonly RenderedSegment[], totalWidth: number): string {
+	if (segments.length === 0 || totalWidth <= 0) return "";
 
-	const normalSep = renderSep(theme);
-	const tightSep = renderTightSep(theme);
-	const normalSepW = visibleWidth(normalSep);
-	const tightSepW = visibleWidth(tightSep);
+	// Subtle 1-cell outer horizontal padding prevents leftmost icons from touching the terminal edge
+	const outerPad = totalWidth >= 40 ? 1 : 0;
+	const innerWidth = totalWidth - outerPad * 2;
+	if (innerWidth <= 0) return "";
 
-	let useTight = false;
-	const currentWidth = () => measureRow(left, right, useTight ? tightSepW : normalSepW);
+	let left: ActiveItem[] = segments.filter((s) => s.zone === "left").map((seg) => ({ seg, tierIdx: 0 }));
+	let center: ActiveItem[] = segments.filter((s) => s.zone === "center").map((seg) => ({ seg, tierIdx: 0 }));
+	let right: ActiveItem[] = segments.filter((s) => s.zone === "right").map((seg) => ({ seg, tierIdx: 0 }));
 
-	// Step 1: Degrade segments from full -> compact -> minimal, lowest priority (highest number) first
-	while (currentWidth() > width) {
-		const all = [...left, ...right];
+	const sep = renderSep(theme);
+	const sepW = visibleWidth(sep);
+
+	const currentWidth = () => measureZones(left, center, right, sepW);
+
+	// Step 1: Degrade segments from full -> compact -> minimal, lowest priority first
+	while (currentWidth() > innerWidth) {
+		const all = [...left, ...center, ...right];
 		let candidate: ActiveItem | undefined;
 		for (const item of all) {
 			if (item.tierIdx >= TIER_ORDER.length - 1) continue;
@@ -567,59 +583,73 @@ function packRow(theme: Theme, segments: readonly RenderedSegment[], width: numb
 				candidate = item;
 			}
 		}
-		if (candidate) {
-			candidate.tierIdx += 1;
-			continue;
-		}
-		if (!useTight) {
-			useTight = true;
-			continue;
-		}
-		break;
+		if (!candidate) break;
+		candidate.tierIdx += 1;
 	}
 
 	// Step 2: Drop lowest-priority droppable segments until the row fits cleanly
-	while (currentWidth() > width) {
-		const all = [...left, ...right].filter((item) => item.seg.droppable);
+	while (currentWidth() > innerWidth) {
+		const all = [...left, ...center, ...right].filter((item) => item.seg.droppable);
 		if (all.length === 0) break;
 		let worst = all[0]!;
 		for (const item of all) {
 			if (item.seg.priority >= worst.seg.priority) worst = item;
 		}
 		left = left.filter((i) => i !== worst);
+		center = center.filter((i) => i !== worst);
 		right = right.filter((i) => i !== worst);
 	}
 
-	// Step 3: Greedy re-promotion (highest priority first) to reclaim slack left after a wide segment shrank/dropped
-	if (useTight && measureRow(left, right, normalSepW) <= width) {
-		useTight = false;
-	}
-	const survivors = [...left, ...right].sort((a, b) => a.seg.priority - b.seg.priority);
+	// Step 3: Greedy re-promotion (highest priority first) to utilize slack cleanly
+	const survivors = [...left, ...center, ...right].sort((a, b) => a.seg.priority - b.seg.priority);
 	for (const item of survivors) {
 		while (item.tierIdx > 0) {
 			item.tierIdx -= 1;
-			if (currentWidth() > width) {
+			if (currentWidth() > innerWidth) {
 				item.tierIdx += 1;
 				break;
 			}
 		}
 	}
 
-	const sep = useTight ? tightSep : normalSep;
-	const leftStr = left.map((i) => i.seg.variants[TIER_ORDER[i.tierIdx]!]).join(sep);
-	const rightStr = right.map((i) => i.seg.variants[TIER_ORDER[i.tierIdx]!]).join(sep);
-
-	if (!leftStr && !rightStr) return "";
-	if (!rightStr) return truncateToWidth(leftStr, width, "…");
-	if (!leftStr) return truncateToWidth(rightStr, width, "…");
+	const leftStr = renderZone(left, sep);
+	const centerStr = renderZone(center, sep);
+	const rightStr = renderZone(right, sep);
 
 	const lw = visibleWidth(leftStr);
+	const cw = visibleWidth(centerStr);
 	const rw = visibleWidth(rightStr);
-	const gap = width - lw - rw;
-	if (gap >= 1) {
-		return truncateToWidth(leftStr + " ".repeat(gap) + rightStr, width, "…");
+
+	let innerLine = "";
+	if (lw > 0 && cw > 0 && rw > 0) {
+		// 3-zone alignment: distribute remaining whitespace symmetrically on both sides of the center group
+		const slack = Math.max(2, innerWidth - lw - cw - rw);
+		const gap1 = Math.floor(slack / 2);
+		const gap2 = Math.max(1, slack - gap1);
+		innerLine = leftStr + " ".repeat(gap1) + centerStr + " ".repeat(gap2) + rightStr;
+	} else if (lw > 0 && cw > 0) {
+		const idealCenterStart = Math.floor((innerWidth - cw) / 2);
+		const gap = Math.max(MIN_ZONE_GAP, idealCenterStart - lw);
+		innerLine = leftStr + " ".repeat(gap) + centerStr;
+	} else if (cw > 0 && rw > 0) {
+		const idealCenterStart = Math.floor((innerWidth - cw) / 2);
+		const maxCenterStart = innerWidth - rw - MIN_ZONE_GAP - cw;
+		const centerStart = Math.max(0, Math.min(maxCenterStart, idealCenterStart));
+		const gap2 = Math.max(MIN_ZONE_GAP, innerWidth - centerStart - cw - rw);
+		innerLine = " ".repeat(centerStart) + centerStr + " ".repeat(gap2) + rightStr;
+	} else if (lw > 0 && rw > 0) {
+		const gap = Math.max(1, innerWidth - lw - rw);
+		innerLine = leftStr + " ".repeat(gap) + rightStr;
+	} else if (cw > 0) {
+		const padLeft = Math.max(0, Math.floor((innerWidth - cw) / 2));
+		innerLine = " ".repeat(padLeft) + centerStr;
+	} else {
+		innerLine = leftStr || rightStr;
 	}
-	return truncateToWidth(`${leftStr} ${rightStr}`, width, "…");
+
+	if (!innerLine) return "";
+	const padded = outerPad > 0 ? `${" ".repeat(outerPad)}${innerLine}` : innerLine;
+	return truncateToWidth(padded, totalWidth, "…");
 }
 
 // ---------------------------------------------------------------------------
@@ -650,49 +680,47 @@ export function renderStatusline(
 	const context = buildContextSegment(theme, snap, config.context);
 	const cwd = buildCwdSegment(theme, snap, config.showCwd);
 	const git = buildGitSegment(theme, snap, config.git);
-	const subagents = buildSubagentSegment(theme, snap, config.subagents);
+	const subagents = buildSubagentSegment(theme, snap, config.subagents, "right");
 	const extensions = buildExtensionStatusesSegment(theme, snap, config.showExtensionStatuses);
 
 	const rows: RenderedSegment[][] = [];
 
 	if (effectiveMaxLines <= 1) {
 		// Single-line compact mode
-		const quota = buildQuotaSegment(theme, snap, config.quota, "left");
-		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "right");
-		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "right");
-		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "right");
-		const sub = buildSubagentSegment(theme, snap, config.subagents, "right");
+		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "center");
+		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
+		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
+		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		rows.push(
-			[model, thinking, context, quota, git, tps, lastRound, sessionTotal, sub, cwd, extensions].filter(
+			[model, thinking, context, lastRound, sessionTotal, tps, quota, git, subagents, cwd, extensions].filter(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);
 	} else if (config.layout === "detailed" || (config.layout === "auto" && effectiveMaxLines >= 3 && width < 78)) {
-		// 3-line mode (explicit detailed, or auto-expanded on narrow terminals when maxLines >= 3)
+		// 3-line mode
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
-		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
 		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "left");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "left");
-		const sub = buildSubagentSegment(theme, snap, config.subagents, "right");
+		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
 
 		rows.push([model, thinking, context, quota].filter((s): s is RenderedSegment => s !== undefined));
-		rows.push([tps, lastRound, sessionTotal, sub].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([lastRound, sessionTotal, tps, subagents].filter((s): s is RenderedSegment => s !== undefined));
 		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	} else {
 		// Balanced 2-line mode (default):
-		// Line 1 (Engine):   Model + Thinking + Context  <--->  Quota (+ Reset) + Output Rate (tok/s)
-		// Line 2 (Workspace): CWD + Git + Subagents      <--->  Last Round + Session Total + Extensions
+		// Line 1: [Left] Model · Thinking · Context   [Center] Last Round · Session Total · tok/s   [Right] Quota
+		// Line 2: [Left] Dir · Git                    [Right] Subagents · Extensions
+		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "center");
+		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
+		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
-		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "right");
-		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "right");
-		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "right");
 
-		rows.push([model, thinking, context, quota, tps].filter((s): s is RenderedSegment => s !== undefined));
 		rows.push(
-			[cwd, git, subagents, lastRound, sessionTotal, extensions].filter(
+			[model, thinking, context, lastRound, sessionTotal, tps, quota].filter(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);
+		rows.push([cwd, git, subagents, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	}
 
 	const rendered: string[] = [];

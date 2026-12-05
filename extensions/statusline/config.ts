@@ -11,7 +11,7 @@ export const DEFAULT_CONFIG: StatuslineConfig = {
 	showExtensionStatuses: true,
 	context: {
 		enabled: true,
-		showBar: true,
+		showBar: false,
 		barWidth: 5,
 		showAutoCompact: true,
 	},

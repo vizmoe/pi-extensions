@@ -46,8 +46,8 @@ export const ICONS = {
 	warning: "\uF071", // nf-fa-warning
 	plugin: "\uF12E", // nf-fa-puzzle_piece
 	sep: "·",
-	barFilled: "█",
-	barEmpty: "░",
+	barFilled: "━",
+	barEmpty: "─",
 } as const;
 
 export const THINKING_LABELS: Readonly<Record<ThinkingLevel, string>> = {
@@ -113,7 +113,9 @@ export function quotaSeverityColor(remainingPercent: number): ThemeColor {
 
 export function renderBar(theme: Theme, percent: number, width: number, fillColor: ThemeColor): string {
 	const clamped = Math.max(0, Math.min(100, percent));
-	const filled = Math.round((clamped * width) / 100);
+	let filled = Math.round((clamped * width) / 100);
+	if (clamped > 0 && filled === 0) filled = 1;
+	if (clamped < 100 && filled === width && width > 1) filled = width - 1;
 	const empty = Math.max(0, width - filled);
 	const filledPart = filled > 0 ? theme.fg(fillColor, ICONS.barFilled.repeat(filled)) : "";
 	const emptyPart = empty > 0 ? theme.fg("dim", ICONS.barEmpty.repeat(empty)) : "";
@@ -122,8 +124,4 @@ export function renderBar(theme: Theme, percent: number, width: number, fillColo
 
 export function renderSep(theme: Theme): string {
 	return theme.fg("dim", ` ${ICONS.sep} `);
-}
-
-export function renderTightSep(theme: Theme): string {
-	return theme.fg("dim", " ");
 }

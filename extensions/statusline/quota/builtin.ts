@@ -195,7 +195,7 @@ export function parseCodexQuota(payload: unknown, nowMs: number): QuotaSnapshot 
 
 	const credits = asObj(root.credits);
 	const creditBal = asNum(credits?.balance);
-	const balance = creditBal !== undefined ? `${formatCompactNumber(creditBal)} cr` : undefined;
+	const balance = creditBal !== undefined ? `${formatCompactNumber(creditBal)} credits` : undefined;
 	const resetCards = asNum(asObj(root.rate_limit_reset_credits)?.available_count);
 	const plan = asStr(root.plan_type);
 

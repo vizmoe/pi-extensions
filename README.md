@@ -47,7 +47,7 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
     "maxLines": 2,
     "showCwd": true,
     "showExtensionStatuses": true,
-    "context": { "enabled": true, "showBar": true, "barWidth": 5, "showAutoCompact": true },
+    "context": { "enabled": true, "showBar": false, "barWidth": 5, "showAutoCompact": true },
     "quota": {
       "enabled": true,
       "display": "remaining",

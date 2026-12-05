@@ -51,9 +51,9 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		availableProviderCount: 2,
 	},
 	context: {
-		tokens: 84_200,
-		contextWindow: 200_000,
-		percent: 42.1,
+		tokens: 473_000,
+		contextWindow: 500_000,
+		percent: 94.7,
 		autoCompactEnabled: true,
 	},
 	quota: {
@@ -70,7 +70,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 				usingCredits: true,
 			},
 		],
-		balance: "39k cr",
+		balance: "39k credits",
 		resetCards: 2,
 		updatedAtMs: NOW,
 	},
@@ -146,29 +146,41 @@ describe("responsive multi-line statusline layout", () => {
 		}
 	});
 
-	it("displays all required telemetry prominently at standard desktop width (140 cols)", () => {
-		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 140);
+	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 160 cols", () => {
+		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 160);
 		assert.equal(lines.length, 2);
-		const plain = lines.map((l) => stripVTControlCharacters(l)).join("\n");
+		// No abrupt bold ANSI codes anywhere
+		for (const line of lines) {
+			assert.equal(/\x1b\[1m/.test(line), false, "Should not mix bold SGR codes");
+		}
+		const line1 = stripVTControlCharacters(lines[0]!);
+		const line2 = stripVTControlCharacters(lines[1]!);
 
-		assert.match(plain, /codex\/gpt-6\.2-astra/);
-		assert.match(plain, /max/);
-		assert.match(plain, /42%/);
-		assert.match(plain, /84k\/200k/);
-		assert.match(plain, /\uF066/); // auto-compact icon
-		assert.match(plain, /12%/);
-		assert.match(plain, /4d13h/);
-		assert.match(plain, /68\.4 tok\/s/);
-		assert.match(plain, /\$0\.287/);
-		assert.match(plain, /\$3\.42/);
-		assert.match(plain, /\uF07C/); // folder icon
-		assert.match(plain, /main/);
-		assert.match(plain, /\uF4572/); // staged icon + 2
-		assert.match(plain, /\uF4593/); // unstaged icon + 3
-		assert.match(plain, /\uF1281/); // untracked icon + 1
-		assert.match(plain, /\uF0621/); // ahead icon + 1
-		assert.match(plain, /2 active/);
-		assert.match(plain, /explorer, reviewer/);
+		// Line 1 Left: model · thinking · context (text style 473k/500k (94.7%), no bar)
+		assert.match(line1, /codex\/gpt-6\.2-astra/);
+		assert.match(line1, /max/);
+		assert.match(line1, /473k\/500k \(94\.7%\)/);
+		assert.match(line1, /\uF066/); // auto-compact icon
+		// Line 1 Center: lastRound · sessionTotal · tok/s grouped together between context and quota
+		assert.match(line1, /\$0\.287.*\$3\.42.*68\.4 tok\/s/);
+		const idxContext = line1.indexOf("473k/500k");
+		const idxLastRound = line1.indexOf("$0.287");
+		const idxQuota = line1.indexOf("12%");
+		assert.ok(idxContext < idxLastRound && idxLastRound < idxQuota, "Billing + speed should sit in Line 1 center");
+		// Line 1 Right: quota + reset + credits
+		assert.match(line1, /12%/);
+		assert.match(line1, /4d13h/);
+		assert.match(line1, /39k credits/);
+
+		// Line 2: dir · git <---> subagents
+		assert.match(line2, /\uF07C/); // folder icon
+		assert.match(line2, /main/);
+		assert.match(line2, /\uF4572/); // staged icon + 2
+		assert.match(line2, /\uF4593/); // unstaged icon + 3
+		assert.match(line2, /\uF1281/); // untracked icon + 1
+		assert.match(line2, /\uF0621/); // ahead icon + 1
+		assert.match(line2, /2 active/);
+		assert.match(line2, /explorer, reviewer/);
 	});
 
 	it("preserves critical segments and folder icon when squeezed to 52 cols", () => {
@@ -176,7 +188,7 @@ describe("responsive multi-line statusline layout", () => {
 		const plain = lines.map((l) => stripVTControlCharacters(l)).join("\n");
 
 		assert.match(plain, /gpt-6\.2-astra/);
-		assert.match(plain, /42%/);
+		assert.match(plain, /94\.7%/);
 		assert.match(plain, /12%/);
 		assert.match(plain, /main/);
 		assert.match(plain, /\b2\b/); // active subagent count preserved

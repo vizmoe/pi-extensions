@@ -34,6 +34,13 @@ export function formatPercent(value: number): string {
 	return `${Math.round(clamped)}%`;
 }
 
+/** One-decimal percentage for context window usage: 0.0%, 3.7%, 94.7%. */
+export function formatContextPercent(value: number): string {
+	if (!Number.isFinite(value)) return "?%";
+	const clamped = Math.max(0, Math.min(100, value));
+	return `${clamped.toFixed(1)}%`;
+}
+
 /** Compact output throughput formatting: 42.5 tok/s, 128 tok/s. */
 export function formatTokensPerSecond(tps: number, compact = false): string {
 	if (!Number.isFinite(tps) || tps <= 0) return "";
