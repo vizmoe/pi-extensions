@@ -18,6 +18,7 @@ const POST_TURN_COOLDOWN_MS = 12_000;
 interface QuotaContextInput {
 	model: Model<any> | undefined;
 	modelRegistry: ModelRegistry;
+	latestResponseId?: string;
 }
 
 /**
@@ -67,7 +68,7 @@ export class QuotaManager {
 			return;
 		}
 
-		const { model } = this.contextProvider();
+		const { model, latestResponseId } = this.contextProvider();
 		const targetKey = model ? `${model.provider}/${model.id}` : "";
 		const targetChanged = targetKey !== this.activeTargetKey;
 		this.activeTargetKey = targetKey;
@@ -83,12 +84,12 @@ export class QuotaManager {
 			this.ensureMagpieWatcher();
 			// Immediately project from cached Magpie entries (or disk fallback) so model switch is instant
 			if (this.magpieEntries) {
-				this.updateSnapshot(selectMagpieQuota(this.magpieEntries, model.id, Date.now()));
+				this.updateSnapshot(selectMagpieQuota(this.magpieEntries, model.id, { nowMs: Date.now(), latestResponseId }));
 			} else {
 				const diskEntries = readMagpieQuotasFromDisk();
 				if (diskEntries.length > 0) {
 					this.magpieEntries = diskEntries;
-					this.updateSnapshot(selectMagpieQuota(diskEntries, model.id, Date.now()));
+					this.updateSnapshot(selectMagpieQuota(diskEntries, model.id, { nowMs: Date.now(), latestResponseId }));
 				}
 			}
 			if (forceFetch || targetChanged) {
@@ -111,6 +112,14 @@ export class QuotaManager {
 		} else if (forceFetch) {
 			void this.refresh(true);
 		}
+	}
+
+	/** Re-project cached Magpie quotas locally using the latest session responseId / usage.jsonl tail (no HTTP call). */
+	reprojectMagpieRoute(): void {
+		if (this.disposed || !this.contextProvider || !this.magpieEntries) return;
+		const { model, latestResponseId } = this.contextProvider();
+		if (!model || !isMagpieModel(model.provider, model.baseUrl)) return;
+		this.updateSnapshot(selectMagpieQuota(this.magpieEntries, model.id, { nowMs: Date.now(), latestResponseId }));
 	}
 
 	/** Trigger a rate-limited refresh after a completed turn so quota reflects recent usage. */
@@ -141,7 +150,7 @@ export class QuotaManager {
 		const cfg = this.getConfig();
 		if (!cfg.enabled) return undefined;
 
-		const { model, modelRegistry } = this.contextProvider();
+		const { model, modelRegistry, latestResponseId } = this.contextProvider();
 		if (!model) return undefined;
 
 		const magpieActive = isMagpieModel(model.provider, model.baseUrl);
@@ -181,7 +190,7 @@ export class QuotaManager {
 					return this.snapshot;
 				}
 				this.magpieEntries = entries;
-				const next = selectMagpieQuota(entries, model.id, Date.now());
+				const next = selectMagpieQuota(entries, model.id, { nowMs: Date.now(), latestResponseId });
 				this.updateSnapshot(next);
 				return this.snapshot;
 			}

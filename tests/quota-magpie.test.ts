@@ -10,6 +10,7 @@ import {
 	type MagpieRoutingGroup,
 	readMagpieQuotasFromDisk,
 	readMagpieRoutingGroups,
+	readRecentMagpieRoute,
 	selectMagpieQuota,
 } from "../extensions/statusline/quota/magpie.ts";
 
@@ -116,60 +117,115 @@ describe("Magpie native quota provider", () => {
 		);
 	});
 
-	it("resolves Magpie routing groups against configured members instead of unrelated last-served codex", () => {
+	it("resolves Magpie routing groups dynamically via route attribution, manual pick, nested groups, and attaches peers", () => {
 		const groups = new Map<string, MagpieRoutingGroup>([
 			[
 				"auto-deepseek-flash",
 				{
 					id: "auto-deepseek-flash",
 					name: "DeepSeek Flash",
+					routing: "smart",
 					members: ["opencode-go/deepseek-v4.1-flash", "deepseek/deepseek-flash"],
+				},
+			],
+			[
+				"manual-group",
+				{
+					id: "manual-group",
+					routing: "manual",
+					pick: "deepseek/deepseek-flash",
+					members: ["opencode-go/deepseek-v4.1-flash", "deepseek/deepseek-flash"],
+				},
+			],
+			[
+				"nested-outer",
+				{
+					id: "nested-outer",
+					routing: "order",
+					members: ["group/auto-deepseek-flash", "group/nested-outer"],
 				},
 			],
 		]);
 
-		// Even though codex has last: true, group/auto-deepseek-flash must resolve to opencode-go (its 1st available member)
-		const snap = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash", Date.now(), groups);
-		assert.ok(snap);
-		assert.equal(snap.providerId, "opencode-go");
-		assert.equal(snap.viaLastServed, true);
-		assert.deepEqual(
-			snap.windows.map((w) => w.label),
-			["5h", "7d", "1M"],
-		);
+		// When route attribution says Magpie actually routed this call to deepseek (2nd member!),
+		// deepseek becomes primary and opencode-go is attached as a group peer
+		const snapDeepseek = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash", {
+			groups,
+			routeAttribution: { provider: "deepseek", servedModel: "deepseek-flash", matchedBy: "response_id" },
+		});
+		assert.ok(snapDeepseek);
+		assert.equal(snapDeepseek.providerId, "deepseek");
+		assert.equal(snapDeepseek.balance, "¥174.96");
+		assert.equal(snapDeepseek.viaLastServed, true);
+		assert.equal(snapDeepseek.groupPeers?.length, 1);
+		assert.equal(snapDeepseek.groupPeers![0]!.providerId, "opencode-go");
 
-		// When 1st member (opencode-go) is exhausted, fall through to 2nd member (deepseek balance)
-		const exhaustedEntries = SAMPLE_ENTRIES.map((e) =>
-			e.provider === "opencode-go"
-				? { ...e, windows: [{ name: "5 hours", used: 100, remaining: 0 }] }
-				: e,
-		);
-		const snap2 = selectMagpieQuota(exhaustedEntries, "group/auto-deepseek-flash", Date.now(), groups);
-		assert.ok(snap2);
-		assert.equal(snap2.providerId, "deepseek");
-		assert.equal(snap2.balance, "¥174.96");
+		// When no route attribution exists, picks most-recently-served non-exhausted member in group (opencode-go) + peer deepseek
+		const snapOpencode = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash", {
+			groups,
+			routeAttribution: null,
+		});
+		assert.ok(snapOpencode);
+		assert.equal(snapOpencode.providerId, "opencode-go");
+		assert.equal(snapOpencode.groupPeers?.length, 1);
+		assert.equal(snapOpencode.groupPeers![0]!.providerId, "deepseek");
+
+		// Manual pick shows ONLY the picked member (no peers, viaLastServed = false)
+		const snapManual = selectMagpieQuota(SAMPLE_ENTRIES, "group/manual-group", {
+			groups,
+			routeAttribution: null,
+		});
+		assert.ok(snapManual);
+		assert.equal(snapManual.providerId, "deepseek");
+		assert.equal(snapManual.groupPeers, undefined);
+
+		// Nested group expands cleanly without infinite loop
+		const snapNested = selectMagpieQuota(SAMPLE_ENTRIES, "group/nested-outer", {
+			groups,
+			routeAttribution: null,
+		});
+		assert.ok(snapNested);
+		assert.equal(snapNested.providerId, "opencode-go");
+		assert.equal(snapNested.groupPeers?.[0]?.providerId, "deepseek");
 
 		// When providers.json is absent, name-token matching still resolves deepseek rather than leaking codex
-		const snapNoFile = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash", Date.now(), new Map());
+		const snapNoFile = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash", {
+			groups: new Map(),
+			routeAttribution: null,
+		});
 		assert.ok(snapNoFile);
 		assert.equal(snapNoFile.providerId, "deepseek");
 
-		// Reading providers.json from disk parses groups cleanly
+		// O(1) usage.jsonl tail reader matches exact response_id first, then latest pi group req
 		const dir = mkdtempSync(join(tmpdir(), "pi-sl-groups-"));
 		try {
 			writeFileSync(
 				join(dir, "providers.json"),
 				JSON.stringify({
 					groups: [
-						{ id: "auto-deepseek-flash", name: "DeepSeek Flash", members: ["opencode-go/deepseek-v4.1-flash", "deepseek/deepseek-flash"] },
+						{
+							id: "auto-deepseek-flash",
+							name: "DeepSeek Flash",
+							routing: "smart",
+							members: ["opencode-go/deepseek-v4.1-flash", "deepseek/deepseek-flash"],
+						},
 					],
 				}),
 			);
+			writeFileSync(
+				join(dir, "usage.jsonl"),
+				[
+					JSON.stringify({ agent: "pi", req: "group/auto-deepseek-flash", provider: "deepseek", response_id: "resp-1" }),
+					JSON.stringify({ agent: "other", req: "group/auto-deepseek-flash", provider: "opencode-go", response_id: "resp-2" }),
+				].join("\n") + "\n",
+			);
+
 			const parsed = readMagpieRoutingGroups(dir);
-			assert.deepEqual(parsed.get("auto-deepseek-flash")?.members, [
-				"opencode-go/deepseek-v4.1-flash",
-				"deepseek/deepseek-flash",
-			]);
+			assert.equal(parsed.get("auto-deepseek-flash")?.routing, "smart");
+			assert.equal(readRecentMagpieRoute("group/auto-deepseek-flash", "resp-1", dir)?.provider, "deepseek");
+			assert.equal(readRecentMagpieRoute("group/auto-deepseek-flash", "resp-2", dir)?.provider, "opencode-go");
+			// Without response_id, prefers agent === "pi" over other agents
+			assert.equal(readRecentMagpieRoute("group/auto-deepseek-flash", undefined, dir)?.provider, "deepseek");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

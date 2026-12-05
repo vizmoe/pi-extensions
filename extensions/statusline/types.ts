@@ -114,8 +114,10 @@ export interface QuotaSnapshot {
 	updatedAtMs: number;
 	/** True when displaying cached data after a failed refresh. */
 	stale?: boolean;
-	/** True when this entry came from Magpie's last-served routing fallback (e.g. group/*). */
+	/** True when this entry came from Magpie's routing group resolution (`group/*`). */
 	viaLastServed?: boolean;
+	/** Additional members of a Magpie routing group shown alongside the active member when space permits. */
+	groupPeers?: QuotaSnapshot[];
 }
 
 export type GitOperationState = "rebase" | "merge" | "cherry-pick" | "revert" | "bisect";

@@ -191,6 +191,27 @@ function formatQuotaWindowCompact(
 	return `${theme.fg("muted", win.label)} ${pctStr}${resetStr}`;
 }
 
+function formatGroupPeerCompact(
+	theme: Theme,
+	peer: QuotaSnapshot,
+	cfg: StatuslineConfig["quota"],
+	nowMs: number,
+): string | undefined {
+	const primary = pickMostConstrainedWindow(peer.windows);
+	if (!primary && peer.balance) {
+		const bTone = balanceTone(peer.balance);
+		const balIcon = paintTone(theme, bTone === "text" ? "success" : bTone, ICONS.balance);
+		return `${balIcon} ${theme.fg("muted", peer.providerLabel)} ${paintTone(theme, bTone, peer.balance)}`;
+	}
+	if (!primary) return undefined;
+	const tone = quotaSeverityColor(primary.remainingPercent);
+	const pctValue = cfg.display === "remaining" ? primary.remainingPercent : primary.usedPercent;
+	const reset = cfg.showResetTime ? formatResetCountdown(primary.resetsAtMs, nowMs) : undefined;
+	const resetTone = quotaResetTone(primary.remainingPercent, primary.resetsAtMs, nowMs);
+	const resetStr = reset ? ` ${paintTone(theme, resetTone, `${ICONS.reset} ${reset}`)}` : "";
+	return `${paintTone(theme, tone, ICONS.quota)} ${theme.fg("muted", peer.providerLabel)} ${theme.fg("muted", primary.label)} ${paintTone(theme, tone, formatPercent(pctValue))}${resetStr}`;
+}
+
 function buildQuotaSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
@@ -207,6 +228,13 @@ function buildQuotaSegment(
 	const routeBadge = q.viaLastServed ? `${theme.fg("muted", ICONS.route)} ` : "";
 	const providerTag = `${routeBadge}${theme.fg("muted", q.providerLabel)}`;
 
+	// Format secondary peers in a routing group (shown in full tier when space permits)
+	const peerParts = (q.groupPeers ?? [])
+		.slice(0, 2)
+		.map((peer) => formatGroupPeerCompact(theme, peer, cfg, snap.nowMs))
+		.filter((s): s is string => s !== undefined);
+	const peersSuffix = peerParts.length > 0 ? `${renderSep(theme)}${peerParts.join(renderSep(theme))}` : "";
+
 	// Balance-only provider (e.g. DeepSeek ¥174.96, OpenRouter $11.55)
 	if (!primary && q.balance) {
 		const bTone = q.stale ? "dim" : balanceTone(q.balance);
@@ -218,8 +246,8 @@ function buildQuotaSegment(
 			zone,
 			droppable: true,
 			variants: {
-				full: `${balIcon} ${providerTag} ${bal}${staleTag}`,
-				compact: `${balIcon} ${bal}${staleTag}`,
+				full: `${balIcon} ${providerTag} ${bal}${staleTag}${peersSuffix}`,
+				compact: `${balIcon} ${routeBadge}${bal}${staleTag}`,
 				minimal: `${balIcon} ${bal}`,
 			},
 		};
@@ -227,7 +255,7 @@ function buildQuotaSegment(
 
 	if (!primary) return undefined;
 
-	// Full tier: up to 2 windows + optional extra credits & banked reset cards
+	// Full tier: up to 2 windows + optional extra credits & banked reset cards + group peers
 	const visibleWindows = q.windows.slice(0, 2);
 	const winParts = visibleWindows.map((win, idx) =>
 		formatQuotaWindowFull(theme, win, cfg, snap.nowMs, visibleWindows.length === 1 || idx === 0),
@@ -247,7 +275,7 @@ function buildQuotaSegment(
 	}
 	const extraText = extras.length > 0 ? ` ${extras.join(" ")}` : "";
 
-	// Compact tier: most constrained window + reset countdown
+	// Compact tier: most constrained window + reset countdown (single active member)
 	const compactWin = formatQuotaWindowCompact(theme, primary, cfg, snap.nowMs);
 
 	// Minimal tier: icon + percentage (+ reset countdown)
@@ -266,7 +294,7 @@ function buildQuotaSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${providerTag} ${winParts.join(theme.fg("dim", " / "))}${extraText}${staleTag}`,
+			full: `${icon} ${providerTag} ${winParts.join(theme.fg("dim", " / "))}${extraText}${staleTag}${peersSuffix}`,
 			compact: `${icon} ${compactWin}${staleTag}`,
 			minimal,
 		},

@@ -300,4 +300,43 @@ describe("responsive multi-line statusline layout", () => {
 		assert.equal(subagentElapsedTone(NOW - 120_000, NOW), "muted");
 		assert.equal(subagentElapsedTone(NOW - 400_000, NOW), "amber");
 	});
+
+	it("renders multi-member Magpie routing group peers at wide widths and collapses cleanly when narrow", () => {
+		const groupSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			model: { ...RICH_SNAPSHOT.model!, id: "group/auto-deepseek-flash" },
+			lastRound: undefined,
+			outputRate: undefined,
+			sessionTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, subagentRuns: 0, subagentCost: 0 },
+			quota: {
+				source: "magpie",
+				providerId: "opencode-go",
+				providerLabel: "opencode-go",
+				viaLastServed: true,
+				windows: [
+					{ label: "5h", usedPercent: 0, remainingPercent: 100 },
+					{ label: "7d", usedPercent: 7, remainingPercent: 93, resetsAtMs: NOW + 26 * 3_600_000 },
+				],
+				updatedAtMs: NOW,
+				groupPeers: [
+					{
+						source: "magpie",
+						providerId: "deepseek",
+						providerLabel: "deepseek",
+						windows: [],
+						balance: "¥174.44",
+						updatedAtMs: NOW,
+					},
+				],
+			},
+		};
+
+		const wide = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 150)[0]!);
+		assert.match(wide, /\uF074 opencode-go/);
+		assert.match(wide, /deepseek ¥174\.44/);
+
+		const narrow = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 70)[0]!);
+		assert.ok(visibleWidth(narrow) <= 70);
+		assert.match(narrow, /93%/);
+	});
 });

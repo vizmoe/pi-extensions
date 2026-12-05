@@ -23,6 +23,18 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let autoCompactEnabled = true;
 	let enabled = config.enabled;
 	let stateVersion = 0;
+	let latestResponseId: string | undefined;
+
+	function extractLatestResponseId(ctx: ExtensionContext): string | undefined {
+		const branch = ctx.sessionManager.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry?.type === "message" && entry.message.role === "assistant" && entry.message.responseId) {
+				return entry.message.responseId;
+			}
+		}
+		return undefined;
+	}
 
 	const usageTracker = new UsageTracker();
 	let gitMonitor: GitStatusMonitor | undefined;
@@ -261,6 +273,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		quotaManager.start(() => ({
 			model: activeCtx?.model,
 			modelRegistry: activeCtx!.modelRegistry,
+			latestResponseId,
 		}));
 	}
 
@@ -273,6 +286,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		usageTracker.reset();
 		subagents.reset();
+		latestResponseId = extractLatestResponseId(ctx);
 
 		config = loadStatuslineConfig(ctx.cwd, ctx.isProjectTrusted());
 		autoCompactEnabled = readAutoCompactEnabled(ctx.cwd, ctx.isProjectTrusted());
@@ -316,6 +330,14 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("message_end", (event, ctx) => {
 		activeCtx = ctx;
+		if (event.message.role === "assistant" && event.message.responseId) {
+			latestResponseId = event.message.responseId;
+			if (ctx.model?.id.startsWith("group/")) {
+				// Magpie flushes usage.jsonl right as the response completes; re-project locally after a brief tick
+				const t = setTimeout(() => quotaManager?.reprojectMagpieRoute(), 150);
+				t.unref?.();
+			}
+		}
 		if (usageTracker.onMessageEnd(event.message)) {
 			bumpAndRender();
 		}
@@ -337,7 +359,9 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_tree", (_event, ctx) => {
 		activeCtx = ctx;
+		latestResponseId = extractLatestResponseId(ctx);
 		usageTracker.invalidate();
+		quotaManager?.reprojectMagpieRoute();
 		bumpAndRender();
 	});
 
