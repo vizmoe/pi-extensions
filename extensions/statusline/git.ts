@@ -8,7 +8,7 @@ import type { GitOperationState, GitStatusSnapshot } from "./types.ts";
 
 const MAX_COMMIT_WALK = 128;
 const MAX_WORKTREE_ENTRIES = 6_000;
-const MAX_SCAN_MS = 50;
+const MAX_SCAN_MS = 250;
 const MAX_BLOB_HASH_BYTES = 8 * 1024 * 1024;
 
 export interface ResolvedGitRepo {
@@ -1240,7 +1240,6 @@ export class GitStatusMonitor {
 	}
 
 	private async scan(repo: ResolvedGitRepo): Promise<GitStatusSnapshot> {
-		const startedAt = performance.now();
 		const head = readHeadInfo(repo.gitDir);
 		const operation = detectOperation(repo.gitDir);
 		const headOid = head.directOid ?? (head.headRef ? resolveRef(repo.gitDir, repo.commonDir, head.headRef) : undefined);
@@ -1363,13 +1362,14 @@ export class GitStatusMonitor {
 		// 4. Untracked files (respecting global excludes, .git/info/exclude & .gitignore, time/count bounded)
 		let untracked = 0;
 		if (this.showUntracked()) {
+			const walkStartedAt = performance.now();
 			const globalExcludes = resolveGlobalExcludesPath(configTexts);
 			const baseRules: IgnoreRule[] = [
 				...(globalExcludes ? parseIgnoreFile(globalExcludes, "") : []),
 				...parseIgnoreFile(join(repo.commonDir, "info", "exclude"), ""),
 				...parseIgnoreFile(join(repo.repoRoot, ".gitignore"), ""),
 			];
-			untracked = await this.countUntracked(repo.repoRoot, index, indexedDirs, baseRules, startedAt);
+			untracked = await this.countUntracked(repo.repoRoot, index, indexedDirs, baseRules, walkStartedAt);
 		}
 
 		return {
