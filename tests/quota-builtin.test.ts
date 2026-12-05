@@ -26,7 +26,13 @@ describe("Pi 1.8.0 built-in provider quota parsers", () => {
 					secondary_window: { used_percent: 78, limit_window_seconds: 604_800, reset_at: 1_796_900_000 },
 				},
 				credits: { balance: 1500 },
-				rate_limit_reset_credits: { available_count: 1 },
+				rate_limit_reset_credits: {
+					available_count: 2,
+					credits: [
+						{ id: "c2", expires_at: "2026-12-26T00:00:00Z" },
+						{ id: "c1", expires_at: "2026-12-12T12:00:00Z" },
+					],
+				},
 			},
 			NOW,
 		);
@@ -41,7 +47,8 @@ describe("Pi 1.8.0 built-in provider quota parsers", () => {
 		);
 		assert.equal(snap.windows[0]!.resetsAtMs, 1_796_500_000_000);
 		assert.equal(snap.balance, "1.5k credits");
-		assert.equal(snap.resetCards, 1);
+		assert.equal(snap.resetCards, 2);
+		assert.equal(snap.resetCardExpiresAtMs, Date.parse("2026-12-12T12:00:00Z"));
 	});
 
 	it("parses anthropic OAuth five_hour/seven_day windows and extra_usage", () => {

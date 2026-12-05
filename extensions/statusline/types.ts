@@ -108,6 +108,8 @@ export interface QuotaSnapshot {
 	balance?: string;
 	/** Available rate-limit reset cards (e.g. Codex). */
 	resetCards?: number;
+	/** Soonest expiration epoch ms among banked reset cards, if known. */
+	resetCardExpiresAtMs?: number;
 	/** Epoch ms when the reading was fetched or last refreshed by the provider. */
 	updatedAtMs: number;
 	/** True when displaying cached data after a failed refresh. */

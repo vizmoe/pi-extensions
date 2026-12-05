@@ -75,13 +75,17 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		clearCountdownTimer();
 		if (!enabled || activeCtx?.mode !== "tui") return;
 		const quota = quotaManager?.getSnapshot();
-		if (!quota || quota.windows.length === 0) return;
+		if (!quota || (quota.windows.length === 0 && quota.resetCardExpiresAtMs === undefined)) return;
 
 		const nowMs = Date.now();
 		let soonestDeltaMs = Number.POSITIVE_INFINITY;
 		for (const win of quota.windows) {
 			if (win.resetsAtMs === undefined) continue;
 			const delta = win.resetsAtMs - nowMs;
+			if (delta < soonestDeltaMs) soonestDeltaMs = delta;
+		}
+		if (quota.resetCardExpiresAtMs !== undefined) {
+			const delta = quota.resetCardExpiresAtMs - nowMs;
 			if (delta < soonestDeltaMs) soonestDeltaMs = delta;
 		}
 		if (!Number.isFinite(soonestDeltaMs)) return;
@@ -457,7 +461,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				const g = gitMonitor?.getSnapshot();
 				const u = usageTracker.read(ctx.sessionManager);
 				const qSummary = q
-					? `${q.source}:${q.providerLabel} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, Date.now())})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}`
+					? `${q.source}:${q.providerLabel} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, Date.now())})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}${q.resetCards ? ` resets=${q.resetCards}${q.resetCardExpiresAtMs ? ` (${formatResetCountdown(q.resetCardExpiresAtMs, Date.now())})` : ""}` : ""}`
 					: "none";
 				const gSummary = g?.isRepo
 					? `${g.branch} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`

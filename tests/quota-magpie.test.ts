@@ -7,7 +7,9 @@ import { describe, it } from "node:test";
 import {
 	fetchMagpieQuotasHttp,
 	type MagpieQuotaEntryRaw,
+	type MagpieRoutingGroup,
 	readMagpieQuotasFromDisk,
+	readMagpieRoutingGroups,
 	selectMagpieQuota,
 } from "../extensions/statusline/quota/magpie.ts";
 
@@ -22,8 +24,16 @@ const SAMPLE_ENTRIES: MagpieQuotaEntryRaw[] = [
 		],
 		balance: "39322.77 credits",
 		readAt: "2026-12-05T18:18:10Z",
-		resets: { count: 2 },
-		lastServedAt: "2026-12-05T17:41:39Z",
+		resets: {
+			count: 2,
+			until: "2026-12-12T22:57:46Z",
+			each: [
+				{ until: "2026-12-26T06:27:33Z", id: "r2" },
+				{ until: "2026-12-12T22:57:46Z", id: "r1" },
+			],
+		},
+		lastServedAt: "2026-12-05T19:41:39Z",
+		last: true,
 	},
 	{
 		provider: "opencode-go",
@@ -36,7 +46,6 @@ const SAMPLE_ENTRIES: MagpieQuotaEntryRaw[] = [
 		],
 		readAt: "2026-12-05T18:18:09Z",
 		lastServedAt: "2026-12-05T18:16:19Z",
-		last: true,
 	},
 	{
 		provider: "deepseek",
@@ -73,6 +82,7 @@ describe("Magpie native quota provider", () => {
 		assert.equal(snap.windows[0]!.resetsAtMs, Date.parse("2026-12-10T07:38:49Z"));
 		assert.equal(snap.balance, "39k credits");
 		assert.equal(snap.resetCards, 2);
+		assert.equal(snap.resetCardExpiresAtMs, Date.parse("2026-12-12T22:57:46Z"));
 		assert.equal(snap.viaLastServed, undefined);
 	});
 
@@ -106,8 +116,20 @@ describe("Magpie native quota provider", () => {
 		);
 	});
 
-	it("falls back to last-served account for Magpie routing groups (group/*)", () => {
-		const snap = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash");
+	it("resolves Magpie routing groups against configured members instead of unrelated last-served codex", () => {
+		const groups = new Map<string, MagpieRoutingGroup>([
+			[
+				"auto-deepseek-flash",
+				{
+					id: "auto-deepseek-flash",
+					name: "DeepSeek Flash",
+					members: ["opencode-go/deepseek-v4.1-flash", "deepseek/deepseek-flash"],
+				},
+			],
+		]);
+
+		// Even though codex has last: true, group/auto-deepseek-flash must resolve to opencode-go (its 1st available member)
+		const snap = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash", Date.now(), groups);
 		assert.ok(snap);
 		assert.equal(snap.providerId, "opencode-go");
 		assert.equal(snap.viaLastServed, true);
@@ -115,6 +137,42 @@ describe("Magpie native quota provider", () => {
 			snap.windows.map((w) => w.label),
 			["5h", "7d", "1M"],
 		);
+
+		// When 1st member (opencode-go) is exhausted, fall through to 2nd member (deepseek balance)
+		const exhaustedEntries = SAMPLE_ENTRIES.map((e) =>
+			e.provider === "opencode-go"
+				? { ...e, windows: [{ name: "5 hours", used: 100, remaining: 0 }] }
+				: e,
+		);
+		const snap2 = selectMagpieQuota(exhaustedEntries, "group/auto-deepseek-flash", Date.now(), groups);
+		assert.ok(snap2);
+		assert.equal(snap2.providerId, "deepseek");
+		assert.equal(snap2.balance, "¥174.96");
+
+		// When providers.json is absent, name-token matching still resolves deepseek rather than leaking codex
+		const snapNoFile = selectMagpieQuota(SAMPLE_ENTRIES, "group/auto-deepseek-flash", Date.now(), new Map());
+		assert.ok(snapNoFile);
+		assert.equal(snapNoFile.providerId, "deepseek");
+
+		// Reading providers.json from disk parses groups cleanly
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-groups-"));
+		try {
+			writeFileSync(
+				join(dir, "providers.json"),
+				JSON.stringify({
+					groups: [
+						{ id: "auto-deepseek-flash", name: "DeepSeek Flash", members: ["opencode-go/deepseek-v4.1-flash", "deepseek/deepseek-flash"] },
+					],
+				}),
+			);
+			const parsed = readMagpieRoutingGroups(dir);
+			assert.deepEqual(parsed.get("auto-deepseek-flash")?.members, [
+				"opencode-go/deepseek-v4.1-flash",
+				"deepseek/deepseek-flash",
+			]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("reads ~/.config/magpie/quotas.json + served.json as a disk fallback", () => {

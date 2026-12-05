@@ -32,7 +32,17 @@ export interface MagpieQuotaEntryRaw {
 	resets?: {
 		count?: number;
 		until?: string;
+		each?: Array<{
+			until?: string;
+			id?: string;
+		}>;
 	};
+}
+
+export interface MagpieRoutingGroup {
+	id: string;
+	name?: string;
+	members: string[];
 }
 
 export interface MagpieDiskQuotaRecord {
@@ -296,6 +306,59 @@ function scoreCandidate(entry: MagpieQuotaEntryRaw): number {
 	return score;
 }
 
+/** Read Magpie routing groups (`group/*`) from `~/.config/magpie/providers.json`. */
+export function readMagpieRoutingGroups(configDir = getMagpieConfigDir()): ReadonlyMap<string, MagpieRoutingGroup> {
+	const result = new Map<string, MagpieRoutingGroup>();
+	const providersPath = join(configDir, "providers.json");
+	if (!existsSync(providersPath)) return result;
+
+	try {
+		const raw = JSON.parse(readFileSync(providersPath, "utf8")) as {
+			groups?: Array<{ id?: unknown; name?: unknown; members?: unknown; hidden?: unknown }>;
+		};
+		if (!Array.isArray(raw?.groups)) return result;
+		for (const g of raw.groups) {
+			if (!g || typeof g.id !== "string" || !g.id.trim()) continue;
+			const members = Array.isArray(g.members)
+				? g.members.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+				: [];
+			if (members.length === 0) continue;
+			result.set(g.id.trim().toLowerCase(), {
+				id: g.id.trim(),
+				...(typeof g.name === "string" && g.name.trim() ? { name: g.name.trim() } : {}),
+				members,
+			});
+		}
+	} catch {
+		// ignore unreadable providers.json
+	}
+	return result;
+}
+
+function parseSoonestResetCardMs(resets: MagpieQuotaEntryRaw["resets"]): number | undefined {
+	if (!resets) return undefined;
+	const candidates: number[] = [];
+	const topUntil = parseIsoMs(resets.until);
+	if (topUntil !== undefined) candidates.push(topUntil);
+	if (Array.isArray(resets.each)) {
+		for (const card of resets.each) {
+			const ms = parseIsoMs(card?.until);
+			if (ms !== undefined) candidates.push(ms);
+		}
+	}
+	if (candidates.length === 0) return undefined;
+	return Math.min(...candidates);
+}
+
+function isEntryExhausted(entry: MagpieQuotaEntryRaw): boolean {
+	const wins = entry.windows ?? [];
+	if (wins.length === 0) return false;
+	return wins.some((w) => {
+		const rem = typeof w.remaining === "number" ? w.remaining : typeof w.used === "number" ? 100 - w.used : undefined;
+		return rem !== undefined && rem <= 0 && w.credits !== true;
+	});
+}
+
 function entryToSnapshot(
 	entry: MagpieQuotaEntryRaw,
 	modelSlug: string | undefined,
@@ -341,6 +404,8 @@ function entryToSnapshot(
 	const providerId = entry.provider ?? "magpie";
 	const providerLabel = providerId;
 	const updatedAtMs = parseIsoMs(entry.readAt) ?? nowMs;
+	const resetCards = typeof entry.resets?.count === "number" && entry.resets.count > 0 ? entry.resets.count : undefined;
+	const resetCardExpiresAtMs = resetCards ? parseSoonestResetCardMs(entry.resets) : undefined;
 
 	return {
 		source: "magpie",
@@ -349,7 +414,8 @@ function entryToSnapshot(
 		...(entry.plan ? { plan: entry.plan } : {}),
 		windows,
 		...(entry.balance ? { balance: formatMagpieBalance(entry.balance) } : {}),
-		...(typeof entry.resets?.count === "number" && entry.resets.count > 0 ? { resetCards: entry.resets.count } : {}),
+		...(resetCards !== undefined ? { resetCards } : {}),
+		...(resetCardExpiresAtMs !== undefined ? { resetCardExpiresAtMs } : {}),
 		updatedAtMs,
 		...(viaLastServed ? { viaLastServed: true } : {}),
 	};
@@ -358,12 +424,15 @@ function entryToSnapshot(
 /**
  * Select the most relevant Magpie quota entry for the currently active Pi model.
  * - Direct vendor models (e.g. `codex/gpt-6.2-astra`) match that provider's most recently served account.
- * - Routing groups (`group/*`) fall back to the provider/account that served the latest gateway request (`last: true`).
+ * - Routing groups (`group/*`) resolve against Magpie's configured group members (`providers.json`),
+ *   choosing either the member that served the latest request or the first non-exhausted member in priority order,
+ *   and never leaking an unrelated provider (e.g. `codex`) into a `deepseek` group.
  */
 export function selectMagpieQuota(
 	entries: readonly MagpieQuotaEntryRaw[],
 	modelId: string | undefined,
 	nowMs = Date.now(),
+	groups?: ReadonlyMap<string, MagpieRoutingGroup>,
 ): QuotaSnapshot | undefined {
 	if (entries.length === 0) return undefined;
 
@@ -375,9 +444,53 @@ export function selectMagpieQuota(
 			matched.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
 			return entryToSnapshot(matched[0]!, slug, false, nowMs);
 		}
+		return undefined;
 	}
 
-	// Fallback for `group/*` or unmapped providers: use the most recently served account
+	if (vendor === "group" && slug) {
+		const resolvedGroups = groups ?? readMagpieRoutingGroups();
+		const group = resolvedGroups.get(slug);
+		if (group && group.members.length > 0) {
+			// Match members in configured priority order
+			const memberCandidates: Array<{ entry: MagpieQuotaEntryRaw; memberSlug?: string }> = [];
+			for (const memberId of group.members) {
+				const target = parseModelTarget(memberId);
+				if (!target.vendor) continue;
+				const matchingEntries = entries
+					.filter((e) => e.provider?.toLowerCase() === target.vendor)
+					.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+				if (matchingEntries[0]) {
+					memberCandidates.push({ entry: matchingEntries[0], memberSlug: target.slug });
+				}
+			}
+
+			if (memberCandidates.length > 0) {
+				// Prefer a non-exhausted member that served the latest gateway call, else first non-exhausted member in priority order
+				const lastInGroup = memberCandidates.find((c) => c.entry.last === true && !isEntryExhausted(c.entry));
+				if (lastInGroup) {
+					return entryToSnapshot(lastInGroup.entry, lastInGroup.memberSlug, true, nowMs);
+				}
+				const firstAvailable = memberCandidates.find((c) => !isEntryExhausted(c.entry)) ?? memberCandidates[0]!;
+				return entryToSnapshot(firstAvailable.entry, firstAvailable.memberSlug, true, nowMs);
+			}
+		}
+
+		// Secondary fallback if group definition is unavailable (e.g. remote Magpie gateway):
+		// match any provider whose ID appears as a token in the group name (e.g. "auto-deepseek-flash" -> "deepseek").
+		const slugTokens = new Set(slug.split(/[-_/]+/).filter(Boolean));
+		const nameMatched = entries
+			.filter((e) => {
+				const p = e.provider?.toLowerCase();
+				return p !== undefined && (slug.includes(p) || slugTokens.has(p));
+			})
+			.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+		if (nameMatched[0]) {
+			return entryToSnapshot(nameMatched[0], slug, true, nowMs);
+		}
+		return undefined;
+	}
+
+	// Unqualified model ID fallback: use last-served entry only when no vendor/group was specified
 	const lastExplicit = entries.find((e) => e.last === true);
 	if (lastExplicit) {
 		return entryToSnapshot(lastExplicit, slug, true, nowMs);

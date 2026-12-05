@@ -224,7 +224,9 @@ function buildQuotaSegment(
 		extras.push(`${theme.fg("syntaxString", ICONS.balance)} ${theme.fg("dim", q.balance)}`);
 	}
 	if (q.resetCards && q.resetCards > 0) {
-		extras.push(`${theme.fg("mdLink", ICONS.resetCard)} ${theme.fg("dim", String(q.resetCards))}`);
+		const exp = cfg.showResetTime ? formatResetCountdown(q.resetCardExpiresAtMs, snap.nowMs) : undefined;
+		const expText = exp ? ` ${theme.fg("dim", `(${exp})`)}` : "";
+		extras.push(`${theme.fg("mdLink", ICONS.resetCard)} ${theme.fg("dim", String(q.resetCards))}${expText}`);
 	}
 	const extraText = extras.length > 0 ? ` ${extras.join(" ")}` : "";
 

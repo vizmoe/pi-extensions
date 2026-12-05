@@ -196,7 +196,27 @@ export function parseCodexQuota(payload: unknown, nowMs: number): QuotaSnapshot 
 	const credits = asObj(root.credits);
 	const creditBal = asNum(credits?.balance);
 	const balance = creditBal !== undefined ? `${formatCompactNumber(creditBal)} credits` : undefined;
-	const resetCards = asNum(asObj(root.rate_limit_reset_credits)?.available_count);
+	const resetCreditsObj = asObj(root.rate_limit_reset_credits);
+	const resetCards = asNum(resetCreditsObj?.available_count);
+	let resetCardExpiresAtMs: number | undefined;
+	if (resetCards !== undefined && resetCards > 0 && resetCreditsObj) {
+		const expCandidates: number[] = [];
+		for (const field of [resetCreditsObj.next_expiration, resetCreditsObj.until, resetCreditsObj.expires_at]) {
+			const ms = parseTimestampMs(field);
+			if (ms !== undefined) expCandidates.push(ms);
+		}
+		const list = Array.isArray(resetCreditsObj.credits)
+			? resetCreditsObj.credits
+			: Array.isArray(resetCreditsObj.each)
+				? resetCreditsObj.each
+				: [];
+		for (const item of list) {
+			const rec = asObj(item);
+			const ms = parseTimestampMs(rec?.expires_at ?? rec?.until);
+			if (ms !== undefined) expCandidates.push(ms);
+		}
+		if (expCandidates.length > 0) resetCardExpiresAtMs = Math.min(...expCandidates);
+	}
 	const plan = asStr(root.plan_type);
 
 	if (windows.length === 0 && !balance) return undefined;
@@ -208,6 +228,7 @@ export function parseCodexQuota(payload: unknown, nowMs: number): QuotaSnapshot 
 		windows,
 		...(balance ? { balance } : {}),
 		...(resetCards !== undefined && resetCards > 0 ? { resetCards } : {}),
+		...(resetCardExpiresAtMs !== undefined ? { resetCardExpiresAtMs } : {}),
 		updatedAtMs: nowMs,
 	};
 }

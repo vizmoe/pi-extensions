@@ -72,6 +72,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		],
 		balance: "39k credits",
 		resetCards: 2,
+		resetCardExpiresAtMs: NOW + (7 * 24 + 1) * 3_600_000,
 		updatedAtMs: NOW,
 	},
 	outputRate: {
@@ -146,8 +147,8 @@ describe("responsive multi-line statusline layout", () => {
 		}
 	});
 
-	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 160 cols", () => {
-		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 160);
+	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 176 cols", () => {
+		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 176);
 		assert.equal(lines.length, 2);
 		// No abrupt bold ANSI codes anywhere
 		for (const line of lines) {
@@ -167,10 +168,12 @@ describe("responsive multi-line statusline layout", () => {
 		const idxLastRound = line1.indexOf("$0.287");
 		const idxQuota = line1.indexOf("12%");
 		assert.ok(idxContext < idxLastRound && idxLastRound < idxQuota, "Billing + speed should sit in Line 1 center");
-		// Line 1 Right: quota + reset + credits
+		// Line 1 Right: quota + fractional block bar + reset + credits + banked reset expiration
+		assert.match(line1, /[▏▎▍▌▋▊▉█]░+/);
 		assert.match(line1, /12%/);
 		assert.match(line1, /4d13h/);
 		assert.match(line1, /39k credits/);
+		assert.match(line1, /\uF0E2 2 \(7d1h\)/);
 
 		// Line 2: dir · git <---> subagents
 		assert.match(line2, /\uF07C/); // folder icon
@@ -217,7 +220,7 @@ describe("responsive multi-line statusline layout", () => {
 				...RICH_SNAPSHOT,
 				model: { ...RICH_SNAPSHOT.model!, thinkingLevel: level },
 			};
-			const plain = stripVTControlCharacters(renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 140)[0]!);
+			const plain = stripVTControlCharacters(renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 176)[0]!);
 			assert.ok(plain.includes(`${icon} ${label}`), `Expected "${icon} ${label}" in "${plain}"`);
 		}
 	});

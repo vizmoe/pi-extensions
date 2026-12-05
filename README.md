@@ -52,7 +52,7 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
       "enabled": true,
       "display": "remaining",
       "showBar": true,
-      "barWidth": 5,
+      "barWidth": 6,
       "showResetTime": true,
       "magpieUrl": null,
       "magpieRefreshSec": 60,

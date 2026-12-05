@@ -46,9 +46,11 @@ export const ICONS = {
 	warning: "\uF071", // nf-fa-warning
 	plugin: "\uF12E", // nf-fa-puzzle_piece
 	sep: "·",
-	barFilled: "━",
-	barEmpty: "─",
+	barFilled: "█",
+	barEmpty: "░",
 } as const;
+
+const BAR_EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"] as const;
 
 export const THINKING_LABELS: Readonly<Record<ThinkingLevel, string>> = {
 	off: "off",
@@ -111,14 +113,26 @@ export function quotaSeverityColor(remainingPercent: number): ThemeColor {
 	return "success";
 }
 
+/**
+ * Render a crisp fractional-block progress bar (`▏▎▍▌▋▊▉█` + `░`).
+ * Uses sub-block precision so small values (e.g. 8%) stay clearly visible instead of
+ * collapsing to an empty track, and uses Pi's subtle `scrollbarTrack` token for `░`.
+ */
 export function renderBar(theme: Theme, percent: number, width: number, fillColor: ThemeColor): string {
 	const clamped = Math.max(0, Math.min(100, percent));
-	let filled = Math.round((clamped * width) / 100);
-	if (clamped > 0 && filled === 0) filled = 1;
-	if (clamped < 100 && filled === width && width > 1) filled = width - 1;
-	const empty = Math.max(0, width - filled);
-	const filledPart = filled > 0 ? theme.fg(fillColor, ICONS.barFilled.repeat(filled)) : "";
-	const emptyPart = empty > 0 ? theme.fg("dim", ICONS.barEmpty.repeat(empty)) : "";
+	const maxEighths = width * 8;
+	let totalEighths = Math.round((clamped / 100) * maxEighths);
+	if (clamped > 0 && totalEighths === 0) totalEighths = 1;
+	if (clamped < 100 && totalEighths === maxEighths && maxEighths > 1) totalEighths = maxEighths - 1;
+
+	const fullBlocks = Math.floor(totalEighths / 8);
+	const remEighths = totalEighths % 8;
+	const partialGlyph = remEighths > 0 ? BAR_EIGHTHS[remEighths]! : "";
+	const emptyBlocks = Math.max(0, width - fullBlocks - (remEighths > 0 ? 1 : 0));
+
+	const filledStr = ICONS.barFilled.repeat(fullBlocks) + partialGlyph;
+	const filledPart = filledStr ? theme.fg(fillColor, filledStr) : "";
+	const emptyPart = emptyBlocks > 0 ? theme.fg("scrollbarTrack", ICONS.barEmpty.repeat(emptyBlocks)) : "";
 	return filledPart + emptyPart;
 }
 

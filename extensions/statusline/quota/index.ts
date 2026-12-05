@@ -251,7 +251,13 @@ export class QuotaManager {
 		if (!existsSync(dir)) return;
 		try {
 			this.magpieWatcher = watch(dir, { persistent: false }, (_event, filename) => {
-				if (filename && filename !== "quotas.json" && filename !== "served.json" && filename !== "gateway.json") {
+				if (
+					filename &&
+					filename !== "quotas.json" &&
+					filename !== "served.json" &&
+					filename !== "gateway.json" &&
+					filename !== "providers.json"
+				) {
 					return;
 				}
 				if (this.watcherDebounce) clearTimeout(this.watcherDebounce);
