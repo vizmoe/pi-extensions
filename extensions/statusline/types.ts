@@ -1,0 +1,175 @@
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+
+export type LayoutMode = "auto" | "compact" | "balanced" | "detailed";
+export type QuotaDisplayMode = "remaining" | "used";
+
+export interface StatuslineConfig {
+	enabled: boolean;
+	layout: LayoutMode;
+	maxLines: number;
+	showCwd: boolean;
+	showExtensionStatuses: boolean;
+	context: {
+		enabled: boolean;
+		showBar: boolean;
+		barWidth: number;
+	};
+	quota: {
+		enabled: boolean;
+		display: QuotaDisplayMode;
+		showBar: boolean;
+		barWidth: number;
+		showResetTime: boolean;
+		magpieUrl: string | null;
+		magpieRefreshSec: number;
+		builtinRefreshSec: number;
+	};
+	tokensPerSecond: {
+		enabled: boolean;
+	};
+	lastRound: {
+		enabled: boolean;
+		showCache: boolean;
+	};
+	sessionTotal: {
+		enabled: boolean;
+		showTokens: boolean;
+	};
+	git: {
+		enabled: boolean;
+		showAheadBehind: boolean;
+		showUntracked: boolean;
+		refreshSec: number;
+	};
+	subagents: {
+		enabled: boolean;
+		showCompleted: boolean;
+	};
+}
+
+export interface ContextSnapshot {
+	tokens: number | null;
+	contextWindow: number;
+	percent: number | null;
+}
+
+export interface RoundUsageSnapshot {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	responses: number;
+	partial: boolean;
+}
+
+export interface SessionUsageSnapshot {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+	cost: number;
+	subagentRuns: number;
+	subagentCost: number;
+}
+
+export interface OutputRateSnapshot {
+	tokensPerSecond: number;
+	outputTokens: number;
+	durationMs: number;
+	modelId?: string;
+}
+
+export interface QuotaWindow {
+	/** Short normalized label such as "5h", "7d", "1d", "1M". */
+	label: string;
+	/** Used percentage in [0, 100]. */
+	usedPercent: number;
+	/** Remaining percentage in [0, 100]. */
+	remainingPercent: number;
+	/** Epoch milliseconds when this window resets, if known. */
+	resetsAtMs?: number;
+	/** True when this window is currently consuming paid/extra credits. */
+	usingCredits?: boolean;
+	/** Optional display override such as "46.6/70 cr". */
+	detail?: string;
+}
+
+export interface QuotaSnapshot {
+	source: "magpie" | "builtin";
+	providerId: string;
+	providerLabel: string;
+	plan?: string;
+	windows: QuotaWindow[];
+	/** Formatted balance string such as "$11.55", "¥174.96", or "39.3k cr". */
+	balance?: string;
+	/** Available rate-limit reset cards (e.g. Codex). */
+	resetCards?: number;
+	/** Epoch ms when the reading was fetched or last refreshed by the provider. */
+	updatedAtMs: number;
+	/** True when displaying cached data after a failed refresh. */
+	stale?: boolean;
+	/** True when this entry came from Magpie's last-served routing fallback (e.g. group/*). */
+	viaLastServed?: boolean;
+}
+
+export type GitOperationState = "rebase" | "merge" | "cherry-pick" | "revert" | "bisect";
+
+export interface GitStatusSnapshot {
+	isRepo: boolean;
+	scanned: boolean;
+	repoRoot?: string;
+	branch: string | null;
+	detached: boolean;
+	operation?: GitOperationState;
+	staged: number;
+	unstaged: number;
+	untracked: number;
+	conflicted: number;
+	ahead: number;
+	behind: number;
+	hasUpstream: boolean;
+}
+
+export interface ActiveSubagentRun {
+	id: string;
+	agents: string[];
+	coordinator?: boolean;
+	taskLabel?: string;
+	startedAtMs: number;
+	needsAttention: boolean;
+	source: "events" | "tool" | "slash";
+}
+
+export interface SubagentSnapshot {
+	activeCount: number;
+	activeNames: string[];
+	attentionCount: number;
+	oldestStartedAtMs?: number;
+	completedCount: number;
+	completedCost: number;
+}
+
+export interface ModelSnapshot {
+	provider: string;
+	id: string;
+	reasoning: boolean;
+	thinkingLevel: ThinkingLevel;
+	availableProviderCount: number;
+}
+
+export interface StatusSnapshot {
+	nowMs: number;
+	cwd: string;
+	sessionName?: string;
+	model?: ModelSnapshot;
+	context?: ContextSnapshot;
+	quota?: QuotaSnapshot;
+	outputRate?: OutputRateSnapshot;
+	lastRound?: RoundUsageSnapshot;
+	sessionTotal: SessionUsageSnapshot;
+	git: GitStatusSnapshot;
+	subagents: SubagentSnapshot;
+	extensionStatuses: ReadonlyArray<readonly [string, string]>;
+}

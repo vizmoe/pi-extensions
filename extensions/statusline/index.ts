@@ -1,0 +1,501 @@
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ReadonlyFooterDataProvider,
+	Theme,
+} from "@earendil-works/pi-coding-agent";
+import type { Component, TUI } from "@earendil-works/pi-tui";
+import { loadStatuslineConfig } from "./config.ts";
+import { formatCost, formatResetCountdown, formatTokensPerSecond } from "./format.ts";
+import { EMPTY_GIT_SNAPSHOT, GitStatusMonitor } from "./git.ts";
+import { renderStatusline } from "./layout.ts";
+import { QuotaManager } from "./quota/index.ts";
+import { SubagentTracker } from "./subagents.ts";
+import type { LayoutMode, QuotaDisplayMode, StatuslineConfig, StatusSnapshot } from "./types.ts";
+import { UsageTracker } from "./usage.ts";
+
+const FILE_MUTATING_TOOLS = new Set(["write", "edit", "bash", "powershell", "codemode"]);
+
+export default function statuslineExtension(pi: ExtensionAPI): void {
+	let activeCtx: ExtensionContext | undefined;
+	let activeTui: TUI | undefined;
+	let config: StatuslineConfig = loadStatuslineConfig(process.cwd(), false);
+	let enabled = config.enabled;
+	let stateVersion = 0;
+
+	const usageTracker = new UsageTracker();
+	let gitMonitor: GitStatusMonitor | undefined;
+	let quotaManager: QuotaManager | undefined;
+	let subagentTimer: ReturnType<typeof setInterval> | undefined;
+	let countdownTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const bumpAndRender = () => {
+		stateVersion += 1;
+		activeTui?.requestRender();
+	};
+
+	const subagents = new SubagentTracker(() => {
+		syncSubagentTicker();
+		bumpAndRender();
+	});
+
+	function syncSubagentTicker(): void {
+		if (subagents.hasActiveRuns() && enabled && activeCtx?.mode === "tui") {
+			if (!subagentTimer) {
+				subagentTimer = setInterval(() => {
+					if (!subagents.hasActiveRuns()) {
+						clearSubagentTicker();
+						return;
+					}
+					bumpAndRender();
+				}, 1_000);
+				subagentTimer.unref?.();
+			}
+		} else {
+			clearSubagentTicker();
+		}
+	}
+
+	function clearSubagentTicker(): void {
+		if (subagentTimer) {
+			clearInterval(subagentTimer);
+			subagentTimer = undefined;
+		}
+	}
+
+	function clearCountdownTimer(): void {
+		if (countdownTimer) {
+			clearTimeout(countdownTimer);
+			countdownTimer = undefined;
+		}
+	}
+
+	function scheduleCountdownTick(): void {
+		clearCountdownTimer();
+		if (!enabled || activeCtx?.mode !== "tui") return;
+		const quota = quotaManager?.getSnapshot();
+		if (!quota || quota.windows.length === 0) return;
+
+		const nowMs = Date.now();
+		let soonestDeltaMs = Number.POSITIVE_INFINITY;
+		for (const win of quota.windows) {
+			if (win.resetsAtMs === undefined) continue;
+			const delta = win.resetsAtMs - nowMs;
+			if (delta < soonestDeltaMs) soonestDeltaMs = delta;
+		}
+		if (!Number.isFinite(soonestDeltaMs)) return;
+
+		// Adaptive cadence: 10s when <2m away, 30s when <1h away, 60s otherwise.
+		const delayMs = soonestDeltaMs <= 120_000 ? 10_000 : soonestDeltaMs <= 3_600_000 ? 30_000 : 60_000;
+		countdownTimer = setTimeout(() => {
+			countdownTimer = undefined;
+			quotaManager?.checkExpiredWindows(Date.now());
+			bumpAndRender();
+			scheduleCountdownTick();
+		}, delayMs);
+		countdownTimer.unref?.();
+	}
+
+	function teardownRuntime(): void {
+		clearSubagentTicker();
+		clearCountdownTimer();
+		gitMonitor?.dispose();
+		gitMonitor = undefined;
+		quotaManager?.dispose();
+		quotaManager = undefined;
+		subagents.detach();
+		activeTui = undefined;
+	}
+
+	function filterExtensionStatuses(raw: ReadonlyMap<string, string>): Array<readonly [string, string]> {
+		const out: Array<readonly [string, string]> = [];
+		for (const [key, value] of raw.entries()) {
+			if (!value) continue;
+			// Suppress duplicated legacy status keys superseded by our native modules
+			if (key === "footer-last-round" && config.lastRound.enabled) continue;
+			if (key === "usage" && config.quota.enabled && quotaManager?.getSnapshot()) continue;
+			if ((key === "subagent-slash" || key === "subagent-slash-text") && config.subagents.enabled) continue;
+			out.push([key, value]);
+		}
+		out.sort(([a], [b]) => a.localeCompare(b));
+		return out;
+	}
+
+	function mountFooter(ctx: ExtensionContext): void {
+		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+
+		ctx.ui.setFooter((tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider): Component & {
+			dispose(): void;
+		} => {
+			activeTui = tui;
+			let cachedWidth = -1;
+			let cachedKey = "";
+			let cachedLines: string[] = [];
+
+			const unsubBranch = footerData.onBranchChange(() => {
+				gitMonitor?.scheduleRefresh(50);
+				bumpAndRender();
+			});
+
+			const buildSnapshot = (): StatusSnapshot => {
+				const nowMs = Date.now();
+				const usage = usageTracker.read(ctx.sessionManager);
+				const contextUsage = ctx.getContextUsage();
+				const model = ctx.model;
+				const thinkingLevel = ctx.thinkingLevel ?? pi.getThinkingLevel();
+
+				const gitSnap = gitMonitor?.getSnapshot() ?? EMPTY_GIT_SNAPSHOT;
+				// If gitMonitor hasn't resolved yet, fall back to footerData's immediate branch signal
+				const effectiveGit =
+					!gitSnap.isRepo && footerData.getGitBranch()
+						? {
+								...EMPTY_GIT_SNAPSHOT,
+								isRepo: true,
+								branch: footerData.getGitBranch(),
+								detached: footerData.getGitBranch() === "detached",
+							}
+						: gitSnap;
+
+				return {
+					nowMs,
+					cwd: ctx.sessionManager.getCwd() || ctx.cwd,
+					sessionName: ctx.sessionManager.getSessionName(),
+					model: model
+						? {
+								provider: model.provider,
+								id: model.id,
+								reasoning: Boolean(model.reasoning),
+								thinkingLevel,
+								availableProviderCount: footerData.getAvailableProviderCount(),
+							}
+						: undefined,
+					context: contextUsage
+						? {
+								tokens: contextUsage.tokens,
+								contextWindow: contextUsage.contextWindow,
+								percent: contextUsage.percent,
+							}
+						: model?.contextWindow
+							? {
+									tokens: null,
+									contextWindow: model.contextWindow,
+									percent: null,
+								}
+							: undefined,
+					quota: quotaManager?.getSnapshot(),
+					outputRate: usage.outputRate,
+					lastRound: usage.lastRound,
+					sessionTotal: usage.sessionTotal,
+					git: effectiveGit,
+					subagents: subagents.getSnapshot(usage.sessionTotal.subagentRuns, usage.sessionTotal.subagentCost),
+					extensionStatuses: filterExtensionStatuses(footerData.getExtensionStatuses()),
+				};
+			};
+
+			return {
+				invalidate() {
+					cachedWidth = -1;
+					cachedKey = "";
+					cachedLines = [];
+				},
+				render(width: number): string[] {
+					const extStatuses = footerData.getExtensionStatuses();
+					let extSig = "";
+					for (const [k, v] of extStatuses) extSig += `${k}=${v};`;
+
+					const leafId = ctx.sessionManager.getLeafId() ?? "";
+					const entryCount = ctx.sessionManager.getEntries().length;
+					const modelSig = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+					const thinkSig = ctx.thinkingLevel ?? pi.getThinkingLevel();
+					const branchSig = footerData.getGitBranch() ?? "";
+					const renderKey = `${stateVersion}|${leafId}|${entryCount}|${modelSig}|${thinkSig}|${branchSig}|${extSig}`;
+
+					if (cachedWidth === width && cachedKey === renderKey && cachedLines.length > 0) {
+						return cachedLines;
+					}
+
+					const snap = buildSnapshot();
+					cachedWidth = width;
+					cachedKey = renderKey;
+					cachedLines = renderStatusline(theme, snap, config, width);
+					return cachedLines;
+				},
+				dispose() {
+					unsubBranch();
+					if (activeTui === tui) activeTui = undefined;
+				},
+			};
+		});
+	}
+
+	function startMonitors(ctx: ExtensionContext): void {
+		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+
+		subagents.attach(pi.events);
+
+		if (config.git.enabled) {
+			gitMonitor = new GitStatusMonitor({
+				cwd: ctx.sessionManager.getCwd() || ctx.cwd,
+				showAheadBehind: () => config.git.showAheadBehind,
+				showUntracked: () => config.git.showUntracked,
+				refreshIntervalMs: () => config.git.refreshSec * 1000,
+				onChange: () => bumpAndRender(),
+			});
+			gitMonitor.start();
+		}
+
+		quotaManager = new QuotaManager({
+			getConfig: () => config.quota,
+			onChange: () => {
+				scheduleCountdownTick();
+				bumpAndRender();
+			},
+		});
+		quotaManager.start(() => ({
+			model: activeCtx?.model,
+			modelRegistry: activeCtx!.modelRegistry,
+		}));
+	}
+
+	// -------------------------------------------------------------------------
+	// Pi 1.8.0 Lifecycle Events
+	// -------------------------------------------------------------------------
+
+	pi.on("session_start", (_event, ctx) => {
+		teardownRuntime();
+		activeCtx = ctx;
+		usageTracker.reset();
+		subagents.reset();
+
+		config = loadStatuslineConfig(ctx.cwd, ctx.isProjectTrusted());
+		enabled = config.enabled;
+
+		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+		if (enabled) {
+			startMonitors(ctx);
+			mountFooter(ctx);
+		}
+	});
+
+	pi.on("session_shutdown", () => {
+		teardownRuntime();
+		usageTracker.reset();
+		subagents.reset();
+		activeCtx = undefined;
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.invalidate();
+		quotaManager?.syncModel(false);
+		bumpAndRender();
+	});
+
+	pi.on("thinking_level_select", (_event, ctx) => {
+		activeCtx = ctx;
+		bumpAndRender();
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		activeCtx = ctx;
+		subagents.clearAttention();
+		bumpAndRender();
+	});
+
+	pi.on("message_start", (event) => {
+		usageTracker.onMessageStart(event.message.role);
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		activeCtx = ctx;
+		if (usageTracker.onMessageEnd(event.message)) {
+			bumpAndRender();
+		}
+	});
+
+	pi.on("turn_end", (_event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.invalidate();
+		bumpAndRender();
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.invalidate();
+		quotaManager?.notifyTurnSettled();
+		gitMonitor?.scheduleRefresh(300);
+		bumpAndRender();
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.invalidate();
+		bumpAndRender();
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.invalidate();
+		bumpAndRender();
+	});
+
+	pi.on("session_info_changed", (_event, ctx) => {
+		activeCtx = ctx;
+		bumpAndRender();
+	});
+
+	pi.on("tool_execution_start", (event) => {
+		subagents.onToolStart(event.toolCallId, event.toolName, event.args);
+	});
+
+	pi.on("tool_execution_end", (event) => {
+		subagents.onToolEnd(event.toolCallId, event.isError);
+		if (FILE_MUTATING_TOOLS.has(event.toolName)) {
+			gitMonitor?.scheduleRefresh(350);
+		}
+	});
+
+	// -------------------------------------------------------------------------
+	// /statusline Slash Command
+	// -------------------------------------------------------------------------
+
+	function applyToggle(ctx: ExtensionContext, nextEnabled: boolean): void {
+		enabled = nextEnabled;
+		if (enabled) {
+			if (!gitMonitor && !quotaManager) startMonitors(ctx);
+			mountFooter(ctx);
+			bumpAndRender();
+			ctx.ui.notify("Statusline enabled", "info");
+		} else {
+			teardownRuntime();
+			ctx.ui.setFooter(undefined);
+			ctx.ui.notify("Default footer restored", "info");
+		}
+	}
+
+	function applyMode(ctx: ExtensionContext, mode: LayoutMode): void {
+		config = {
+			...config,
+			layout: mode,
+			maxLines: mode === "compact" ? 1 : mode === "detailed" ? 3 : 2,
+		};
+		bumpAndRender();
+		ctx.ui.notify(`Statusline layout: ${mode} (max ${config.maxLines} line${config.maxLines === 1 ? "" : "s"})`, "info");
+	}
+
+	function applyQuotaDisplay(ctx: ExtensionContext, mode: QuotaDisplayMode): void {
+		config = {
+			...config,
+			quota: { ...config.quota, display: mode },
+		};
+		bumpAndRender();
+		ctx.ui.notify(`Quota display: ${mode}%`, "info");
+	}
+
+	pi.registerCommand("statusline", {
+		description: "Configure statusline layout, quota display, or refresh",
+		getArgumentCompletions: (prefix) => {
+			const cmds = [
+				"refresh",
+				"toggle",
+				"info",
+				"mode auto",
+				"mode compact",
+				"mode balanced",
+				"mode detailed",
+				"quota remaining",
+				"quota used",
+			];
+			const lower = prefix.toLowerCase();
+			return cmds
+				.filter((c) => c.startsWith(lower))
+				.map((c) => ({ value: c, label: c }));
+		},
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const sub = parts[0]?.toLowerCase();
+
+			if (sub === "refresh") {
+				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true)]);
+				bumpAndRender();
+				ctx.ui.notify("Statusline refreshed", "info");
+				return;
+			}
+
+			if (sub === "toggle") {
+				applyToggle(ctx, !enabled);
+				return;
+			}
+
+			if (sub === "mode") {
+				const mode = parts[1]?.toLowerCase();
+				if (mode === "auto" || mode === "compact" || mode === "balanced" || mode === "detailed") {
+					applyMode(ctx, mode);
+				} else {
+					ctx.ui.notify("Usage: /statusline mode <auto|compact|balanced|detailed>", "warning");
+				}
+				return;
+			}
+
+			if (sub === "quota") {
+				const mode = parts[1]?.toLowerCase();
+				if (mode === "remaining" || mode === "used") {
+					applyQuotaDisplay(ctx, mode);
+				} else {
+					ctx.ui.notify("Usage: /statusline quota <remaining|used>", "warning");
+				}
+				return;
+			}
+
+			if (sub === "info") {
+				const q = quotaManager?.getSnapshot();
+				const g = gitMonitor?.getSnapshot();
+				const u = usageTracker.read(ctx.sessionManager);
+				const qSummary = q
+					? `${q.source}:${q.providerLabel} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, Date.now())})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}`
+					: "none";
+				const gSummary = g?.isRepo
+					? `${g.branch} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`
+					: "not a git repo";
+				const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
+				ctx.ui.notify(
+					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps} | Total: ${formatCost(u.sessionTotal.cost)}`,
+					"info",
+				);
+				return;
+			}
+
+			if (!ctx.hasUI) return;
+			const choice = await ctx.ui.select("Statusline", [
+				"Refresh now (quota + git)",
+				`Layout: auto (current: ${config.layout})`,
+				"Layout: compact (1 line)",
+				"Layout: balanced (2 lines)",
+				"Layout: detailed (3 lines)",
+				`Quota mode: ${config.quota.display === "remaining" ? "used%" : "remaining%"}`,
+				enabled ? "Disable statusline (restore default)" : "Enable statusline",
+			]);
+			if (!choice) return;
+			if (choice.startsWith("Refresh")) {
+				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true)]);
+				bumpAndRender();
+				ctx.ui.notify("Statusline refreshed", "info");
+			} else if (choice.startsWith("Layout: auto")) {
+				applyMode(ctx, "auto");
+			} else if (choice.startsWith("Layout: compact")) {
+				applyMode(ctx, "compact");
+			} else if (choice.startsWith("Layout: balanced")) {
+				applyMode(ctx, "balanced");
+			} else if (choice.startsWith("Layout: detailed")) {
+				applyMode(ctx, "detailed");
+			} else if (choice.startsWith("Quota mode:")) {
+				applyQuotaDisplay(ctx, config.quota.display === "remaining" ? "used" : "remaining");
+			} else if (choice.startsWith("Disable")) {
+				applyToggle(ctx, false);
+			} else if (choice.startsWith("Enable")) {
+				applyToggle(ctx, true);
+			}
+		},
+	});
+}

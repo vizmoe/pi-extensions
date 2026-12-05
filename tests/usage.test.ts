@@ -1,0 +1,196 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	computeLastRoundUsage,
+	computeLatestOutputRate,
+	computeSessionUsage,
+	UsageTracker,
+} from "../extensions/statusline/usage.ts";
+
+function makeUsage(input: number, output: number, cacheRead: number, cacheWrite: number, totalCost: number) {
+	return {
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		totalTokens: input + output + cacheRead + cacheWrite,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: totalCost },
+	};
+}
+
+function userEntry(id: string): SessionEntry {
+	return {
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-12-05T18:00:00Z",
+		message: { role: "user", content: "hi", timestamp: 1796493600000 },
+	} as SessionEntry;
+}
+
+function assistantEntry(
+	id: string,
+	opts: {
+		input: number;
+		output: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+		cost: number;
+		stopReason?: "stop" | "toolUse" | "length" | "error" | "aborted";
+		durationMs?: number;
+		model?: string;
+	},
+): SessionEntry {
+	return {
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-12-05T18:00:01Z",
+		message: {
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "openai-completions",
+			provider: "magpie",
+			model: opts.model ?? "codex/gpt-6.2-astra",
+			usage: makeUsage(opts.input, opts.output, opts.cacheRead ?? 0, opts.cacheWrite ?? 0, opts.cost),
+			stopReason: opts.stopReason ?? "stop",
+			timestamp: 1796493601000,
+			...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+		},
+	} as SessionEntry;
+}
+
+describe("usage accounting & tokens_per_second", () => {
+	it("sums all session usage sources including subagent usage, toolResult usage, and compaction", () => {
+		const entries: SessionEntry[] = [
+			userEntry("u1"),
+			assistantEntry("a1", { input: 1000, output: 200, cacheRead: 500, cost: 0.12 }),
+			{
+				type: "usage",
+				id: "us1",
+				parentId: "a1",
+				timestamp: "2026-12-05T18:00:02Z",
+				kind: "subagent",
+				provider: "magpie",
+				model: "codex/gpt-6.2-astra",
+				usage: makeUsage(400, 100, 0, 0, 0.05),
+			} as SessionEntry,
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "us1",
+				timestamp: "2026-12-05T18:00:03Z",
+				summary: "sum",
+				firstKeptEntryId: "a1",
+				tokensBefore: 1700,
+				usage: makeUsage(300, 50, 0, 0, 0.02),
+			} as SessionEntry,
+			{
+				type: "message",
+				id: "tr1",
+				parentId: "c1",
+				timestamp: "2026-12-05T18:00:04Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "tc1",
+					toolName: "read",
+					content: [{ type: "text", text: "data" }],
+					isError: false,
+					timestamp: 1796493604000,
+					usage: makeUsage(50, 10, 0, 0, 0.01),
+				},
+			} as SessionEntry,
+		];
+
+		const totals = computeSessionUsage(entries);
+		assert.equal(totals.input, 1750);
+		assert.equal(totals.output, 360);
+		assert.equal(totals.cacheRead, 500);
+		assert.equal(totals.totalTokens, 2610);
+		assert.ok(Math.abs(totals.cost - 0.2) < 1e-9);
+		assert.equal(totals.subagentRuns, 1);
+		assert.ok(Math.abs(totals.subagentCost - 0.05) < 1e-9);
+	});
+
+	it("computes last round usage and retains previous completed round until the new round responds", () => {
+		const entries: SessionEntry[] = [
+			userEntry("u1"),
+			assistantEntry("a1", { input: 2000, output: 300, cacheRead: 1000, cost: 0.1, stopReason: "toolUse" }),
+			assistantEntry("a2", { input: 500, output: 150, cacheRead: 2500, cost: 0.04, stopReason: "stop" }),
+			userEntry("u2"), // user just sent a new prompt; no assistant reply yet
+		];
+
+		const round = computeLastRoundUsage(entries);
+		assert.ok(round);
+		assert.equal(round.responses, 2);
+		assert.equal(round.input, 2500);
+		assert.equal(round.output, 450);
+		assert.equal(round.cacheRead, 3500);
+		assert.ok(Math.abs(round.cost - 0.14) < 1e-9);
+		assert.equal(round.partial, false);
+
+		// Once round 2 responds with toolUse, switch to round 2 and mark partial
+		entries.push(assistantEntry("a3", { input: 900, output: 80, cost: 0.03, stopReason: "toolUse" }));
+		const round2 = computeLastRoundUsage(entries);
+		assert.ok(round2);
+		assert.equal(round2.responses, 1);
+		assert.equal(round2.input, 900);
+		assert.equal(round2.output, 80);
+		assert.equal(round2.partial, true);
+	});
+
+	it("computes tokens_per_second from latest completed response durationMs and ignores aborted/error responses", () => {
+		const entries: SessionEntry[] = [
+			userEntry("u1"),
+			assistantEntry("a1", { input: 1000, output: 250, cost: 0.05, stopReason: "stop", durationMs: 5_000 }),
+			userEntry("u2"),
+			assistantEntry("a2", { input: 1000, output: 40, cost: 0.01, stopReason: "aborted", durationMs: 1_000 }),
+			assistantEntry("a3", { input: 1000, output: 0, cost: 0, stopReason: "error", durationMs: 500 }),
+		];
+
+		const rate = computeLatestOutputRate(entries);
+		assert.ok(rate);
+		assert.equal(rate.outputTokens, 250);
+		assert.equal(rate.durationMs, 5_000);
+		assert.equal(rate.tokensPerSecond, 50);
+	});
+
+	it("falls back to monotonic live duration when a provider omits AssistantMessage.durationMs", () => {
+		const tracker = new UsageTracker();
+		tracker.onMessageStart("assistant", 1_000);
+		const msg = {
+			role: "assistant",
+			content: [],
+			api: "openai-completions",
+			provider: "custom",
+			model: "local-llm",
+			usage: makeUsage(100, 180, 0, 0, 0),
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		assert.equal(tracker.onMessageEnd(msg, 3_000), true);
+
+		const branch: SessionEntry[] = [
+			userEntry("u1"),
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: "2026-12-05T18:00:01Z",
+				message: msg,
+			} as SessionEntry,
+		];
+		const fakeSessionManager = {
+			getEntries: () => branch,
+			getBranch: () => branch,
+			getSessionId: () => "sess-1",
+			getLeafId: () => "a1",
+		} as unknown as Parameters<UsageTracker["read"]>[0];
+
+		const stats = tracker.read(fakeSessionManager);
+		assert.ok(stats.outputRate);
+		assert.equal(stats.outputRate.tokensPerSecond, 90);
+		assert.equal(stats.outputRate.durationMs, 2_000);
+	});
+});

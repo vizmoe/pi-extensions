@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+	formatCompactNumber,
+	formatCost,
+	formatCwd,
+	formatElapsed,
+	formatModelName,
+	formatPercent,
+	formatResetCountdown,
+	formatTokensPerSecond,
+} from "../extensions/statusline/format.ts";
+
+describe("formatters", () => {
+	it("formats compact numbers cleanly", () => {
+		assert.equal(formatCompactNumber(0), "0");
+		assert.equal(formatCompactNumber(451), "451");
+		assert.equal(formatCompactNumber(1_850), "1.9k");
+		assert.equal(formatCompactNumber(2_000), "2k");
+		assert.equal(formatCompactNumber(84_200), "84k");
+		assert.equal(formatCompactNumber(1_450_000), "1.5M");
+		assert.equal(formatCompactNumber(12_300_000), "12M");
+	});
+
+	it("formats adaptive precision costs", () => {
+		assert.equal(formatCost(0), "$0");
+		assert.equal(formatCost(0.0042), "$0.0042");
+		assert.equal(formatCost(0.1644), "$0.164");
+		assert.equal(formatCost(3.421), "$3.42");
+		assert.equal(formatCost(128.44), "$128.4");
+	});
+
+	it("formats percentages and output throughput", () => {
+		assert.equal(formatPercent(0), "0%");
+		assert.equal(formatPercent(0.4), "<1%");
+		assert.equal(formatPercent(87.6), "88%");
+		assert.equal(formatPercent(120), "100%");
+
+		assert.equal(formatTokensPerSecond(7.44), "7.4tok/s");
+		assert.equal(formatTokensPerSecond(42.0), "42tok/s");
+		assert.equal(formatTokensPerSecond(68.4, true), "68.4t/s");
+		assert.equal(formatTokensPerSecond(128.7), "129tok/s");
+	});
+
+	it("formats reset countdowns and elapsed durations", () => {
+		const now = 1_700_000_000_000;
+		assert.equal(formatResetCountdown(now - 5_000, now), "now");
+		assert.equal(formatResetCountdown(now + 30_000, now), "<1m");
+		assert.equal(formatResetCountdown(now + 42 * 60_000, now), "42m");
+		assert.equal(formatResetCountdown(now + (3 * 60 + 15) * 60_000, now), "3h15m");
+		assert.equal(formatResetCountdown(now + 4 * 3_600_000, now), "4h");
+		assert.equal(formatResetCountdown(now + (4 * 24 + 13) * 3_600_000, now), "4d13h");
+
+		assert.equal(formatElapsed(now - 8_000, now), "8s");
+		assert.equal(formatElapsed(now - 134_000, now), "2m14s");
+		assert.equal(formatElapsed(now - 3_900_000, now), "1h05m");
+	});
+
+	it("formats cwd and avoids redundant magpie/vendor/model prefixes", () => {
+		assert.equal(formatCwd("/Users/shiro/workspace/pi-extensions", "full", "/Users/shiro"), "~/workspace/pi-extensions");
+		assert.equal(formatCwd("/Users/shiro/a/b/c/pi-extensions", "full", "/Users/shiro"), "~/…/c/pi-extensions");
+		assert.equal(formatCwd("/Users/shiro/workspace/pi-extensions", "compact", "/Users/shiro"), "pi-extensions");
+
+		assert.equal(formatModelName("magpie", "codex/gpt-6.2-astra", 3, "full"), "codex/gpt-6.2-astra");
+		assert.equal(formatModelName("magpie", "codex/gpt-6.2-astra", 3, "compact"), "gpt-6.2-astra");
+		assert.equal(formatModelName("anthropic", "claude-opus-5-5", 2, "full"), "anthropic/claude-opus-5-5");
+		assert.equal(formatModelName("anthropic", "claude-opus-5-5", 1, "full"), "claude-opus-5-5");
+	});
+});

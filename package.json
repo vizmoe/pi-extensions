@@ -1,0 +1,45 @@
+{
+  "name": "pi-extensions",
+  "version": "0.1.0",
+  "description": "Minimalist, zero-subprocess, responsive multi-line statusline extension for Pi coding agent (v1.8+) with native Magpie and built-in provider quota support.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "statusline",
+    "footer",
+    "magpie",
+    "quota"
+  ],
+  "files": [
+    "extensions/**/*.ts",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/statusline/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

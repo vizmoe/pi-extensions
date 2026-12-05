@@ -1,0 +1,68 @@
+# pi-extensions
+
+Minimalist, zero-subprocess, responsive multi-line statusline extension for [Pi coding agent](https://pi.dev) (`@earendil-works/pi-coding-agent` v1.8+).
+
+## Features
+
+- **Model & Thinking Effort**: Active model (smart Magpie `vendor/model` display) with Pi native `thinking*` themed effort badge (`off` → `max`).
+- **Context Window**: Dynamic severity color (`<60%` / `60–79%` / `≥80%`), micro progress bar, percentage, and `used/window` token readout.
+- **Native Quota & Reset Countdown**:
+  - **Magpie native support**: Reads live quotas over Magpie's local gateway `GET /v1/magpie/quotas` with automatic `~/.config/magpie/quotas.json` + `served.json` fallback, `fs.watch` instant updates, multi-pool filtering (`agy-cli` / `antigravity`), and `group/*` last-served routing attribution.
+  - **Pi built-in providers**: Direct in-process HTTP fetch using Pi's `ModelRegistry` auth for `openai-codex`, `anthropic` (OAuth), `github-copilot`, `opencode-go`, `kimi-coding`, `zai`, `zai-coding-cn`, `minimax`, `minimax-cn`, `xai` (OAuth), `deepseek`, `openrouter`, `moonshotai`, `moonshotai-cn`, `mistral`, `vercel-ai-gateway`, `command-code`, and `baseten`.
+  - Live auto-ticking reset countdown (`4d13h`, `3h15m`, `42m`) that triggers an automatic refresh when a window expires.
+- **Output Rate (`tokens_per_second`)**: Average output tokens/sec of the latest completed assistant response using Pi 1.8's monotonic `AssistantMessage.durationMs` (with live `performance.now()` fallback).
+- **Last Round & Session Total**: Branch-aware last-round tokens (input/output/cache) and cost, plus cumulative session spend matching Pi 1.8's full session accounting (`assistant`, `toolResult`, `usage`, `compaction`, `branch_summary`).
+- **Zero-Subprocess Git Status**: Pure TypeScript `.git` reader — parses `.git/HEAD`, worktree `.git` pointers, packed/loose refs, binary `.git/index` (v2/v3/v4, SHA-1/SHA-256), loose & packfile v2 objects, `.gitignore` rules, staged/unstaged/untracked/conflicted counts, ahead/behind, and rebase/merge state with `fs.watch` auto-refresh. Zero `child_process` calls.
+- **Subagents**: Live tracking via `pi-subagents` EventBus channels (async, foreground, workflow de-duplication, attention alerts) plus generic tool-execution and session `UsageEntry` fallbacks.
+- **Minimalist Responsive Multi-Line Layout**: Colored BMP Nerd Font icons (guaranteed `visibleWidth === 1`), transparent background, 1/2/3-line modes (`auto`, `compact`, `balanced`, `detailed`), and priority-based graceful degradation (`full → compact → minimal → drop`) with zero line overflow.
+
+## Installation
+
+```bash
+# Try for a single session
+pi -e /path/to/pi-extensions
+
+# Or install persistently as a local package
+pi install /path/to/pi-extensions
+```
+
+## Slash Command
+
+- `/statusline` — Interactive menu
+- `/statusline refresh` — Force-refresh quota and git state
+- `/statusline mode <auto|compact|balanced|detailed>` — Switch layout mode live
+- `/statusline quota <remaining|used>` — Switch quota percentage mode live
+- `/statusline toggle` — Toggle custom statusline / default footer
+- `/statusline info` — Show diagnostic summary
+
+## Configuration
+
+Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settings.json`):
+
+```json
+{
+  "statusline": {
+    "enabled": true,
+    "layout": "auto",
+    "maxLines": 2,
+    "showCwd": true,
+    "showExtensionStatuses": true,
+    "context": { "enabled": true, "showBar": true, "barWidth": 5 },
+    "quota": {
+      "enabled": true,
+      "display": "remaining",
+      "showBar": true,
+      "barWidth": 5,
+      "showResetTime": true,
+      "magpieUrl": null,
+      "magpieRefreshSec": 60,
+      "builtinRefreshSec": 180
+    },
+    "tokensPerSecond": { "enabled": true },
+    "lastRound": { "enabled": true, "showCache": true },
+    "sessionTotal": { "enabled": true, "showTokens": true },
+    "git": { "enabled": true, "showAheadBehind": true, "showUntracked": true, "refreshSec": 15 },
+    "subagents": { "enabled": true, "showCompleted": true }
+  }
+}
+```
