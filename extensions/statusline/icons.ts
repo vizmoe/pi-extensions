@@ -8,8 +8,12 @@ import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 export const ICONS = {
 	model: "\uF2DB", // nf-fa-microchip
 	thinkingOff: "\uF1DB", // nf-fa-circle_thin
-	thinkingLow: "\uF0EB", // nf-fa-lightbulb
-	thinkingHigh: "\uF06D", // nf-fa-fire
+	thinkingMinimal: "\uF10C", // nf-fa-circle_o
+	thinkingLow: "\uF192", // nf-fa-dot_circle_o
+	thinkingMedium: "\uF042", // nf-fa-adjust
+	thinkingHigh: "\uF0EB", // nf-fa-lightbulb
+	thinkingXhigh: "\uF06D", // nf-fa-fire
+	thinkingMax: "\uF135", // nf-fa-rocket
 	context: "\uF1C0", // nf-fa-database
 	autoCompact: "\uF066", // nf-fa-compress
 	quota: "\uF0E4", // nf-fa-tachometer
@@ -76,9 +80,22 @@ export function thinkingThemeColor(level: ThinkingLevel): ThemeColor {
 }
 
 export function thinkingIcon(level: ThinkingLevel): string {
-	if (level === "off") return ICONS.thinkingOff;
-	if (level === "xhigh" || level === "max") return ICONS.thinkingHigh;
-	return ICONS.thinkingLow;
+	switch (level) {
+		case "off":
+			return ICONS.thinkingOff;
+		case "minimal":
+			return ICONS.thinkingMinimal;
+		case "low":
+			return ICONS.thinkingLow;
+		case "medium":
+			return ICONS.thinkingMedium;
+		case "high":
+			return ICONS.thinkingHigh;
+		case "xhigh":
+			return ICONS.thinkingXhigh;
+		case "max":
+			return ICONS.thinkingMax;
+	}
 }
 
 export function contextSeverityColor(percent: number | null): ThemeColor {

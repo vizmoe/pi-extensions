@@ -189,4 +189,24 @@ describe("responsive multi-line statusline layout", () => {
 		const plain = stripVTControlCharacters(lines[0]!);
 		assert.match(plain, /88%/);
 	});
+
+	it("renders distinct colored Nerd Font icons for all 7 thinking effort levels", () => {
+		const expected: Array<[NonNullable<StatusSnapshot["model"]>["thinkingLevel"], string, string]> = [
+			["off", "\uF1DB", "off"],
+			["minimal", "\uF10C", "min"],
+			["low", "\uF192", "low"],
+			["medium", "\uF042", "med"],
+			["high", "\uF0EB", "high"],
+			["xhigh", "\uF06D", "xhi"],
+			["max", "\uF135", "max"],
+		];
+		for (const [level, icon, label] of expected) {
+			const snap: StatusSnapshot = {
+				...RICH_SNAPSHOT,
+				model: { ...RICH_SNAPSHOT.model!, thinkingLevel: level },
+			};
+			const plain = stripVTControlCharacters(renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 140)[0]!);
+			assert.ok(plain.includes(`${icon} ${label}`), `Expected "${icon} ${label}" in "${plain}"`);
+		}
+	});
 });
