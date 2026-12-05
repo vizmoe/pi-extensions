@@ -163,8 +163,8 @@ describe("responsive multi-line statusline layout", () => {
 		}
 	});
 
-	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 180 cols", () => {
-		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 180);
+	it("displays 3-zone Line 1 (billing + tok/s in center), text context style, uniform weight, and Line 2 workspace/subagents at 182 cols", () => {
+		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 182);
 		assert.equal(lines.length, 2);
 		// No abrupt bold ANSI codes anywhere
 		for (const line of lines) {
@@ -177,11 +177,11 @@ describe("responsive multi-line statusline layout", () => {
 		assert.match(line1, /\uF2DB  codex\/gpt-6\.2-astra/);
 		assert.match(line1, /\uF135  max/);
 		assert.match(line1, /\uF1C0  473k\/500k \(94\.7%\)/);
-		assert.match(line1, /\uF066/); // auto-compact icon
+		assert.match(line1, /\uF066   /); // trailing wide auto-compact icon gets >=3 spaces before center zone
 		// Line 1 Center: lastRound · sessionTotal · tok/s grouped together between context and quota
-		assert.match(line1, /\uF1DA  \uF431 18k \uF433 451 \uF1B2  21k \$0\.287/);
+		assert.match(line1, /\uF1DA  \uF431  18k \uF433  451 \uF1B2  21k \$0\.287/);
 		assert.match(line1, /\uF155 \uE26B  1\.4M \$3\.42/);
-		assert.match(line1, /\uF0E7 68\.4 tok\/s/);
+		assert.match(line1, /\uF0E7  68\.4 tok\/s/);
 		const idxContext = line1.indexOf("473k/500k");
 		const idxLastRound = line1.indexOf("$0.287");
 		const idxQuota = line1.indexOf("12%");

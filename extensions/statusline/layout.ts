@@ -652,19 +652,30 @@ function measureZone(items: readonly ActiveItem[], sepWidth: number): number {
 	return total;
 }
 
+function zoneEndsWithWideIcon(items: readonly ActiveItem[]): boolean {
+	if (items.length === 0) return false;
+	const last = items[items.length - 1]!;
+	return endsWithWideIcon(last.seg.variants[TIER_ORDER[last.tierIdx]!]);
+}
+
 function measureZones(
 	left: readonly ActiveItem[],
 	center: readonly ActiveItem[],
 	right: readonly ActiveItem[],
 	sepWidth: number,
 ): number {
-	const widths = [
-		measureZone(left, sepWidth),
-		measureZone(center, sepWidth),
-		measureZone(right, sepWidth),
-	].filter((w) => w > 0);
-	if (widths.length === 0) return 0;
-	return widths.reduce((a, b) => a + b, 0) + MIN_ZONE_GAP * (widths.length - 1);
+	const lw = measureZone(left, sepWidth);
+	const cw = measureZone(center, sepWidth);
+	const rw = measureZone(right, sepWidth);
+	const leftExtra = zoneEndsWithWideIcon(left) ? 1 : 0;
+	const centerExtra = zoneEndsWithWideIcon(center) ? 1 : 0;
+	if (lw > 0 && cw > 0 && rw > 0) {
+		return lw + cw + rw + (MIN_ZONE_GAP + leftExtra) + (MIN_ZONE_GAP + centerExtra);
+	}
+	if (lw > 0 && cw > 0) return lw + cw + MIN_ZONE_GAP + leftExtra;
+	if (cw > 0 && rw > 0) return cw + rw + MIN_ZONE_GAP + centerExtra;
+	if (lw > 0 && rw > 0) return lw + rw + MIN_ZONE_GAP + leftExtra;
+	return lw + cw + rw;
 }
 
 function renderZone(items: readonly ActiveItem[], sep: string): string {
@@ -747,25 +758,33 @@ function packRow(theme: Theme, segments: readonly RenderedSegment[], totalWidth:
 	const cw = visibleWidth(centerStr);
 	const rw = visibleWidth(rightStr);
 
+	const minGapAfterLeft = MIN_ZONE_GAP + (endsWithWideIcon(leftStr) ? 1 : 0);
+	const minGapAfterCenter = MIN_ZONE_GAP + (endsWithWideIcon(centerStr) ? 1 : 0);
+
 	let innerLine = "";
 	if (lw > 0 && cw > 0 && rw > 0) {
-		// 3-zone alignment: distribute remaining whitespace symmetrically on both sides of the center group
-		const slack = Math.max(2, innerWidth - lw - cw - rw);
-		const gap1 = Math.floor(slack / 2);
-		const gap2 = Math.max(1, slack - gap1);
-		innerLine = leftStr + " ".repeat(gap1) + centerStr + " ".repeat(gap2) + rightStr;
+		// 3-zone alignment: guarantee minimum visual gaps (accounting for trailing wide icons), then split slack symmetrically
+		const extraSlack = Math.max(0, innerWidth - lw - cw - rw - minGapAfterLeft - minGapAfterCenter);
+		const extra1 = Math.floor(extraSlack / 2);
+		const extra2 = extraSlack - extra1;
+		innerLine =
+			leftStr +
+			" ".repeat(minGapAfterLeft + extra1) +
+			centerStr +
+			" ".repeat(minGapAfterCenter + extra2) +
+			rightStr;
 	} else if (lw > 0 && cw > 0) {
 		const idealCenterStart = Math.floor((innerWidth - cw) / 2);
-		const gap = Math.max(MIN_ZONE_GAP, idealCenterStart - lw);
+		const gap = Math.max(minGapAfterLeft, idealCenterStart - lw);
 		innerLine = leftStr + " ".repeat(gap) + centerStr;
 	} else if (cw > 0 && rw > 0) {
 		const idealCenterStart = Math.floor((innerWidth - cw) / 2);
-		const maxCenterStart = innerWidth - rw - MIN_ZONE_GAP - cw;
+		const maxCenterStart = innerWidth - rw - minGapAfterCenter - cw;
 		const centerStart = Math.max(0, Math.min(maxCenterStart, idealCenterStart));
-		const gap2 = Math.max(MIN_ZONE_GAP, innerWidth - centerStart - cw - rw);
+		const gap2 = Math.max(minGapAfterCenter, innerWidth - centerStart - cw - rw);
 		innerLine = " ".repeat(centerStart) + centerStr + " ".repeat(gap2) + rightStr;
 	} else if (lw > 0 && rw > 0) {
-		const gap = Math.max(1, innerWidth - lw - rw);
+		const gap = Math.max(minGapAfterLeft, innerWidth - lw - rw);
 		innerLine = leftStr + " ".repeat(gap) + rightStr;
 	} else if (cw > 0) {
 		const padLeft = Math.max(0, Math.floor((innerWidth - cw) / 2));

@@ -97,8 +97,9 @@ export function formatCwd(cwd: string, mode: "full" | "compact", home = homedir(
 
 	const parts = pretty.split("/");
 	if (parts.length <= 3) return pretty;
-	// Keep leading anchor (~ or root) and last two segments: ~/…/workspace/pi-extensions
-	return `${parts[0]}/…/${parts.slice(-2).join("/")}`;
+	// Keep leading anchor (~ or root) and last two segments using pure ASCII `...`
+	// (avoids CJK East-Asian-Ambiguous `…` overlapping the following `/` in CJK Nerd Fonts).
+	return `${parts[0]}/.../${parts.slice(-2).join("/")}`;
 }
 
 /** Normalize model display: avoid redundant "magpie/codex/gpt-6.2" prefixing. */

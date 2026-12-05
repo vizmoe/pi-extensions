@@ -58,7 +58,7 @@ describe("formatters", () => {
 
 	it("formats cwd and avoids redundant magpie/vendor/model prefixes", () => {
 		assert.equal(formatCwd("/Users/shiro/workspace/pi-extensions", "full", "/Users/shiro"), "~/workspace/pi-extensions");
-		assert.equal(formatCwd("/Users/shiro/a/b/c/pi-extensions", "full", "/Users/shiro"), "~/…/c/pi-extensions");
+		assert.equal(formatCwd("/Users/shiro/a/b/c/pi-extensions", "full", "/Users/shiro"), "~/.../c/pi-extensions");
 		assert.equal(formatCwd("/Users/shiro/workspace/pi-extensions", "compact", "/Users/shiro"), "pi-extensions");
 
 		assert.equal(formatModelName("magpie", "codex/gpt-6.2-astra", 3, "full"), "codex/gpt-6.2-astra");
