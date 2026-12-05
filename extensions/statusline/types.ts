@@ -13,6 +13,7 @@ export interface StatuslineConfig {
 		enabled: boolean;
 		showBar: boolean;
 		barWidth: number;
+		showAutoCompact: boolean;
 	};
 	quota: {
 		enabled: boolean;
@@ -51,6 +52,7 @@ export interface ContextSnapshot {
 	tokens: number | null;
 	contextWindow: number;
 	percent: number | null;
+	autoCompactEnabled?: boolean;
 }
 
 export interface RoundUsageSnapshot {

@@ -13,6 +13,7 @@ export const DEFAULT_CONFIG: StatuslineConfig = {
 		enabled: true,
 		showBar: true,
 		barWidth: 5,
+		showAutoCompact: true,
 	},
 	quota: {
 		enabled: true,
@@ -102,6 +103,7 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 			enabled: asBool(ctxObj.enabled, DEFAULT_CONFIG.context.enabled),
 			showBar: asBool(ctxObj.showBar, DEFAULT_CONFIG.context.showBar),
 			barWidth: asInt(ctxObj.barWidth, 3, 12, DEFAULT_CONFIG.context.barWidth),
+			showAutoCompact: asBool(ctxObj.showAutoCompact, DEFAULT_CONFIG.context.showAutoCompact),
 		},
 		quota: {
 			enabled: asBool(quotaObj.enabled, DEFAULT_CONFIG.quota.enabled),
@@ -155,4 +157,12 @@ export function loadStatuslineConfig(cwd: string, projectTrusted: boolean): Stat
 	const globalSettings = readJsonSafe(join(getPiAgentDir(), "settings.json"));
 	const projectSettings = projectTrusted ? readJsonSafe(join(cwd, ".pi", "settings.json")) : undefined;
 	return parseStatuslineConfig(globalSettings, projectSettings);
+}
+
+/** Read Pi's compaction.enabled setting (defaults to true, matching Pi 1.8.0). */
+export function readAutoCompactEnabled(cwd: string, projectTrusted: boolean): boolean {
+	const globalSettings = asRecord(readJsonSafe(join(getPiAgentDir(), "settings.json")));
+	const projectSettings = projectTrusted ? asRecord(readJsonSafe(join(cwd, ".pi", "settings.json"))) : {};
+	const mergedCompaction = { ...asRecord(globalSettings.compaction), ...asRecord(projectSettings.compaction) };
+	return mergedCompaction.enabled !== false;
 }

@@ -3,7 +3,7 @@ import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 
 /**
  * Curated BMP Nerd Font icons (every glyph verified visibleWidth === 1 in pi-tui).
- * Non-overlapping across modules for instant visual scanning.
+ * Distinct icons across modules and sub-metrics for crisp minimalist scanning.
  */
 export const ICONS = {
 	model: "\uF2DB", // nf-fa-microchip
@@ -11,16 +11,36 @@ export const ICONS = {
 	thinkingLow: "\uF0EB", // nf-fa-lightbulb
 	thinkingHigh: "\uF06D", // nf-fa-fire
 	context: "\uF1C0", // nf-fa-database
+	autoCompact: "\uF066", // nf-fa-compress
 	quota: "\uF0E4", // nf-fa-tachometer
 	reset: "\uF021", // nf-fa-refresh
+	clock: "\uF017", // nf-fa-clock_o
+	balance: "\uF0D6", // nf-fa-money
+	route: "\uF074", // nf-fa-random
+	resetCard: "\uF0E2", // nf-fa-undo
 	speed: "\uF0E7", // nf-fa-bolt
 	lastRound: "\uF1DA", // nf-fa-history
+	tokenIn: "\uF431", // nf-oct-arrow_up
+	tokenOut: "\uF433", // nf-oct-arrow_down
+	cacheRead: "\uF1B2", // nf-fa-cube
+	cacheWrite: "\uF0C7", // nf-fa-save
+	spinner: "\uF110", // nf-fa-spinner
+	tokens: "\uE26B", // nf-seti-tokens
 	sessionTotal: "\uF155", // nf-fa-dollar
 	folder: "\uF07C", // nf-fa-folder_open
+	sessionTag: "\uF02B", // nf-fa-tag
 	branch: "\uE725", // nf-dev-git_branch
+	detached: "\uF417", // nf-oct-git_commit
+	merge: "\uE727", // nf-dev-git_merge
 	clean: "\uF00C", // nf-fa-check
+	staged: "\uF457", // nf-oct-diff_added
+	unstaged: "\uF459", // nf-oct-diff_modified
+	untracked: "\uF128", // nf-fa-question
+	ahead: "\uF062", // nf-fa-arrow_up
+	behind: "\uF063", // nf-fa-arrow_down
 	subagent: "\uEE0D", // nf-fa-robot
 	warning: "\uF071", // nf-fa-warning
+	plugin: "\uF12E", // nf-fa-puzzle_piece
 	sep: "·",
 	barFilled: "█",
 	barEmpty: "░",

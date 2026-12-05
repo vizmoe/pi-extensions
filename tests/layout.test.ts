@@ -54,6 +54,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		tokens: 84_200,
 		contextWindow: 200_000,
 		percent: 42.1,
+		autoCompactEnabled: true,
 	},
 	quota: {
 		source: "magpie",
@@ -154,21 +155,23 @@ describe("responsive multi-line statusline layout", () => {
 		assert.match(plain, /max/);
 		assert.match(plain, /42%/);
 		assert.match(plain, /84k\/200k/);
+		assert.match(plain, /\uF066/); // auto-compact icon
 		assert.match(plain, /12%/);
 		assert.match(plain, /4d13h/);
 		assert.match(plain, /68\.4 tok\/s/);
 		assert.match(plain, /\$0\.287/);
 		assert.match(plain, /\$3\.42/);
+		assert.match(plain, /\uF07C/); // folder icon
 		assert.match(plain, /main/);
-		assert.match(plain, /\+2/);
-		assert.match(plain, /~3/);
-		assert.match(plain, /\?1/);
-		assert.match(plain, /↑1/);
+		assert.match(plain, /\uF4572/); // staged icon + 2
+		assert.match(plain, /\uF4593/); // unstaged icon + 3
+		assert.match(plain, /\uF1281/); // untracked icon + 1
+		assert.match(plain, /\uF0621/); // ahead icon + 1
 		assert.match(plain, /2 active/);
 		assert.match(plain, /explorer, reviewer/);
 	});
 
-	it("preserves critical segments (model, context, active subagents) when squeezed to 52 cols", () => {
+	it("preserves critical segments and folder icon when squeezed to 52 cols", () => {
 		const lines = renderStatusline(DARK_THEME, RICH_SNAPSHOT, DEFAULT_CONFIG, 52);
 		const plain = lines.map((l) => stripVTControlCharacters(l)).join("\n");
 
@@ -177,6 +180,7 @@ describe("responsive multi-line statusline layout", () => {
 		assert.match(plain, /12%/);
 		assert.match(plain, /main/);
 		assert.match(plain, /\b2\b/); // active subagent count preserved
+		assert.match(plain, /\uF07C/); // folder icon kept even in narrow view
 	});
 
 	it("supports quota used% mode cleanly", () => {

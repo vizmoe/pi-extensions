@@ -5,7 +5,7 @@ import type {
 	Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
-import { loadStatuslineConfig } from "./config.ts";
+import { loadStatuslineConfig, readAutoCompactEnabled } from "./config.ts";
 import { formatCost, formatResetCountdown, formatTokensPerSecond } from "./format.ts";
 import { EMPTY_GIT_SNAPSHOT, GitStatusMonitor } from "./git.ts";
 import { renderStatusline } from "./layout.ts";
@@ -20,6 +20,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let activeCtx: ExtensionContext | undefined;
 	let activeTui: TUI | undefined;
 	let config: StatuslineConfig = loadStatuslineConfig(process.cwd(), false);
+	let autoCompactEnabled = true;
 	let enabled = config.enabled;
 	let stateVersion = 0;
 
@@ -174,12 +175,14 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 								tokens: contextUsage.tokens,
 								contextWindow: contextUsage.contextWindow,
 								percent: contextUsage.percent,
+								autoCompactEnabled,
 							}
 						: model?.contextWindow
 							? {
 									tokens: null,
 									contextWindow: model.contextWindow,
 									percent: null,
+									autoCompactEnabled,
 								}
 							: undefined,
 					quota: quotaManager?.getSnapshot(),
@@ -268,6 +271,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		subagents.reset();
 
 		config = loadStatuslineConfig(ctx.cwd, ctx.isProjectTrusted());
+		autoCompactEnabled = readAutoCompactEnabled(ctx.cwd, ctx.isProjectTrusted());
 		enabled = config.enabled;
 
 		if (ctx.mode !== "tui" || !ctx.hasUI) return;
