@@ -1,5 +1,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { type Color, mixColors } from "@earendil-works/pi-tui";
 
 /**
  * Curated BMP Nerd Font icons (every glyph verified visibleWidth === 1 in pi-tui).
@@ -52,6 +53,31 @@ export const ICONS = {
 
 const BAR_EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"] as const;
 
+const HOUR_MS = 3_600_000;
+const FORTY_EIGHT_HOURS_MS = 48 * HOUR_MS;
+const SEVEN_DAYS_MS = 7 * 24 * HOUR_MS;
+
+export type SemanticTone = ThemeColor | "amber";
+
+const AMBER_CACHE = new WeakMap<Theme, Color>();
+
+function resolveAmberColor(theme: Theme): Color {
+	let cached = AMBER_CACHE.get(theme);
+	if (!cached) {
+		cached = mixColors(theme.colors.warning, theme.colors.error, 0.42);
+		AMBER_CACHE.set(theme, cached);
+	}
+	return cached;
+}
+
+/** Paint text with either a Pi theme token or a theme-derived semantic amber. */
+export function paintTone(theme: Theme, tone: SemanticTone, text: string): string {
+	if (tone === "amber") {
+		return theme.style(text, { fg: resolveAmberColor(theme) });
+	}
+	return theme.fg(tone, text);
+}
+
 export const THINKING_LABELS: Readonly<Record<ThinkingLevel, string>> = {
 	off: "off",
 	minimal: "min",
@@ -100,17 +126,112 @@ export function thinkingIcon(level: ThinkingLevel): string {
 	}
 }
 
-export function contextSeverityColor(percent: number | null): ThemeColor {
+export function contextSeverityColor(percent: number | null): SemanticTone {
 	if (percent === null) return "muted";
 	if (percent >= 80) return "error";
-	if (percent >= 60) return "warning";
+	if (percent >= 60) return "amber";
 	return "success";
 }
 
-export function quotaSeverityColor(remainingPercent: number): ThemeColor {
+export function quotaSeverityColor(remainingPercent: number): SemanticTone {
 	if (remainingPercent <= 10) return "error";
-	if (remainingPercent <= 25) return "warning";
+	if (remainingPercent <= 25) return "amber";
 	return "success";
+}
+
+/**
+ * Banked reset card expiration semantics:
+ * - > 7 days: blue (`mdLink`)
+ * - > 48h and <= 7 days: amber (`amber`)
+ * - > 0 and <= 48h: red (`error`)
+ * - <= 0 (expired): dimmed (`dim`)
+ */
+export function bankedResetTone(expiresAtMs: number | undefined, nowMs: number): SemanticTone {
+	if (expiresAtMs === undefined || !Number.isFinite(expiresAtMs)) return "mdLink";
+	const deltaMs = expiresAtMs - nowMs;
+	if (deltaMs > SEVEN_DAYS_MS) return "mdLink";
+	if (deltaMs > FORTY_EIGHT_HOURS_MS) return "amber";
+	if (deltaMs > 0) return "error";
+	return "dim";
+}
+
+/**
+ * Quota window reset countdown semantics:
+ * Calm (`dim`) while quota is healthy (>25% left); once constrained (<=25% left),
+ * reflects wait urgency (<=2h relief imminent -> green, <=24h -> amber, >24h -> red).
+ */
+export function quotaResetTone(remainingPercent: number, resetsAtMs: number | undefined, nowMs: number): SemanticTone {
+	if (resetsAtMs === undefined || !Number.isFinite(resetsAtMs)) return "dim";
+	if (remainingPercent > 25) return "dim";
+	const deltaMs = resetsAtMs - nowMs;
+	if (deltaMs <= 0) return "success";
+	if (deltaMs <= 2 * HOUR_MS) return "success";
+	if (deltaMs <= 24 * HOUR_MS) return "amber";
+	return "error";
+}
+
+/** Output rate semantics: fast >=60 tok/s (green), normal 15–59 (text), slow <15 (amber). */
+export function outputRateTone(tokensPerSecond: number): SemanticTone {
+	if (tokensPerSecond >= 60) return "success";
+	if (tokensPerSecond < 15) return "amber";
+	return "text";
+}
+
+/** Spend semantics for single-round or cumulative session cost. */
+export function costTone(cost: number, scope: "round" | "session"): SemanticTone {
+	if (scope === "round") {
+		if (cost >= 1) return "error";
+		if (cost >= 0.25) return "amber";
+		return "text";
+	}
+	if (cost >= 10) return "error";
+	if (cost >= 2) return "amber";
+	return "text";
+}
+
+/** Prompt cache hit-rate semantics for last-round cache read count. */
+export function cacheHitTone(cacheRead: number, input: number, cacheWrite: number): SemanticTone {
+	const promptTotal = input + cacheRead + cacheWrite;
+	if (promptTotal <= 0 || cacheRead <= 0) return "dim";
+	const ratio = cacheRead / promptTotal;
+	if (ratio >= 0.7) return "success";
+	if (ratio >= 0.3) return "syntaxVariable";
+	return "muted";
+}
+
+/** Balance / credits text semantics when a numeric balance can be interpreted. */
+export function balanceTone(rawBalance: string | undefined): SemanticTone {
+	if (!rawBalance) return "text";
+	const trimmed = rawBalance.trim();
+
+	const cny = /^¥([\d,]+(?:\.\d+)?)/.exec(trimmed);
+	if (cny?.[1]) {
+		const n = Number(cny[1].replace(/,/g, ""));
+		if (Number.isFinite(n)) return n <= 15 ? "error" : n <= 50 ? "amber" : "success";
+	}
+
+	const fx = /^[$€£]([\d,]+(?:\.\d+)?)/.exec(trimmed);
+	if (fx?.[1]) {
+		const n = Number(fx[1].replace(/,/g, ""));
+		if (Number.isFinite(n)) return n <= 2 ? "error" : n <= 10 ? "amber" : "success";
+	}
+
+	const cr = /^([\d.]+)\s*([kKmM]?)\s*credits?$/i.exec(trimmed);
+	if (cr?.[1]) {
+		const mult = cr[2]?.toLowerCase() === "m" ? 1_000_000 : cr[2]?.toLowerCase() === "k" ? 1_000 : 1;
+		const n = Number(cr[1]) * mult;
+		if (Number.isFinite(n)) return n <= 100 ? "error" : n <= 1_000 ? "amber" : "text";
+	}
+
+	return "text";
+}
+
+/** Subagent elapsed runtime semantics: <1m dim, 1–5m muted, >=5m amber. */
+export function subagentElapsedTone(startedAtMs: number, nowMs: number): SemanticTone {
+	const elapsedSec = Math.max(0, (nowMs - startedAtMs) / 1000);
+	if (elapsedSec >= 300) return "amber";
+	if (elapsedSec >= 60) return "muted";
+	return "dim";
 }
 
 /**
@@ -118,7 +239,7 @@ export function quotaSeverityColor(remainingPercent: number): ThemeColor {
  * Uses sub-block precision so small values (e.g. 8%) stay clearly visible instead of
  * collapsing to an empty track, and uses Pi's subtle `scrollbarTrack` token for `░`.
  */
-export function renderBar(theme: Theme, percent: number, width: number, fillColor: ThemeColor): string {
+export function renderBar(theme: Theme, percent: number, width: number, fillTone: SemanticTone): string {
 	const clamped = Math.max(0, Math.min(100, percent));
 	const maxEighths = width * 8;
 	let totalEighths = Math.round((clamped / 100) * maxEighths);
@@ -131,7 +252,7 @@ export function renderBar(theme: Theme, percent: number, width: number, fillColo
 	const emptyBlocks = Math.max(0, width - fullBlocks - (remEighths > 0 ? 1 : 0));
 
 	const filledStr = ICONS.barFilled.repeat(fullBlocks) + partialGlyph;
-	const filledPart = filledStr ? theme.fg(fillColor, filledStr) : "";
+	const filledPart = filledStr ? paintTone(theme, fillTone, filledStr) : "";
 	const emptyPart = emptyBlocks > 0 ? theme.fg("scrollbarTrack", ICONS.barEmpty.repeat(emptyBlocks)) : "";
 	return filledPart + emptyPart;
 }

@@ -6,6 +6,16 @@ import { stripVTControlCharacters } from "node:util";
 import { Theme, type ThemeBg, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { DEFAULT_CONFIG } from "../extensions/statusline/config.ts";
+import {
+	balanceTone,
+	bankedResetTone,
+	cacheHitTone,
+	costTone,
+	outputRateTone,
+	paintTone,
+	quotaResetTone,
+	subagentElapsedTone,
+} from "../extensions/statusline/icons.ts";
 import { renderStatusline } from "../extensions/statusline/layout.ts";
 import type { LayoutMode, StatusSnapshot } from "../extensions/statusline/types.ts";
 
@@ -223,5 +233,68 @@ describe("responsive multi-line statusline layout", () => {
 			const plain = stripVTControlCharacters(renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 176)[0]!);
 			assert.ok(plain.includes(`${icon} ${label}`), `Expected "${icon} ${label}" in "${plain}"`);
 		}
+	});
+
+	it("applies exact semantic text color rules for banked reset expiration, speed, spend, cache hit, quota reset, and balance", () => {
+		const H = 3_600_000;
+		const D = 24 * H;
+
+		// Banked reset expiration boundaries: >7d blue, >48h..<=7d amber, >0..<=48h red, <=0 dim
+		assert.equal(bankedResetTone(NOW + 7 * D + 1, NOW), "mdLink");
+		assert.equal(bankedResetTone(NOW + 7 * D, NOW), "amber");
+		assert.equal(bankedResetTone(NOW + 48 * H + 1, NOW), "amber");
+		assert.equal(bankedResetTone(NOW + 48 * H, NOW), "error");
+		assert.equal(bankedResetTone(NOW + 1, NOW), "error");
+		assert.equal(bankedResetTone(NOW, NOW), "dim");
+
+		// Verify rendered ANSI color actually switches between blue / amber / red on banked resets
+		const renderWithExpiry = (deltaMs: number) =>
+			renderStatusline(
+				DARK_THEME,
+				{
+					...RICH_SNAPSHOT,
+					quota: { ...RICH_SNAPSHOT.quota!, resetCardExpiresAtMs: NOW + deltaMs },
+				},
+				DEFAULT_CONFIG,
+				180,
+			)[0]!;
+
+		const blueLine = renderWithExpiry(8 * D);
+		const amberLine = renderWithExpiry(5 * D);
+		const redLine = renderWithExpiry(24 * H);
+		assert.ok(blueLine.includes(paintTone(DARK_THEME, "mdLink", "\uF0E2 2 (8d)")));
+		assert.ok(amberLine.includes(paintTone(DARK_THEME, "amber", "\uF0E2 2 (5d)")));
+		assert.ok(redLine.includes(paintTone(DARK_THEME, "error", "\uF0E2 2 (1d)")));
+
+		// Other semantic text tones
+		assert.equal(outputRateTone(80), "success");
+		assert.equal(outputRateTone(30), "text");
+		assert.equal(outputRateTone(10), "amber");
+
+		assert.equal(costTone(0.05, "round"), "text");
+		assert.equal(costTone(0.35, "round"), "amber");
+		assert.equal(costTone(1.2, "round"), "error");
+		assert.equal(costTone(0.5, "session"), "text");
+		assert.equal(costTone(3.4, "session"), "amber");
+		assert.equal(costTone(12.5, "session"), "error");
+
+		assert.equal(cacheHitTone(8000, 2000, 0), "success");
+		assert.equal(cacheHitTone(4000, 6000, 0), "syntaxVariable");
+		assert.equal(cacheHitTone(1000, 9000, 0), "muted");
+
+		assert.equal(quotaResetTone(80, NOW + 5 * D, NOW), "dim");
+		assert.equal(quotaResetTone(10, NOW + 1 * H, NOW), "success");
+		assert.equal(quotaResetTone(10, NOW + 12 * H, NOW), "amber");
+		assert.equal(quotaResetTone(10, NOW + 3 * D, NOW), "error");
+
+		assert.equal(balanceTone("$1.50"), "error");
+		assert.equal(balanceTone("$8.00"), "amber");
+		assert.equal(balanceTone("$25.00"), "success");
+		assert.equal(balanceTone("¥174.96"), "success");
+		assert.equal(balanceTone("39k credits"), "text");
+
+		assert.equal(subagentElapsedTone(NOW - 30_000, NOW), "dim");
+		assert.equal(subagentElapsedTone(NOW - 120_000, NOW), "muted");
+		assert.equal(subagentElapsedTone(NOW - 400_000, NOW), "amber");
 	});
 });

@@ -13,11 +13,19 @@ import {
 	sanitizeStatusText,
 } from "./format.ts";
 import {
+	balanceTone,
+	bankedResetTone,
+	cacheHitTone,
 	contextSeverityColor,
+	costTone,
 	ICONS,
+	outputRateTone,
+	paintTone,
+	quotaResetTone,
 	quotaSeverityColor,
 	renderBar,
 	renderSep,
+	subagentElapsedTone,
 	THINKING_LABELS,
 	thinkingIcon,
 	thinkingThemeColor,
@@ -105,8 +113,8 @@ function buildContextSegment(
 	const { tokens, contextWindow, percent, autoCompactEnabled } = snap.context;
 	if (contextWindow <= 0 && tokens === null) return undefined;
 
-	const color = contextSeverityColor(percent);
-	const icon = theme.fg(color, ICONS.context);
+	const tone = contextSeverityColor(percent);
+	const icon = paintTone(theme, tone, ICONS.context);
 	const winStr = contextWindow > 0 ? formatCompactNumber(contextWindow) : "?";
 	const autoBadge = cfg.showAutoCompact && autoCompactEnabled ? ` ${theme.fg("muted", ICONS.autoCompact)}` : "";
 
@@ -126,9 +134,11 @@ function buildContextSegment(
 		};
 	}
 
-	const ratioText = theme.fg("text", `${formatCompactNumber(tokens)}/${winStr}`);
-	const pctText = theme.fg(color, `(${formatContextPercent(percent)})`);
-	const bar = cfg.showBar ? `${renderBar(theme, percent, cfg.barWidth, color)} ` : "";
+	// Highlight ratio itself once context pressure rises (>=60%)
+	const ratioTone = percent >= 60 ? tone : "text";
+	const ratioText = paintTone(theme, ratioTone, `${formatCompactNumber(tokens)}/${winStr}`);
+	const pctText = paintTone(theme, tone, `(${formatContextPercent(percent)})`);
+	const bar = cfg.showBar ? `${renderBar(theme, percent, cfg.barWidth, tone)} ` : "";
 
 	return {
 		id: "context",
@@ -138,7 +148,7 @@ function buildContextSegment(
 		variants: {
 			full: `${icon} ${bar}${ratioText} ${pctText}${autoBadge}`,
 			compact: `${icon} ${ratioText} ${pctText}`,
-			minimal: `${icon} ${theme.fg(color, formatContextPercent(percent))}`,
+			minimal: `${icon} ${paintTone(theme, tone, formatContextPercent(percent))}`,
 		},
 	};
 }
@@ -155,13 +165,14 @@ function formatQuotaWindowFull(
 	nowMs: number,
 	includeBar: boolean,
 ): string {
-	const color = quotaSeverityColor(win.remainingPercent);
+	const tone = quotaSeverityColor(win.remainingPercent);
 	const pctValue = cfg.display === "remaining" ? win.remainingPercent : win.usedPercent;
-	const bar = includeBar && cfg.showBar ? `${renderBar(theme, pctValue, cfg.barWidth, color)} ` : "";
-	const pctStr = theme.fg(color, formatPercent(pctValue));
+	const bar = includeBar && cfg.showBar ? `${renderBar(theme, pctValue, cfg.barWidth, tone)} ` : "";
+	const pctStr = paintTone(theme, tone, formatPercent(pctValue));
 	const label = theme.fg("muted", win.label);
 	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
-	const resetStr = reset ? ` ${theme.fg("dim", `${ICONS.reset} ${reset}`)}` : "";
+	const resetTone = quotaResetTone(win.remainingPercent, win.resetsAtMs, nowMs);
+	const resetStr = reset ? ` ${paintTone(theme, resetTone, `${ICONS.reset} ${reset}`)}` : "";
 	return `${label} ${bar}${pctStr}${resetStr}`;
 }
 
@@ -171,11 +182,12 @@ function formatQuotaWindowCompact(
 	cfg: StatuslineConfig["quota"],
 	nowMs: number,
 ): string {
-	const color = quotaSeverityColor(win.remainingPercent);
+	const tone = quotaSeverityColor(win.remainingPercent);
 	const pctValue = cfg.display === "remaining" ? win.remainingPercent : win.usedPercent;
-	const pctStr = theme.fg(color, formatPercent(pctValue));
+	const pctStr = paintTone(theme, tone, formatPercent(pctValue));
 	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
-	const resetStr = reset ? ` ${theme.fg("dim", `${ICONS.reset} ${reset}`)}` : "";
+	const resetTone = quotaResetTone(win.remainingPercent, win.resetsAtMs, nowMs);
+	const resetStr = reset ? ` ${paintTone(theme, resetTone, `${ICONS.reset} ${reset}`)}` : "";
 	return `${theme.fg("muted", win.label)} ${pctStr}${resetStr}`;
 }
 
@@ -189,16 +201,17 @@ function buildQuotaSegment(
 	const q: QuotaSnapshot = snap.quota;
 	const primary = pickMostConstrainedWindow(q.windows);
 
-	const iconColor = primary ? quotaSeverityColor(primary.remainingPercent) : "success";
-	const icon = theme.fg(q.stale ? "dim" : iconColor, ICONS.quota);
+	const iconTone = primary ? quotaSeverityColor(primary.remainingPercent) : "success";
+	const icon = paintTone(theme, q.stale ? "dim" : iconTone, ICONS.quota);
 	const staleTag = q.stale ? theme.fg("dim", "~") : "";
 	const routeBadge = q.viaLastServed ? `${theme.fg("muted", ICONS.route)} ` : "";
 	const providerTag = `${routeBadge}${theme.fg("muted", q.providerLabel)}`;
 
 	// Balance-only provider (e.g. DeepSeek ¥174.96, OpenRouter $11.55)
 	if (!primary && q.balance) {
-		const balIcon = theme.fg(q.stale ? "dim" : "success", ICONS.balance);
-		const bal = theme.fg("text", q.balance);
+		const bTone = q.stale ? "dim" : balanceTone(q.balance);
+		const balIcon = paintTone(theme, bTone === "text" ? "success" : bTone, ICONS.balance);
+		const bal = paintTone(theme, bTone, q.balance);
 		return {
 			id: "quota",
 			priority: 2,
@@ -214,19 +227,23 @@ function buildQuotaSegment(
 
 	if (!primary) return undefined;
 
-	// Full tier: up to 2 windows + optional extra credits & reset cards
+	// Full tier: up to 2 windows + optional extra credits & banked reset cards
 	const visibleWindows = q.windows.slice(0, 2);
 	const winParts = visibleWindows.map((win, idx) =>
 		formatQuotaWindowFull(theme, win, cfg, snap.nowMs, visibleWindows.length === 1 || idx === 0),
 	);
 	const extras: string[] = [];
 	if (q.balance && visibleWindows.length === 1) {
-		extras.push(`${theme.fg("syntaxString", ICONS.balance)} ${theme.fg("dim", q.balance)}`);
+		const bTone = balanceTone(q.balance);
+		const balIconTone = bTone === "text" ? "syntaxString" : bTone;
+		const balTextTone = bTone === "text" ? "muted" : bTone;
+		extras.push(`${paintTone(theme, balIconTone, ICONS.balance)} ${paintTone(theme, balTextTone, q.balance)}`);
 	}
 	if (q.resetCards && q.resetCards > 0) {
+		const resetTone = bankedResetTone(q.resetCardExpiresAtMs, snap.nowMs);
 		const exp = cfg.showResetTime ? formatResetCountdown(q.resetCardExpiresAtMs, snap.nowMs) : undefined;
-		const expText = exp ? ` ${theme.fg("dim", `(${exp})`)}` : "";
-		extras.push(`${theme.fg("mdLink", ICONS.resetCard)} ${theme.fg("dim", String(q.resetCards))}${expText}`);
+		const expText = exp ? ` (${exp})` : "";
+		extras.push(paintTone(theme, resetTone, `${ICONS.resetCard} ${q.resetCards}${expText}`));
 	}
 	const extraText = extras.length > 0 ? ` ${extras.join(" ")}` : "";
 
@@ -235,10 +252,13 @@ function buildQuotaSegment(
 
 	// Minimal tier: icon + percentage (+ reset countdown)
 	const pctValue = cfg.display === "remaining" ? primary.remainingPercent : primary.usedPercent;
-	const minColor = quotaSeverityColor(primary.remainingPercent);
-	const minPct = theme.fg(minColor, formatPercent(pctValue));
+	const minTone = quotaSeverityColor(primary.remainingPercent);
+	const minPct = paintTone(theme, minTone, formatPercent(pctValue));
 	const minReset = cfg.showResetTime ? formatResetCountdown(primary.resetsAtMs, snap.nowMs) : undefined;
-	const minimal = minReset ? `${icon} ${minPct} ${theme.fg("dim", `${ICONS.reset} ${minReset}`)}` : `${icon} ${minPct}`;
+	const minResetTone = quotaResetTone(primary.remainingPercent, primary.resetsAtMs, snap.nowMs);
+	const minimal = minReset
+		? `${icon} ${minPct} ${paintTone(theme, minResetTone, `${ICONS.reset} ${minReset}`)}`
+		: `${icon} ${minPct}`;
 
 	return {
 		id: "quota",
@@ -263,7 +283,9 @@ function buildTokensPerSecondSegment(
 	const { tokensPerSecond } = snap.outputRate;
 	if (!Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) return undefined;
 
-	const icon = theme.fg("syntaxVariable", ICONS.speed);
+	const rateTone = outputRateTone(tokensPerSecond);
+	const iconTone = rateTone === "text" ? "syntaxVariable" : rateTone;
+	const icon = paintTone(theme, iconTone, ICONS.speed);
 	const fullVal = formatTokensPerSecond(tokensPerSecond, false);
 	const compactVal = formatTokensPerSecond(tokensPerSecond, true);
 	const rawNum = tokensPerSecond < 10 ? tokensPerSecond.toFixed(1) : `${Math.round(tokensPerSecond)}`;
@@ -279,9 +301,9 @@ function buildTokensPerSecondSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon} ${theme.fg("text", numPart)} ${theme.fg("dim", unitPart)}`,
-			compact: `${icon} ${theme.fg("text", compactNum)}${theme.fg("dim", compactUnit)}`,
-			minimal: `${icon} ${theme.fg("text", rawNum)}${theme.fg("dim", "t/s")}`,
+			full: `${icon} ${paintTone(theme, rateTone, numPart)} ${theme.fg("dim", unitPart)}`,
+			compact: `${icon} ${paintTone(theme, rateTone, compactNum)}${theme.fg("dim", compactUnit)}`,
+			minimal: `${icon} ${paintTone(theme, rateTone, rawNum)}${theme.fg("dim", "t/s")}`,
 		},
 	};
 }
@@ -295,14 +317,15 @@ function buildLastRoundSegment(
 	if (!cfg.enabled || !snap.lastRound) return undefined;
 	const r = snap.lastRound;
 	const icon = theme.fg("mdLink", ICONS.lastRound);
-	const costStr = theme.fg("text", formatCost(r.cost));
-	const partialMark = r.partial ? ` ${theme.fg("warning", ICONS.spinner)}` : "";
+	const costStr = paintTone(theme, costTone(r.cost, "round"), formatCost(r.cost));
+	const partialMark = r.partial ? ` ${paintTone(theme, "amber", ICONS.spinner)}` : "";
 
 	const inPart = `${theme.fg("mdLink", ICONS.tokenIn)}${theme.fg("dim", formatCompactNumber(r.input))}`;
 	const outPart = `${theme.fg("success", ICONS.tokenOut)}${theme.fg("dim", formatCompactNumber(r.output))}`;
 	const tokenParts = [inPart, outPart];
 	if (cfg.showCache && r.cacheRead > 0) {
-		tokenParts.push(`${theme.fg("syntaxVariable", ICONS.cacheRead)}${theme.fg("dim", formatCompactNumber(r.cacheRead))}`);
+		const hitTone = cacheHitTone(r.cacheRead, r.input, r.cacheWrite);
+		tokenParts.push(`${paintTone(theme, hitTone, ICONS.cacheRead)}${paintTone(theme, hitTone === "success" ? "success" : "dim", formatCompactNumber(r.cacheRead))}`);
 	}
 	if (cfg.showCache && r.cacheWrite > 0) {
 		tokenParts.push(`${theme.fg("accent", ICONS.cacheWrite)}${theme.fg("dim", formatCompactNumber(r.cacheWrite))}`);
@@ -331,8 +354,9 @@ function buildSessionTotalSegment(
 	const s = snap.sessionTotal;
 	if (s.totalTokens <= 0 && s.cost <= 0) return undefined;
 
-	const icon = theme.fg("syntaxString", ICONS.sessionTotal);
-	const costStr = theme.fg("text", formatCost(s.cost));
+	const spendTone = costTone(s.cost, "session");
+	const icon = paintTone(theme, spendTone === "text" ? "syntaxString" : spendTone, ICONS.sessionTotal);
+	const costStr = paintTone(theme, spendTone, formatCost(s.cost));
 	const tokStr = cfg.showTokens
 		? `${theme.fg("muted", ICONS.tokens)} ${theme.fg("dim", formatCompactNumber(s.totalTokens))} `
 		: "";
@@ -379,34 +403,35 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 	const dirtyTotal = g.staged + g.unstaged + g.untracked + g.conflicted;
 	const hasConflictOrOp = g.conflicted > 0 || g.operation !== undefined;
 
-	const iconColor = hasConflictOrOp ? "error" : dirtyTotal > 0 ? "warning" : "success";
-	const icon = theme.fg(iconColor, g.detached ? ICONS.detached : ICONS.branch);
-	const branchText = theme.fg(g.detached ? "warning" : "text", branch);
+	const iconTone = hasConflictOrOp ? "error" : dirtyTotal > 0 ? "amber" : "success";
+	const icon = paintTone(theme, iconTone, g.detached ? ICONS.detached : ICONS.branch);
+	const branchTone = hasConflictOrOp ? "error" : g.detached ? "amber" : "text";
+	const branchText = paintTone(theme, branchTone, branch);
 	const opBadge = g.operation ? ` ${theme.fg("error", `${ICONS.merge} ${g.operation.toUpperCase()}`)}` : "";
 
 	const flags: string[] = [];
 	if (g.conflicted > 0) flags.push(theme.fg("error", `${ICONS.warning}${g.conflicted}`));
 	if (g.staged > 0) flags.push(theme.fg("toolDiffAdded", `${ICONS.staged}${g.staged}`));
-	if (g.unstaged > 0) flags.push(theme.fg("warning", `${ICONS.unstaged}${g.unstaged}`));
+	if (g.unstaged > 0) flags.push(paintTone(theme, "amber", `${ICONS.unstaged}${g.unstaged}`));
 	if (cfg.showUntracked && g.untracked > 0) flags.push(theme.fg("muted", `${ICONS.untracked}${g.untracked}`));
 	if (cfg.showAheadBehind && g.ahead > 0) flags.push(theme.fg("mdLink", `${ICONS.ahead}${g.ahead}`));
-	if (cfg.showAheadBehind && g.behind > 0) flags.push(theme.fg("warning", `${ICONS.behind}${g.behind}`));
+	if (cfg.showAheadBehind && g.behind > 0) flags.push(paintTone(theme, "amber", `${ICONS.behind}${g.behind}`));
 
 	const fullFlags =
 		flags.length > 0 ? ` ${flags.join(" ")}` : g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
 
 	const compactParts: string[] = [];
 	if (g.conflicted > 0) compactParts.push(theme.fg("error", `${ICONS.warning}${g.conflicted}`));
-	else if (dirtyTotal > 0) compactParts.push(theme.fg("warning", `${ICONS.unstaged}${dirtyTotal}`));
+	else if (dirtyTotal > 0) compactParts.push(paintTone(theme, "amber", `${ICONS.unstaged}${dirtyTotal}`));
 	if (cfg.showAheadBehind && g.ahead > 0) compactParts.push(theme.fg("mdLink", `${ICONS.ahead}${g.ahead}`));
-	if (cfg.showAheadBehind && g.behind > 0) compactParts.push(theme.fg("warning", `${ICONS.behind}${g.behind}`));
+	if (cfg.showAheadBehind && g.behind > 0) compactParts.push(paintTone(theme, "amber", `${ICONS.behind}${g.behind}`));
 	const compactSuffix =
 		compactParts.length > 0 ? ` ${compactParts.join(" ")}` : g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
 
 	const minDirty = hasConflictOrOp
 		? ` ${theme.fg("error", ICONS.warning)}`
 		: dirtyTotal > 0
-			? ` ${theme.fg("warning", ICONS.unstaged)}`
+			? ` ${paintTone(theme, "amber", ICONS.unstaged)}`
 			: g.scanned
 				? ` ${theme.fg("success", ICONS.clean)}`
 				: "";
@@ -435,13 +460,13 @@ function buildSubagentSegment(
 
 	if (s.activeCount > 0) {
 		const attention = s.attentionCount > 0;
-		const iconColor = attention ? "warning" : "accent";
-		const icon = theme.fg(iconColor, ICONS.subagent);
-		const countStr = theme.fg(iconColor, `${s.activeCount}`);
-		const warnBadge = attention ? ` ${theme.fg("warning", ICONS.warning)}` : "";
+		const iconTone = attention ? "amber" : "accent";
+		const icon = paintTone(theme, iconTone, ICONS.subagent);
+		const countStr = paintTone(theme, iconTone, `${s.activeCount}`);
+		const warnBadge = attention ? ` ${theme.fg("error", ICONS.warning)}` : "";
 		const elapsed =
 			s.oldestStartedAtMs !== undefined
-				? ` ${theme.fg("dim", `${ICONS.clock} ${formatElapsed(s.oldestStartedAtMs, snap.nowMs)}`)}`
+				? ` ${paintTone(theme, subagentElapsedTone(s.oldestStartedAtMs, snap.nowMs), `${ICONS.clock} ${formatElapsed(s.oldestStartedAtMs, snap.nowMs)}`)}`
 				: "";
 
 		const namesFull =
