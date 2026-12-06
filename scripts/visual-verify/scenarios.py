@@ -1031,7 +1031,7 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
 
 
 def _run_s13(ctx: RunContext) -> dict[str, Any]:
-    """Live Pi 1.8.0 E2E: in-flight ExecutionPhase (tool_exec T1 bash), multi-turn settlement (2t / 1r), and compacted/truncated branch (c2 / 3t / 1 err / trunc)."""
+    """Live Pi 1.8.0 E2E: in-flight ExecutionPhase (tool_exec T1 bash), multi-turn settlement (2t / R1), and compacted/truncated branch (c2 / 3t / 1 err / trunc / R2)."""
     tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s13-"))
     srv = MockMagpieServer(
         make_codex_payload(),
@@ -1111,7 +1111,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
             row_texts_2 = [screen.row_text(r) for r in range(f0, f1)]
             captured["lines"].extend([f"[settled] {t}" for t in row_texts_2])
             joined_2 = "\n".join(row_texts_2)
-            captured["settled_turns_ok"] = ("2t" in joined_2) and ("ttft" in joined_2) and ("1r" in joined_2)
+            captured["settled_turns_ok"] = ("2t" in joined_2) and ("ttft" in joined_2) and ("R1" in joined_2)
 
         _, rc1 = run_pi_pty_session(
             str(ctx.repo_root),
@@ -1159,7 +1159,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         captured["lines"].extend([f"[branch] {t}" for t in row_texts_3])
         joined_3 = "\n".join(row_texts_3)
         captured["branch_badges_ok"] = (
-            ("c2" in joined_3) and ("3t" in joined_3) and ("1 err" in joined_3) and ("trunc" in joined_3) and ("2r" in joined_3)
+            ("c2" in joined_3) and ("3t" in joined_3) and ("1 err" in joined_3) and ("trunc" in joined_3) and ("R2" in joined_3)
         )
 
         rc = max(rc1, rc2)
@@ -1174,26 +1174,26 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
             },
             {
                 "id": "settled_multi_turn",
-                "label": "Settled 2t + TTFT + 1r",
+                "label": "Settled 2t + TTFT + R1",
                 "ok": bool(captured["settled_turns_ok"]),
-                "detail": "Settled Row 2 shows 2t turns, live TTFT, and 1r round" if captured["settled_turns_ok"] else "Missing 2t/ttft/1r after settle",
+                "detail": "Settled Row 2 shows 2t turns, live TTFT, and R1 round" if captured["settled_turns_ok"] else "Missing 2t/ttft/R1 after settle",
             },
             {
                 "id": "branch_anomaly_badges",
                 "label": "Branch c2 / 3t / 1 err / trunc",
                 "ok": bool(captured["branch_badges_ok"]),
-                "detail": "Compaction c2, 3t turns, amber 1 err, red trunc, and 2r rendered" if captured["branch_badges_ok"] else "Missing expected branch/outcome badges",
+                "detail": "Compaction c2, 3t turns, amber 1 err, red trunc, and R2 rendered" if captured["branch_badges_ok"] else "Missing expected branch/outcome badges",
             },
         ])
 
         ctx.render_png(
             "s13_execution_lifecycle.png",
             title="S13 · In-Flight Execution Phase, Multi-Turn Settlement & Anomaly Badges",
-            subtitle="pi 1.8.0 · 160 cols · Live tool_exec (`T1 bash`) → settled (`2t` + `ttft` + `1r`) → compacted/truncated (`c2`, `3t`, `1 err`, `trunc`)",
+            subtitle="pi 1.8.0 · 160 cols · Live tool_exec (`T1 bash`) → settled (`2t` + `R1` + `ttft`) → compacted/truncated (`c2`, `3t`, `1 err`, `trunc`, `R2`)",
             sections=[
-                {"label": "1) Live in-flight tool execution (`T1 bash` replaces `lastRound` in-place on Row 2 with 1s live clock)", "rows": captured["r1"]},
-                {"label": "2) After multi-turn run settles (Row 2 reverts to settled `2t` turns + live `ttft` + `tok/s` + `1r`)", "rows": captured["r2"]},
-                {"label": "3) Resumed compacted & truncated branch (`c2` on Row 1 Context · `3t`, amber `1 err`, red `trunc`, `2r` on Row 2)", "rows": captured["r3"]},
+                {"label": "1) Live in-flight tool execution (`T1 bash` + `R1` replaces `lastRound` in-place on Row 2 with 1s live clock)", "rows": captured["r1"]},
+                {"label": "2) After multi-turn run settles (Row 2 reverts to settled `2t` turns + `R1` + live `ttft` + `tok/s`)", "rows": captured["r2"]},
+                {"label": "3) Resumed compacted & truncated branch (`c2` on Row 1 Context · `3t`, amber `1 err`, red `trunc`, `R2` on Row 2)", "rows": captured["r3"]},
             ],
         )
         return {

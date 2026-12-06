@@ -299,8 +299,8 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const row0 = stripVTControlCharacters(initialLines[0]!);
 			const row1 = stripVTControlCharacters(initialLines[1]!);
 			const row2 = stripVTControlCharacters(initialLines[2]!);
-			assert.match(row1, /\uF251  \d+(?:ms|s) ttft/);
-			assert.match(row1, /\uF51E  32k  \uF0E6  1r  \$0\.160$/);
+			assert.match(row1, /\uF0E6  R1 · \uF251  \d+(?:ms|s) ttft/);
+			assert.match(row1, /\uF51E  32k  \$0\.160$/);
 
 			// Find `high` thinking badge position on row 0
 			const thinkCol = row0.indexOf("high");
@@ -392,7 +392,8 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				if (row1.includes("$0.600")) break;
 			}
 			// Parent ($0.160 / 32.3k) + RPC async child ($0.440 / 48k) = $0.600 / 80k
-			assert.match(row1, /\uF51E  80k  \uF0E6  1r  \$0\.600$/);
+			assert.match(row1, /\uF0E6  R1\b/);
+			assert.match(row1, /\uF51E  80k  \$0\.600$/);
 
 			// Right-click session_total -> discloses parent vs subagent spend breakdown
 			const totalCol = row1.indexOf("$0.600");
@@ -420,7 +421,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				},
 			});
 			const liveRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
-			assert.match(liveRow1, /\uF51E  100k  \uF0E6  1r  \$0\.850$/);
+			assert.match(liveRow1, /\uF51E  100k  \$0\.850$/);
 
 			// Ending foreground tool drops live overlay cleanly
 			fs.emit("tool_execution_end", {
@@ -430,7 +431,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				isError: false,
 			});
 			const settledRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
-			assert.match(settledRow1, /\uF51E  80k  \uF0E6  1r  \$0\.600$/);
+			assert.match(settledRow1, /\uF51E  80k  \$0\.600$/);
 		} finally {
 			fs.cleanup();
 		}

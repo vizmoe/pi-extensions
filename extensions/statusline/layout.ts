@@ -343,7 +343,7 @@ function buildQuotaSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon}${quotaGap}${providerTag} ${winParts.join(theme.fg("dim", " / "))}${extraText}${staleTag}${peersSuffix}`,
+			full: `${icon}${quotaGap}${providerTag} ${winParts.join(theme.fg("dim", " | "))}${extraText}${staleTag}${peersSuffix}`,
 			compact: `${icon}${quotaGap}${compactWin}${staleTag}`,
 			minimal,
 		},
@@ -604,6 +604,31 @@ function buildLastRoundSegment(
 	};
 }
 
+function buildRoundsSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["sessionTotal"],
+	zone: RowZone = "left",
+): RenderedSegment | undefined {
+	if (!cfg.enabled) return undefined;
+	const rounds = snap.sessionTotal.userRounds;
+	if (!rounds || rounds <= 0) return undefined;
+
+	const label = theme.fg("dim", `R${rounds}`);
+	const full = `${theme.fg("syntaxVariable", ICONS.rounds)}${iconGap(ICONS.rounds)}${label}`;
+	return {
+		id: "rounds",
+		priority: 4,
+		zone,
+		droppable: true,
+		variants: {
+			full,
+			compact: full,
+			minimal: label,
+		},
+	};
+}
+
 function buildSessionTotalSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
@@ -619,18 +644,9 @@ function buildSessionTotalSegment(
 	const gap = iconGap(ICONS.sessionTotal);
 	const costStr = paintTone(theme, spendTone, formatCost(s.cost));
 
-	const roundsBadge =
-		s.userRounds && s.userRounds > 0
-			? `${theme.fg("syntaxVariable", ICONS.rounds)}${iconGap(ICONS.rounds)}${theme.fg("dim", `${s.userRounds}r`)}`
-			: "";
-
-	let fullText: string;
-	if (cfg.showTokens) {
-		const tokPart = `${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}`;
-		fullText = roundsBadge ? `${tokPart}  ${roundsBadge}  ${costStr}` : `${tokPart}  ${costStr}`;
-	} else {
-		fullText = roundsBadge ? `${icon}${gap}${roundsBadge}  ${costStr}` : `${icon}${gap}${costStr}`;
-	}
+	const fullText = cfg.showTokens
+		? `${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}  ${costStr}`
+		: `${icon}${gap}${costStr}`;
 
 	return {
 		id: "session_total",
@@ -1697,6 +1713,7 @@ export function renderStatuslineWithLayout(
 		// Single-line compact mode: inline compact subagent summary on the same line
 		const execution = buildExecutionSegment(theme, snap, config.execution, "center");
 		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, "center");
+		const rounds = buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
@@ -1709,6 +1726,7 @@ export function renderStatuslineWithLayout(
 				context,
 				execution,
 				lastRound,
+				rounds,
 				ttft,
 				tps,
 				sessionTotal,
@@ -1722,34 +1740,36 @@ export function renderStatuslineWithLayout(
 		);
 	} else if (effectiveMaxLines >= 3) {
 		// Stratified 3-line base mode (default `auto` & `detailed`) + Row 4+ dynamic subagent & schedule rows.
-		// Row 1 (Control & Capacity):    [Left] Model · Thinking · Context          [Right] Quota
-		// Row 2 (Telemetry & Execution): [Left] Execution / Last Round · TTFT · tps [Right] Session Total
+		// Row 1 (Control & Capacity):    [Left] Model · Thinking · Context                   [Right] Quota
+		// Row 2 (Telemetry & Execution): [Left] Execution / Last Round · Rounds · TTFT · tps [Right] Session Total
 		//                                (auto-collapses cleanly when idle with zero telemetry!)
-		// Row 3 (Workspace):             [Left] Dir · Git                           [Right] Extensions
+		// Row 3 (Workspace):             [Left] Dir · Git                                    [Right] Extensions
 		// Row 4+ (Subagents & Schedules): active/retained task rows + dedicated schedule row
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		const execution = buildExecutionSegment(theme, snap, config.execution, "left");
 		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, "left");
+		const rounds = buildRoundsSegment(theme, snap, config.sessionTotal, "left");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "left");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "right");
 
 		rows.push([model, thinking, context, quota].filter((s): s is RenderedSegment => s !== undefined));
-		rows.push([execution, lastRound, ttft, tps, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([execution, lastRound, rounds, ttft, tps, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
 		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	} else {
 		// Balanced 2-line base mode (`layout: "balanced"` or explicit `maxLines: 2`) + Row 3+ dynamic subagent & schedule rows
-		// Line 1: [Left] Model · Thinking · Context   [Center] Execution / Last Round · TTFT · tok/s · Session Total   [Right] Quota
+		// Line 1: [Left] Model · Thinking · Context   [Center] Execution / Last Round · Rounds · TTFT · tok/s · Session Total   [Right] Quota
 		// Line 2: [Left] Dir · Git                    [Right] Extensions
 		const execution = buildExecutionSegment(theme, snap, config.execution, "center");
 		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, "center");
+		const rounds = buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 
 		rows.push(
-			[model, thinking, context, execution, lastRound, ttft, tps, sessionTotal, quota].filter(
+			[model, thinking, context, execution, lastRound, rounds, ttft, tps, sessionTotal, quota].filter(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);

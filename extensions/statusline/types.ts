@@ -337,6 +337,7 @@ export type FooterHitTargetId =
 	| "quota"
 	| "execution"
 	| "last_round"
+	| "rounds"
 	| "ttft"
 	| "tokens_per_second"
 	| "session_total"

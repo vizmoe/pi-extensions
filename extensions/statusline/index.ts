@@ -666,6 +666,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 						break;
 					}
 					case "last_round":
+					case "rounds":
 					case "ttft":
 					case "tokens_per_second":
 					case "session_total": {

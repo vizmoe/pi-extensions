@@ -224,16 +224,21 @@ describe("responsive multi-line statusline layout", () => {
 		assert.doesNotMatch(line1, /credits/i);
 		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Row 2 (Dedicated Telemetry & Spend): lastRound (with 3t turns) · ttft · tok/s on Left, sessionTotal (stack + tokens + rounds + cost) on Right
+		// Row 2 (Dedicated Telemetry & Spend): lastRound (with 3t turns) · rounds (R4) · ttft · tok/s on Left, sessionTotal (stack + tokens + cost) on Right
 		assert.match(line2, /\uF1DA  \uF431  18k \uF433  451 \uF1B2  21k \$0\.287 3t/);
+		assert.match(line2, /\uF0E6  R4/);
 		assert.match(line2, /\uF251  420ms ttft/);
 		assert.match(line2, /\uF0E7  68\.4 tok\/s/);
-		assert.match(line2, /\uF51E  1\.4M  \uF0E6  4r  \$3\.42$/);
+		assert.match(line2, /\uF51E  1\.4M  \$3\.42$/);
 		const idxLast = line2.indexOf("$0.287");
+		const idxRounds = line2.indexOf("R4");
 		const idxTtft = line2.indexOf("420ms ttft");
 		const idxTps = line2.indexOf("68.4 tok/s");
 		const idxTotal = line2.indexOf("$3.42");
-		assert.ok(idxLast < idxTtft && idxTtft < idxTps && idxTps < idxTotal, "Row 2 left telemetry -> right session total");
+		assert.ok(
+			idxLast < idxRounds && idxRounds < idxTtft && idxTtft < idxTps && idxTps < idxTotal,
+			"Row 2 left telemetry (lastRound -> rounds -> ttft -> tok/s) -> right session total",
+		);
 
 		// Row 3 (Workspace): dir · git
 		assert.match(line3, /\uF07C  ~\/workspace\/pi-extensions/);
@@ -522,6 +527,7 @@ describe("responsive multi-line statusline layout", () => {
 
 		const wide = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 156)[0]!);
 		assert.match(wide, /\uF0E4  \uF074  opencode-go/);
+		assert.match(wide, /5h .+ 100% \| 7d 93%/);
 		assert.match(wide, /\uF0D6  deepseek ¥174\.44/);
 
 		const narrow = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 70)[0]!);
@@ -812,6 +818,7 @@ describe("responsive multi-line statusline layout", () => {
 			"context",
 			"quota",
 			"last_round",
+			"rounds",
 			"ttft",
 			"tokens_per_second",
 			"session_total",
