@@ -31,6 +31,7 @@ export const DEFAULT_CONFIG: StatuslineConfig = {
 	lastRound: {
 		enabled: true,
 		showCache: true,
+		showDuration: true,
 	},
 	sessionTotal: {
 		enabled: true,
@@ -124,6 +125,7 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 		lastRound: {
 			enabled: asBool(lastObj.enabled, DEFAULT_CONFIG.lastRound.enabled),
 			showCache: asBool(lastObj.showCache, DEFAULT_CONFIG.lastRound.showCache),
+			showDuration: asBool(lastObj.showDuration, DEFAULT_CONFIG.lastRound.showDuration),
 		},
 		sessionTotal: {
 			enabled: asBool(sessObj.enabled, DEFAULT_CONFIG.sessionTotal.enabled),

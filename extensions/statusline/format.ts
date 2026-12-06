@@ -83,6 +83,19 @@ export function formatElapsed(startedAtMs: number, nowMs: number): string {
 	return `${hours}h${String(remMin).padStart(2, "0")}m`;
 }
 
+/** Compact wall-clock / inference duration for completed rounds: 0.8s, 6.6s, 24s, 1m14s, 1h05m. */
+export function formatDurationCompact(durationMs: number): string {
+	if (!Number.isFinite(durationMs) || durationMs <= 0) return "";
+	if (durationMs < 10_000) {
+		const sec = Math.max(0.1, durationMs / 1000);
+		return `${sec.toFixed(1).replace(/\.0$/, "")}s`;
+	}
+	if (durationMs < 60_000) {
+		return `${Math.round(durationMs / 1000)}s`;
+	}
+	return formatElapsed(0, durationMs);
+}
+
 /** Shorten workspace path cleanly for minimalist display. */
 export function formatCwd(cwd: string, mode: "full" | "compact", home = homedir()): string {
 	if (!cwd) return "";

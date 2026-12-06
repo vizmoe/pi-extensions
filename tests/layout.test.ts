@@ -19,7 +19,7 @@ import {
 	quotaResetTone,
 	subagentElapsedTone,
 } from "../extensions/statusline/icons.ts";
-import { renderStatusline } from "../extensions/statusline/layout.ts";
+import { renderStatusline, subagentUsesDifferentModel } from "../extensions/statusline/layout.ts";
 import type { LayoutMode, StatusSnapshot } from "../extensions/statusline/types.ts";
 
 function loadDarkTheme(): Theme {
@@ -323,7 +323,13 @@ describe("responsive multi-line statusline layout", () => {
 		assert.match(row1, /\uEE0D  \uF071  tester \(2\/3\).*bash waiting 2m/);
 		assert.match(row2, /\uEE0D  scout \(review-auth\).*\uF0AD  read src\/auth\.ts/);
 		assert.match(row3, /\uEE0D  \uF00C  worker · Refactor config parser/);
-		assert.match(row3, /\uF017  40s · \+2$/);
+		assert.match(row3, /\uF017  40s · \+2\/5 \(1 queue, 1 fail\)$/);
+
+		// Mid-width degrades overflow rollup cleanly to `+2/5`, narrow to `+2`
+		const midRow3 = stripVTControlCharacters(renderStatusline(DARK_THEME, busySnap, DEFAULT_CONFIG, 88)[4]!);
+		assert.match(midRow3, /\uF017  40s · \+2\/5$/);
+		const tinyRow3 = stripVTControlCharacters(renderStatusline(DARK_THEME, busySnap, DEFAULT_CONFIG, 60)[4]!);
+		assert.match(tinyRow3, /\uF017  40s · \+2$/);
 
 		// Compact 1-line mode keeps strictly 1 row with inline summary
 		const compactLines = renderStatusline(DARK_THEME, busySnap, { ...DEFAULT_CONFIG, layout: "compact", maxLines: 1 }, 140);
@@ -654,5 +660,67 @@ describe("responsive multi-line statusline layout", () => {
 				assert.equal(/\x1b\[1m/.test(line), false, "No bold SGR codes allowed");
 			}
 		}
+	});
+
+	it("shows subagent model badge only on heterogeneous overrides (management by exception) and renders last-round duration", () => {
+		const parentModel = RICH_SNAPSHOT.model!;
+		assert.equal(subagentUsesDifferentModel("codex/gpt-6.2-astra", parentModel), false);
+		assert.equal(subagentUsesDifferentModel("magpie/codex/gpt-6.2-astra", parentModel), false);
+		assert.equal(subagentUsesDifferentModel("gpt-6.2-astra", parentModel), false);
+		assert.equal(subagentUsesDifferentModel("anthropic/claude-sonnet-4-5", parentModel), true);
+		assert.equal(subagentUsesDifferentModel("deepseek/deepseek-reasoner", parentModel), true);
+
+		const snap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			lastRound: {
+				...RICH_SNAPSHOT.lastRound!,
+				durationMs: 24_200,
+				inferenceMs: 6_593,
+			},
+			subagents: {
+				activeCount: 2,
+				attentionCount: 0,
+				items: [
+					{
+						id: "m1",
+						agent: "scout",
+						label: "review-auth",
+						model: "anthropic/claude-sonnet-4-5",
+						task: "Audit OAuth flow",
+						state: "running",
+						startedAtMs: NOW - 18_000,
+						source: "status_file",
+					},
+					{
+						id: "m2",
+						agent: "reviewer",
+						model: "codex/gpt-6.2-astra",
+						task: "Check git watchers",
+						state: "running",
+						startedAtMs: NOW - 30_000,
+						source: "status_file",
+					},
+				],
+			},
+		};
+
+		const lines = renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 186);
+		const line1 = stripVTControlCharacters(lines[0]!);
+		const row1 = stripVTControlCharacters(lines[2]!);
+		const row2 = stripVTControlCharacters(lines[3]!);
+
+		// Last-round duration renders cleanly beside round cost
+		assert.match(line1, /\$0\.287 24s/);
+		// Respects lastRound.showDuration = false
+		const noDurLine1 = stripVTControlCharacters(
+			renderStatusline(DARK_THEME, snap, { ...DEFAULT_CONFIG, lastRound: { ...DEFAULT_CONFIG.lastRound, showDuration: false } }, 186)[0]!,
+		);
+		assert.doesNotMatch(noDurLine1, /\$0\.287 24s/);
+
+		// Row 1 (different model): displays model icon + short model name
+		assert.match(row1, /scout \(review-auth\) \uF2DB  claude-sonnet-4-5/);
+		// Row 2 (same model as parent): management by exception hides redundant model badge
+		assert.doesNotMatch(row2, /\uF2DB/);
+		assert.doesNotMatch(row2, /gpt-6\.2-astra/);
 	});
 });

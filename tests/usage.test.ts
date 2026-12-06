@@ -19,13 +19,13 @@ function makeUsage(input: number, output: number, cacheRead: number, cacheWrite:
 	};
 }
 
-function userEntry(id: string): SessionEntry {
+function userEntry(id: string, timestampMs = 1796493600000): SessionEntry {
 	return {
 		type: "message",
 		id,
 		parentId: null,
-		timestamp: "2026-12-05T18:00:00Z",
-		message: { role: "user", content: "hi", timestamp: 1796493600000 },
+		timestamp: new Date(timestampMs).toISOString(),
+		message: { role: "user", content: "hi", timestamp: timestampMs },
 	} as SessionEntry;
 }
 
@@ -39,14 +39,16 @@ function assistantEntry(
 		cost: number;
 		stopReason?: "stop" | "toolUse" | "length" | "error" | "aborted";
 		durationMs?: number;
+		timestampMs?: number;
 		model?: string;
 	},
 ): SessionEntry {
+	const ts = opts.timestampMs ?? 1796493601000;
 	return {
 		type: "message",
 		id,
 		parentId: null,
-		timestamp: "2026-12-05T18:00:01Z",
+		timestamp: new Date(ts).toISOString(),
 		message: {
 			role: "assistant",
 			content: [{ type: "text", text: "ok" }],
@@ -55,7 +57,7 @@ function assistantEntry(
 			model: opts.model ?? "codex/gpt-6.2-astra",
 			usage: makeUsage(opts.input, opts.output, opts.cacheRead ?? 0, opts.cacheWrite ?? 0, opts.cost),
 			stopReason: opts.stopReason ?? "stop",
-			timestamp: 1796493601000,
+			timestamp: ts,
 			...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
 		},
 	} as SessionEntry;
@@ -192,5 +194,48 @@ describe("usage accounting & tokens_per_second", () => {
 		assert.ok(stats.outputRate);
 		assert.equal(stats.outputRate.tokensPerSecond, 90);
 		assert.equal(stats.outputRate.durationMs, 2_000);
+	});
+
+	it("tracks last-round wall-clock duration and summed active inference time across multi-turn rounds and live monotonic runs", () => {
+		const t0 = 1796493600000;
+		const entries: SessionEntry[] = [
+			userEntry("u1", t0),
+			assistantEntry("a1", {
+				input: 1000,
+				output: 200,
+				cost: 0.05,
+				stopReason: "toolUse",
+				durationMs: 2_400,
+				timestampMs: t0 + 3_000,
+			}),
+			assistantEntry("a2", {
+				input: 600,
+				output: 150,
+				cost: 0.03,
+				stopReason: "stop",
+				durationMs: 3_600,
+				timestampMs: t0 + 18_000,
+			}),
+		];
+
+		const round = computeLastRoundUsage(entries);
+		assert.ok(round);
+		assert.equal(round.durationMs, 18_000, "Wall-clock duration spans user prompt to final assistant reply");
+		assert.equal(round.inferenceMs, 6_000, "Active inference sums AssistantMessage.durationMs across turns");
+
+		// Live monotonic tracking overrides wall-clock timestamp skew for the just-settled round
+		const tracker = new UsageTracker();
+		const fakeSm = {
+			getEntries: () => entries,
+			getBranch: () => entries,
+			getSessionId: () => "sess-dur",
+			getLeafId: () => "a2",
+		} as unknown as Parameters<UsageTracker["read"]>[0];
+
+		tracker.onAgentStart(10_000);
+		tracker.onAgentSettled(entries, 34_200);
+		const liveStats = tracker.read(fakeSm);
+		assert.equal(liveStats.lastRound?.durationMs, 24_200);
+		assert.equal(liveStats.lastRound?.inferenceMs, 6_000);
 	});
 });

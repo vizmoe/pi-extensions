@@ -547,4 +547,71 @@ describe("SubagentTracker", () => {
 			rmSync(projectDir, { recursive: true, force: true });
 		}
 	});
+
+	it("captures subagent requested model and upgrades to effective model from status.json / progress without downgrading", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-model-"));
+		try {
+			const tracker = new SubagentTracker(() => {}, () => 30_000);
+			const { bus, emit } = createFakeBus();
+			tracker.attach(bus);
+
+			// Requested model from tool launch
+			tracker.onToolStart("tc-m1", "subagent", {
+				agent: "scout",
+				model: "group/auto-fast",
+				task: "Inspect routing rules",
+			});
+			assert.equal(tracker.getSnapshot().items[0]!.model, "group/auto-fast");
+
+			// Effective model from foreground progress update supersedes requested alias
+			tracker.onToolUpdate("tc-m1", "subagent", {}, {
+				details: {
+					mode: "single",
+					runId: "fg-m1",
+					progress: [
+						{
+							index: 0,
+							agent: "scout",
+							status: "running",
+							model: "anthropic/claude-sonnet-4-5",
+							currentTool: "read",
+						},
+					],
+				},
+			});
+			assert.equal(tracker.getSnapshot().items[0]!.model, "anthropic/claude-sonnet-4-5");
+
+			// Async status.json effective step.model supersedes requested tool arg model
+			tracker.onToolStart("tc-m2", "subagent", {
+				agent: "reviewer",
+				model: "deepseek/deepseek-chat",
+				task: "Audit auth diffs",
+			});
+			writeFileSync(
+				join(dir, "status.json"),
+				JSON.stringify({
+					runId: "run-m2",
+					mode: "single",
+					state: "running",
+					startedAt: Date.now() - 5_000,
+					steps: [
+						{
+							childId: "child-m2",
+							agent: "reviewer",
+							model: "deepseek/deepseek-reasoner",
+							status: "running",
+							description: "Audit auth diffs",
+						},
+					],
+				}),
+			);
+			emit("subagent:async-started", { id: "run-m2", toolCallId: "tc-m2", asyncDir: dir, agent: "reviewer" });
+			const asyncItem = tracker.getSnapshot().items.find((i) => i.id === "child-m2");
+			assert.equal(asyncItem?.model, "deepseek/deepseek-reasoner");
+
+			tracker.detach();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

@@ -31,6 +31,7 @@ export interface StatuslineConfig {
 	lastRound: {
 		enabled: boolean;
 		showCache: boolean;
+		showDuration: boolean;
 	};
 	sessionTotal: {
 		enabled: boolean;
@@ -66,6 +67,10 @@ export interface RoundUsageSnapshot {
 	cost: number;
 	responses: number;
 	partial: boolean;
+	/** End-to-end wall-clock execution duration of the round (ms), excluding detached background subagents. */
+	durationMs?: number;
+	/** Summed active LLM inference duration across assistant responses in this round (ms). */
+	inferenceMs?: number;
 }
 
 export interface SessionUsageSnapshot {
@@ -161,6 +166,7 @@ export interface SubagentBudgetAlert {
 export interface SubagentTaskItem {
 	id: string;
 	agent: string;
+	model?: string;
 	label?: string;
 	phase?: string;
 	stepIndex?: number;

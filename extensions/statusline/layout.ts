@@ -6,6 +6,7 @@ import {
 	formatContextPercent,
 	formatCost,
 	formatCwd,
+	formatDurationCompact,
 	formatElapsed,
 	formatModelName,
 	formatPercent,
@@ -35,7 +36,14 @@ import {
 	thinkingThemeColor,
 } from "./icons.ts";
 import { isActiveSubagentState } from "./subagents.ts";
-import type { QuotaSnapshot, QuotaWindow, StatuslineConfig, StatusSnapshot, SubagentTaskItem } from "./types.ts";
+import type {
+	ModelSnapshot,
+	QuotaSnapshot,
+	QuotaWindow,
+	StatuslineConfig,
+	StatusSnapshot,
+	SubagentTaskItem,
+} from "./types.ts";
 
 type DetailTier = "full" | "compact" | "minimal";
 type RowZone = "left" | "center" | "right";
@@ -360,6 +368,8 @@ function buildLastRoundSegment(
 	const icon = theme.fg("mdLink", ICONS.lastRound);
 	const gap = iconGap(ICONS.lastRound);
 	const costStr = paintTone(theme, costTone(r.cost, "round"), formatCost(r.cost));
+	const durStr = cfg.showDuration && r.durationMs ? formatDurationCompact(r.durationMs) : "";
+	const durPart = durStr ? ` ${theme.fg("dim", durStr)}` : "";
 	const partialMark = r.partial ? ` ${paintTone(theme, "amber", ICONS.spinner)}` : "";
 
 	const inPart = `${theme.fg("mdLink", ICONS.tokenIn)}${iconGap(ICONS.tokenIn)}${theme.fg("dim", formatCompactNumber(r.input))}`;
@@ -383,9 +393,9 @@ function buildLastRoundSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon}${gap}${tokenParts.join(" ")} ${costStr}${partialMark}`,
-			compact: `${icon}${gap}${inPart} ${outPart} ${costStr}${partialMark}`,
-			minimal: `${icon}${gap}${costStr}${partialMark}`,
+			full: `${icon}${gap}${tokenParts.join(" ")} ${costStr}${durPart}${partialMark}`,
+			compact: `${icon}${gap}${inPart} ${outPart} ${costStr}${durPart}${partialMark}`,
+			minimal: `${icon}${gap}${costStr}${durPart}${partialMark}`,
 		},
 	};
 }
@@ -673,12 +683,107 @@ function truncatePlainAscii(text: string, maxChars: number): string {
 	return `${text.slice(0, maxChars - 3)}...`;
 }
 
+function normalizeModelComparable(raw: string): { vendor?: string; slug: string } {
+	const cleaned = raw.trim().toLowerCase().replace(/@.*$/, "");
+	const withoutMagpie = cleaned.startsWith("magpie/") ? cleaned.slice("magpie/".length) : cleaned;
+	const slash = withoutMagpie.indexOf("/");
+	if (slash > 0 && slash < withoutMagpie.length - 1) {
+		return { vendor: withoutMagpie.slice(0, slash), slug: withoutMagpie.slice(slash + 1) };
+	}
+	return { slug: withoutMagpie };
+}
+
+/** Management by exception: surface a subagent's model badge only when it diverges from the parent session model. */
+export function subagentUsesDifferentModel(
+	subModel: string | undefined,
+	parent: ModelSnapshot | undefined,
+): boolean {
+	if (!subModel) return false;
+	if (!parent) return true;
+	const sub = normalizeModelComparable(subModel);
+	const par = normalizeModelComparable(parent.id);
+	if (sub.vendor && par.vendor && sub.vendor !== par.vendor) return true;
+	if (sub.vendor && !par.vendor && parent.provider && parent.provider !== "magpie") {
+		if (sub.vendor !== parent.provider.toLowerCase()) return true;
+	}
+	return sub.slug !== par.slug;
+}
+
+function formatSubagentModelName(raw: string): string {
+	const cleaned = raw.trim().replace(/@.*$/, "");
+	const withoutMagpie = cleaned.toLowerCase().startsWith("magpie/") ? cleaned.slice("magpie/".length) : cleaned;
+	const slash = withoutMagpie.indexOf("/");
+	const short = slash > 0 && slash < withoutMagpie.length - 1 ? withoutMagpie.slice(slash + 1) : withoutMagpie;
+	return truncatePlainAscii(short, 22);
+}
+
+/** Bounded-height status rollup for subagents hidden beyond `maxVisible`. */
+function formatOverflowRollup(
+	theme: Theme,
+	totalCount: number,
+	hiddenItems: readonly SubagentTaskItem[],
+	innerWidth: number,
+): string {
+	if (hiddenItems.length === 0) return "";
+	if (innerWidth < 72) {
+		return theme.fg("accent", `+${hiddenItems.length}`);
+	}
+	const base = `${theme.fg("accent", `+${hiddenItems.length}`)}${theme.fg("dim", `/${totalCount}`)}`;
+	if (innerWidth < 104) {
+		return base;
+	}
+
+	let attn = 0;
+	let paused = 0;
+	let run = 0;
+	let queue = 0;
+	let fail = 0;
+	let done = 0;
+	for (const h of hiddenItems) {
+		switch (h.state) {
+			case "attention":
+				attn += 1;
+				break;
+			case "paused":
+				paused += 1;
+				break;
+			case "running":
+				run += 1;
+				break;
+			case "queued":
+				queue += 1;
+				break;
+			case "failed":
+				fail += 1;
+				break;
+			case "completed":
+			case "stopped":
+				done += 1;
+				break;
+		}
+	}
+
+	const buckets: string[] = [];
+	if (attn > 0) buckets.push(theme.fg("error", `${attn} attn`));
+	if (paused > 0) buckets.push(paintTone(theme, "amber", `${paused} pause`));
+	if (run > 0) buckets.push(theme.fg("accent", `${run} run`));
+	if (queue > 0) buckets.push(theme.fg("dim", `${queue} queue`));
+	if (fail > 0) buckets.push(theme.fg("error", `${fail} fail`));
+	if (done > 0) buckets.push(theme.fg("success", `${done} done`));
+
+	if (buckets.length === 0) return base;
+	const joiner = theme.fg("dim", ", ");
+	return `${base} ${theme.fg("dim", "(")}${buckets.join(joiner)}${theme.fg("dim", ")")}`;
+}
+
 function renderSubagentTaskRow(
 	theme: Theme,
 	item: SubagentTaskItem,
+	parentModel: ModelSnapshot | undefined,
 	nowMs: number,
 	totalWidth: number,
-	overflowCount: number,
+	totalCount: number,
+	hiddenItems: readonly SubagentTaskItem[],
 ): string {
 	if (totalWidth <= 0) return "";
 	const outerPad = totalWidth >= 40 ? 1 : 0;
@@ -689,7 +794,7 @@ function renderSubagentTaskRow(
 	const sep = renderSep(theme);
 	const sepW = visibleWidth(sep);
 
-	// 1. Right-pinned pressure alert (when triggered) + duration (+ overflow count on last visible row)
+	// 1. Right-pinned pressure alert (when triggered) + duration (+ status rollup on last visible row)
 	const endRefMs = active ? nowMs : (item.endedAtMs ?? nowMs);
 	const elapsedText = formatElapsed(item.startedAtMs, endRefMs);
 	const elapsedTone = active ? subagentElapsedTone(item.startedAtMs, nowMs) : "dim";
@@ -709,7 +814,8 @@ function renderSubagentTaskRow(
 		}
 	}
 
-	const overflowPart = overflowCount > 0 ? `${sep}${theme.fg("accent", `+${overflowCount}`)}` : "";
+	const overflowText = formatOverflowRollup(theme, totalCount, hiddenItems, innerWidth);
+	const overflowPart = overflowText ? `${sep}${overflowText}` : "";
 	const rightStr = `${pressurePart ? `${pressurePart}${sep}` : ""}${clockPart}${overflowPart}`;
 	const rightW = visibleWidth(rightStr);
 
@@ -767,6 +873,9 @@ function renderSubagentTaskRow(
 	}
 	if (item.stepIndex !== undefined && item.stepTotal !== undefined && item.stepTotal > 1) {
 		identityText += ` ${theme.fg("dim", `(${item.stepIndex}/${item.stepTotal})`)}`;
+	}
+	if (subagentUsesDifferentModel(item.model, parentModel) && innerWidth >= 72) {
+		identityText += ` ${theme.fg("accent", ICONS.model)}${iconGap(ICONS.model)}${theme.fg("muted", formatSubagentModelName(item.model!))}`;
 	}
 	if (item.scheduleOrigin) {
 		const sameAsIdentity =
@@ -884,9 +993,17 @@ function renderSubagentTaskRows(
 	if (!cfg.enabled || snap.subagents.items.length === 0) return [];
 	const cap = Math.max(1, cfg.maxVisible);
 	const visible = snap.subagents.items.slice(0, cap);
-	const overflow = Math.max(0, snap.subagents.items.length - visible.length);
+	const hidden = snap.subagents.items.slice(cap);
 	return visible.map((item, idx) =>
-		renderSubagentTaskRow(theme, item, snap.nowMs, width, idx === visible.length - 1 ? overflow : 0),
+		renderSubagentTaskRow(
+			theme,
+			item,
+			snap.model,
+			snap.nowMs,
+			width,
+			snap.subagents.items.length,
+			idx === visible.length - 1 ? hidden : [],
+		),
 	);
 }
 

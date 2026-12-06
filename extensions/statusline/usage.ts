@@ -5,10 +5,23 @@ import type { OutputRateSnapshot, RoundUsageSnapshot, SessionUsageSnapshot } fro
 type SessionReader = ExtensionContext["sessionManager"];
 
 const MIN_DURATION_MS = 20;
+const MAX_SANE_ROUND_WALL_MS = 12 * 3_600_000;
 const COMPLETED_STOP_REASONS = new Set<string>(["stop", "toolUse", "length"]);
 
 function finiteNonNeg(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function parseEntryTimestampMs(entry: SessionEntry): number | undefined {
+	if (entry.type === "message") {
+		const msgTs = (entry.message as { timestamp?: unknown }).timestamp;
+		if (typeof msgTs === "number" && Number.isFinite(msgTs) && msgTs > 0) return msgTs;
+	}
+	if (typeof entry.timestamp === "string" && entry.timestamp) {
+		const parsed = Date.parse(entry.timestamp);
+		if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	}
+	return undefined;
 }
 
 function addUsage(
@@ -61,13 +74,57 @@ export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUs
 	return totals;
 }
 
+interface RoundAccumulator extends RoundUsageSnapshot {
+	startTs?: number;
+	lastEndTs?: number;
+	inferenceSumMs: number;
+	userEntryId: string;
+}
+
+function finalizeRoundAccumulator(acc: RoundAccumulator | undefined): RoundUsageSnapshot | undefined {
+	if (!acc || acc.responses <= 0) return undefined;
+	const inferenceMs = acc.inferenceSumMs > 0 ? Math.round(acc.inferenceSumMs) : undefined;
+	let wallMs: number | undefined;
+	if (acc.startTs !== undefined && acc.lastEndTs !== undefined && acc.lastEndTs >= acc.startTs) {
+		const delta = Math.round(acc.lastEndTs - acc.startTs);
+		if (delta > 0 && delta <= MAX_SANE_ROUND_WALL_MS) {
+			wallMs = delta;
+		}
+	}
+	const durationMs =
+		wallMs !== undefined && inferenceMs !== undefined
+			? Math.max(wallMs, inferenceMs)
+			: (wallMs ?? inferenceMs);
+
+	return {
+		input: acc.input,
+		output: acc.output,
+		cacheRead: acc.cacheRead,
+		cacheWrite: acc.cacheWrite,
+		cost: acc.cost,
+		responses: acc.responses,
+		partial: acc.partial,
+		...(durationMs !== undefined && durationMs > 0 ? { durationMs } : {}),
+		...(inferenceMs !== undefined && inferenceMs > 0 ? { inferenceMs } : {}),
+	};
+}
+
 /**
- * Compute usage for the latest round on the active branch (a round starts with a user message).
+ * Compute usage and critical-path duration for the latest round on the active branch
+ * (a round starts with a user message).
  * Keeps showing the previous completed round until the new round receives its first assistant response.
  */
 export function computeLastRoundUsage(branchEntries: readonly SessionEntry[]): RoundUsageSnapshot | undefined {
-	let previous: RoundUsageSnapshot | undefined;
-	let current: RoundUsageSnapshot | undefined;
+	const { round } = computeLastRoundWithId(branchEntries);
+	return round;
+}
+
+function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
+	round: RoundUsageSnapshot | undefined;
+	userEntryId: string | undefined;
+} {
+	let previous: RoundAccumulator | undefined;
+	let current: RoundAccumulator | undefined;
 
 	for (const entry of branchEntries) {
 		if (entry.type === "usage") {
@@ -77,6 +134,7 @@ export function computeLastRoundUsage(branchEntries: readonly SessionEntry[]): R
 		if (entry.type !== "message") continue;
 
 		const msg = entry.message;
+		const entryTs = parseEntryTimestampMs(entry);
 		if (msg.role === "user") {
 			if (current && current.responses > 0) previous = current;
 			current = {
@@ -87,18 +145,32 @@ export function computeLastRoundUsage(branchEntries: readonly SessionEntry[]): R
 				cost: 0,
 				responses: 0,
 				partial: false,
+				startTs: entryTs,
+				lastEndTs: undefined,
+				inferenceSumMs: 0,
+				userEntryId: entry.id,
 			};
 		} else if (msg.role === "assistant" && current) {
 			current.responses += 1;
 			addUsage(current, msg.usage);
+			const dur = finiteNonNeg(msg.durationMs);
+			current.inferenceSumMs += dur;
+			if (entryTs !== undefined) {
+				current.lastEndTs = entryTs;
+			}
 			current.partial =
 				msg.stopReason === "toolUse" || msg.stopReason === "error" || msg.stopReason === "aborted";
-		} else if (msg.role === "toolResult" && msg.usage && current) {
-			addUsage(current, msg.usage);
+		} else if (msg.role === "toolResult" && current) {
+			if (msg.usage) addUsage(current, msg.usage);
+			if (entryTs !== undefined) current.lastEndTs = entryTs;
 		}
 	}
 
-	return current && current.responses > 0 ? current : previous;
+	const chosen = current && current.responses > 0 ? current : previous;
+	return {
+		round: finalizeRoundAccumulator(chosen),
+		userEntryId: chosen?.userEntryId,
+	};
 }
 
 function outputRateFromAssistantMessage(
@@ -159,6 +231,9 @@ export function computeLatestOutputRate(
  */
 export class UsageTracker {
 	private activeStartMs: number | undefined;
+	private liveRoundStartMs: number | undefined;
+	private liveRoundActiveUserId: string | undefined;
+	private readonly liveRoundDurations = new Map<string, number>();
 	private liveRate: OutputRateSnapshot | undefined;
 	private cachedKey: string | undefined;
 	private cachedResult:
@@ -171,6 +246,9 @@ export class UsageTracker {
 
 	reset(): void {
 		this.activeStartMs = undefined;
+		this.liveRoundStartMs = undefined;
+		this.liveRoundActiveUserId = undefined;
+		this.liveRoundDurations.clear();
 		this.liveRate = undefined;
 		this.invalidate();
 	}
@@ -178,6 +256,25 @@ export class UsageTracker {
 	invalidate(): void {
 		this.cachedKey = undefined;
 		this.cachedResult = undefined;
+	}
+
+	onAgentStart(nowMs = performance.now()): void {
+		this.liveRoundStartMs = nowMs;
+		this.liveRoundActiveUserId = undefined;
+		this.invalidate();
+	}
+
+	onAgentSettled(branchEntries: readonly SessionEntry[], nowMs = performance.now()): void {
+		if (this.liveRoundStartMs === undefined) return;
+		const elapsedMs = Math.max(0, Math.round(nowMs - this.liveRoundStartMs));
+		this.liveRoundStartMs = undefined;
+
+		const latestUserId = this.findLatestUserEntryId(branchEntries) ?? this.liveRoundActiveUserId;
+		this.liveRoundActiveUserId = undefined;
+		if (latestUserId && elapsedMs > 0) {
+			this.recordLiveRoundDuration(latestUserId, elapsedMs);
+		}
+		this.invalidate();
 	}
 
 	onMessageStart(role: string, nowMs = performance.now()): void {
@@ -209,20 +306,54 @@ export class UsageTracker {
 		const entries = sessionManager.getEntries();
 		const sessionId = sessionManager.getSessionId();
 		const leafId = sessionManager.getLeafId() ?? "";
-		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}`;
+		const liveDurSig = this.liveRoundStartMs !== undefined ? `live` : `${this.liveRoundDurations.size}`;
+		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveDurSig}`;
 
-		if (this.cachedResult && this.cachedKey === key) {
+		if (this.cachedResult && this.cachedKey === key && this.liveRoundStartMs === undefined) {
 			return this.cachedResult;
 		}
 
 		const branch = sessionManager.getBranch();
+		const { round: baseRound, userEntryId } = computeLastRoundWithId(branch);
+		let lastRound = baseRound;
+		if (lastRound && userEntryId) {
+			const settledMs = this.liveRoundDurations.get(userEntryId);
+			if (settledMs !== undefined) {
+				const dur = lastRound.inferenceMs !== undefined ? Math.max(settledMs, lastRound.inferenceMs) : settledMs;
+				lastRound = { ...lastRound, durationMs: dur };
+			} else if (this.liveRoundStartMs !== undefined && userEntryId === this.findLatestUserEntryId(branch)) {
+				this.liveRoundActiveUserId = userEntryId;
+				const liveElapsed = Math.max(0, Math.round(performance.now() - this.liveRoundStartMs));
+				if (liveElapsed > 0) {
+					const dur = lastRound.inferenceMs !== undefined ? Math.max(liveElapsed, lastRound.inferenceMs) : liveElapsed;
+					lastRound = { ...lastRound, durationMs: dur };
+				}
+			}
+		}
+
 		const result = {
 			sessionTotal: computeSessionUsage(entries),
-			lastRound: computeLastRoundUsage(branch),
+			lastRound,
 			outputRate: computeLatestOutputRate(branch, this.liveRate),
 		};
 		this.cachedKey = key;
 		this.cachedResult = result;
 		return result;
+	}
+
+	private findLatestUserEntryId(branchEntries: readonly SessionEntry[]): string | undefined {
+		for (let i = branchEntries.length - 1; i >= 0; i--) {
+			const e = branchEntries[i];
+			if (e?.type === "message" && e.message.role === "user") return e.id;
+		}
+		return undefined;
+	}
+
+	private recordLiveRoundDuration(userEntryId: string, durationMs: number): void {
+		this.liveRoundDurations.set(userEntryId, durationMs);
+		if (this.liveRoundDurations.size > 32) {
+			const oldest = this.liveRoundDurations.keys().next().value;
+			if (oldest !== undefined) this.liveRoundDurations.delete(oldest);
+		}
 	}
 }

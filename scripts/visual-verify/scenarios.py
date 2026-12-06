@@ -471,7 +471,7 @@ def _run_s07(ctx: RunContext) -> dict[str, Any]:
         cases = [
             ("> 7 days (10d) · Blue (`mdLink`) · Healthy 72% remaining", 10 * day_ms + 2 * hour_ms + 1_800_000, 28, 4 * day_ms + 1_800_000, None),
             ("> 48h & <= 7d (5d) · Amber · Constrained 18% remaining (reset in 12h amber)", 5 * day_ms + 2 * hour_ms + 1_800_000, 82, 12 * hour_ms + 1_800_000, None),
-            ("> 0 & <= 48h (18h) · Red (`error`) · Critical 6% remaining (reset in 1h green relief)", 18 * hour_ms + 1_800_000, 94, 1 * hour_ms + 600_000, None),
+            ("> 0 & <= 48h (18h) · Red (`error`) · Critical 6% remaining (reset in 1h green relief)", 18 * hour_ms + 1_800_000, 94, 1 * hour_ms + 630_000, None),
             ("Quota `used%` mode (`/statusline quota used`) · 94% used + 18h red banked reset", 18 * hour_ms + 1_800_000, 94, 4 * day_ms + 1_800_000, {"quota": {"display": "used"}}),
         ]
         sections: list[dict[str, Any]] = []
@@ -621,11 +621,11 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
         }), encoding="utf-8")
         (d2 / "status.json").write_text(json.dumps({
             "runId": "r2", "mode": "single", "state": "running", "startedAt": now_ms - 18_000,
-            "steps": [{"childId": "r2-c", "agent": "scout", "label": "review-auth", "description": "Audit OAuth token refresh and session boundaries", "status": "running", "currentTool": "read", "currentToolArgs": "/repo/src/auth/token.ts"}],
+            "steps": [{"childId": "r2-c", "agent": "scout", "label": "review-auth", "model": "anthropic/claude-sonnet-4-5", "description": "Audit OAuth token refresh and session boundaries", "status": "running", "currentTool": "read", "currentToolArgs": "/repo/src/auth/token.ts"}],
         }), encoding="utf-8")
         (d3 / "status.json").write_text(json.dumps({
             "runId": "r3", "mode": "single", "state": "running", "startedAt": now_ms - 42_000,
-            "steps": [{"childId": "r3-c", "agent": "reviewer", "phase": "audit", "description": "Check worktree concurrency and watcher races", "status": "running", "progressText": "Found 2 lock ordering issues"}],
+            "steps": [{"childId": "r3-c", "agent": "reviewer", "phase": "audit", "model": "codex/gpt-6.2-astra", "description": "Check worktree concurrency and watcher races", "status": "running", "progressText": "Found 2 lock ordering issues"}],
         }), encoding="utf-8")
         (d4 / "status.json").write_text(json.dumps({
             "runId": "r4", "mode": "single", "state": "running", "startedAt": now_ms - 12_000,
@@ -689,12 +689,12 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
 
         ctx.render_png(
             "s10_subagent_task_rows.png",
-            title="S10 · Dynamic Per-Task Subagent Rows (Cap 3 + Overflow + 30s Retention)",
-            subtitle="pi 1.8.0 · 156 & 88 cols · Urgency ranking, live tool/progress, 30s done/fail badges",
+            title="S10 · Dynamic Subagent Rows (Heterogeneous Model + Status Rollup + Retention)",
+            subtitle="pi 1.8.0 · 156 & 88 cols · Exception-only model override, +2/5 state rollup, 30s done/fail",
             sections=[
-                {"label": "1) 5 concurrent tasks -> top 3 shown (`attention` sorted first) + `+2` overflow", "rows": b_rows},
+                {"label": "1) 5 concurrent tasks -> top 3 (`scout` overrides model; `reviewer` inherits) + `+2/5 (1 run, 1 queue)`", "rows": b_rows},
                 {"label": "2) 30s post-completion retention (green check + red failure note)", "rows": d_rows},
-                {"label": "3) Narrow split pane (88 cols · task truncated with `...`, alert/tool/clock preserved)", "rows": padded_narrow},
+                {"label": "3) Narrow split pane (88 cols · compact `+2/5` rollup, task truncated with `...`)", "rows": padded_narrow},
             ],
         )
         rc = max(rc1, rc2, rc3)

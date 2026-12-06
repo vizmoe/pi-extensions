@@ -31,6 +31,7 @@ interface ScheduleEntry {
 
 interface ToolPromptSpec {
 	agent?: string;
+	model?: string;
 	label?: string;
 	task?: string;
 	stepIndex?: number;
@@ -42,6 +43,21 @@ interface TrackedTask extends SubagentTaskItem {
 	toolCallId?: string;
 	asyncDir?: string;
 	coordinator?: boolean;
+	modelSource?: "effective" | "requested";
+}
+
+function mergeTaskModel(
+	existing: TrackedTask | undefined,
+	effectiveModel: string | undefined,
+	requestedModel?: string,
+): { model?: string; modelSource?: "effective" | "requested" } {
+	if (effectiveModel) return { model: effectiveModel, modelSource: "effective" };
+	if (existing?.modelSource === "effective" && existing.model) {
+		return { model: existing.model, modelSource: "effective" };
+	}
+	if (requestedModel) return { model: requestedModel, modelSource: "requested" };
+	if (existing?.model) return { model: existing.model, modelSource: existing.modelSource };
+	return {};
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -148,6 +164,7 @@ function extractToolSpecs(args: Record<string, unknown>): ToolPromptSpec[] {
 			if (!t) continue;
 			specs.push({
 				agent: asNonEmptyString(t.agent),
+				model: asNonEmptyString(t.model),
 				label: cleanSingleLine(t.label, 40),
 				task: cleanSingleLine(t.task ?? t.description ?? t.goal, 120),
 			});
@@ -160,6 +177,7 @@ function extractToolSpecs(args: Record<string, unknown>): ToolPromptSpec[] {
 		if (first) {
 			specs.push({
 				agent: asNonEmptyString(first.agent),
+				model: asNonEmptyString(first.model),
 				label: cleanSingleLine(first.label, 40),
 				task: cleanSingleLine(first.task ?? first.description ?? first.goal, 120),
 				stepIndex: 1,
@@ -170,10 +188,11 @@ function extractToolSpecs(args: Record<string, unknown>): ToolPromptSpec[] {
 	}
 
 	const agent = asNonEmptyString(args.agent) ?? asNonEmptyString(args.workflow);
+	const model = asNonEmptyString(args.model);
 	const task = cleanSingleLine(args.task ?? args.description ?? args.goal ?? args.prompt, 120);
 	const label = cleanSingleLine(args.label, 40);
 	if (agent || task || label) {
-		specs.push({ agent, label, task });
+		specs.push({ agent, model, label, task });
 	}
 	return specs;
 }
@@ -421,12 +440,14 @@ export class SubagentTracker {
 						// Avoid setting `task` to the bare agent name when pi-subagents falls back description -> agent name
 						const resolvedTask =
 							spec?.task ?? (fallbackDesc && fallbackDesc.toLowerCase() !== agentName.toLowerCase() ? fallbackDesc : undefined);
+						const modelInfo = mergeTaskModel(undefined, asNonEmptyString(data.model), spec?.model);
 						this.upsertTask(itemId, {
 							id: itemId,
 							runId,
 							toolCallId,
 							asyncDir,
 							agent: agentName,
+							...modelInfo,
 							label: spec?.label ?? cleanSingleLine(data.label, 40),
 							task: resolvedTask,
 							stepIndex: spec?.stepIndex,
@@ -460,12 +481,14 @@ export class SubagentTracker {
 			if (status === "started") {
 				const stepIndex = asFiniteNumber(data.stepIndex);
 				const existing = this.tasks.get(childId);
+				const modelInfo = mergeTaskModel(existing, asNonEmptyString(data.model));
 				this.upsertTask(childId, {
 					...(existing ?? {}),
 					id: childId,
 					runId: runId ?? existing?.runId,
 					asyncDir: asyncDir ?? existing?.asyncDir,
 					agent: asNonEmptyString(data.agent) ?? existing?.agent ?? "subagent",
+					...modelInfo,
 					label: cleanSingleLine(data.label, 40) ?? existing?.label,
 					phase: cleanSingleLine(data.phase, 28) ?? existing?.phase,
 					stepIndex: stepIndex !== undefined ? stepIndex + 1 : existing?.stepIndex,
@@ -700,6 +723,7 @@ export class SubagentTracker {
 					id: `${toolCallId}:${i}`,
 					toolCallId,
 					agent: spec.agent ?? "subagent",
+					...(spec.model ? { model: spec.model, modelSource: "requested" as const } : {}),
 					label: spec.label,
 					task: spec.task,
 					stepIndex: spec.stepIndex,
@@ -748,6 +772,7 @@ export class SubagentTracker {
 			const progressText = cleanSingleLine(p.progressText, 96);
 			const label = cleanSingleLine(p.sessionName ?? p.label, 40);
 			const task = cleanSingleLine(p.task, 120);
+			const modelInfo = mergeTaskModel(existing, asNonEmptyString(p.model));
 			const longRunningTool = asNonEmptyString(p.activityState) === "active_long_running";
 
 			if (!isActiveSubagentState(state)) {
@@ -764,6 +789,7 @@ export class SubagentTracker {
 				toolCallId,
 				runId: runId ?? existing?.runId,
 				agent: asNonEmptyString(p.agent) ?? existing?.agent ?? "subagent",
+				...modelInfo,
 				label: label ?? existing?.label,
 				task: task ?? existing?.task,
 				stepIndex: stepTotal ? idx + 1 : existing?.stepIndex,
@@ -941,6 +967,7 @@ export class SubagentTracker {
 			visible.push({
 				id: item.id,
 				agent: item.agent,
+				...(item.model ? { model: item.model } : {}),
 				...(item.label ? { label: item.label } : {}),
 				...(item.phase ? { phase: item.phase } : {}),
 				...(item.stepIndex !== undefined ? { stepIndex: item.stepIndex } : {}),
@@ -1106,6 +1133,11 @@ export class SubagentTracker {
 			}
 
 			const agent = asNonEmptyString(step.agent) ?? existing?.agent ?? spec?.agent ?? "subagent";
+			const modelInfo = mergeTaskModel(
+				existing,
+				asNonEmptyString(step.model) ?? asNonEmptyString(raw.model),
+				spec?.model,
+			);
 			const label = cleanSingleLine(step.label ?? step.sessionName, 40) ?? existing?.label ?? spec?.label;
 			const phase = cleanSingleLine(step.phase, 28) ?? existing?.phase;
 			const rawDesc = cleanSingleLine(step.description, 120);
@@ -1133,6 +1165,7 @@ export class SubagentTracker {
 						runId,
 						asyncDir,
 						agent,
+						...modelInfo,
 						label,
 						phase,
 						stepIndex: stepTotal && stepTotal > 1 ? i + 1 : existing?.stepIndex,
@@ -1160,6 +1193,7 @@ export class SubagentTracker {
 				runId,
 				asyncDir,
 				agent,
+				...modelInfo,
 				label,
 				phase,
 				stepIndex: stepTotal && stepTotal > 1 ? i + 1 : existing?.stepIndex,
@@ -1579,6 +1613,7 @@ export class SubagentTracker {
 			const longRunningTool = asNonEmptyString(activity?.state) === "active_long_running";
 			const progressText = cleanSingleLine(node.progressText, 96) ?? existing?.progressText;
 			const agent = asNonEmptyString(node.agent) ?? existing?.agent ?? cleanSingleLine(node.label, 40) ?? "subagent";
+			const modelInfo = mergeTaskModel(existing, asNonEmptyString(node.model));
 			const rawLabel = cleanSingleLine(node.label, 40);
 			const label = rawLabel && rawLabel.toLowerCase() !== agent.toLowerCase() ? rawLabel : existing?.label;
 			const startedAtMs = asFiniteNumber(node.startedAt) ?? existing?.startedAtMs ?? nowMs;
@@ -1592,6 +1627,7 @@ export class SubagentTracker {
 						id,
 						runId,
 						agent,
+						...modelInfo,
 						label,
 						progressText,
 						state,
@@ -1616,6 +1652,7 @@ export class SubagentTracker {
 				id,
 				runId,
 				agent,
+				...modelInfo,
 				label,
 				progressText,
 				progressUpdatedAtMs: asFiniteNumber(node.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,

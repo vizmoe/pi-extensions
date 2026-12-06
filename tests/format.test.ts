@@ -4,6 +4,7 @@ import {
 	formatCompactNumber,
 	formatCost,
 	formatCwd,
+	formatDurationCompact,
 	formatElapsed,
 	formatModelName,
 	formatPercent,
@@ -54,6 +55,14 @@ describe("formatters", () => {
 		assert.equal(formatElapsed(now - 8_000, now), "8s");
 		assert.equal(formatElapsed(now - 134_000, now), "2m14s");
 		assert.equal(formatElapsed(now - 3_900_000, now), "1h05m");
+
+		assert.equal(formatDurationCompact(0), "");
+		assert.equal(formatDurationCompact(450), "0.5s");
+		assert.equal(formatDurationCompact(6_593), "6.6s");
+		assert.equal(formatDurationCompact(7_000), "7s");
+		assert.equal(formatDurationCompact(24_400), "24s");
+		assert.equal(formatDurationCompact(74_000), "1m14s");
+		assert.equal(formatDurationCompact(3_900_000), "1h05m");
 	});
 
 	it("formats cwd and avoids redundant magpie/vendor/model prefixes", () => {

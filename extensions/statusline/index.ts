@@ -6,11 +6,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { loadStatuslineConfig, readAutoCompactEnabled } from "./config.ts";
-import { formatCost, formatResetCountdown, formatTokensPerSecond } from "./format.ts";
+import { formatCost, formatDurationCompact, formatResetCountdown, formatTokensPerSecond } from "./format.ts";
 import { EMPTY_GIT_SNAPSHOT, GitStatusMonitor } from "./git.ts";
-import { renderStatusline } from "./layout.ts";
+import { renderStatusline, subagentUsesDifferentModel } from "./layout.ts";
 import { QuotaManager } from "./quota/index.ts";
-import { SubagentTracker } from "./subagents.ts";
+import { isActiveSubagentState, SubagentTracker } from "./subagents.ts";
 import type { LayoutMode, QuotaDisplayMode, StatuslineConfig, StatusSnapshot } from "./types.ts";
 import { UsageTracker } from "./usage.ts";
 
@@ -43,6 +43,29 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let subagentExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	let countdownTimer: ReturnType<typeof setTimeout> | undefined;
 	let trackedScheduleNextAtMs: number | undefined;
+	let focusReportingTui: TUI | undefined;
+	let unsubInput: (() => void) | undefined;
+	let lastInputAtMs = Date.now();
+	let exitFocusCleanupBound = false;
+
+	const disableFocusReporting = () => {
+		if (unsubInput) {
+			try {
+				unsubInput();
+			} catch {
+				// ignore
+			}
+			unsubInput = undefined;
+		}
+		if (focusReportingTui) {
+			try {
+				focusReportingTui.terminal.write("\x1b[?1004l");
+			} catch {
+				// ignore
+			}
+			focusReportingTui = undefined;
+		}
+	};
 
 	const bumpAndRender = () => {
 		stateVersion += 1;
@@ -165,6 +188,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	}
 
 	function teardownRuntime(): void {
+		disableFocusReporting();
 		clearSubagentTicker();
 		clearSubagentExpiryTimer();
 		clearCountdownTimer();
@@ -201,6 +225,50 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			let cachedWidth = -1;
 			let cachedKey = "";
 			let cachedLines: string[] = [];
+
+			// Enable DECSET 1004 focus reporting so idle sessions revalidate quota immediately on focus-in
+			disableFocusReporting();
+			lastInputAtMs = Date.now();
+			try {
+				tui.terminal.write("\x1b[?1004h");
+				focusReportingTui = tui;
+				if (!exitFocusCleanupBound) {
+					exitFocusCleanupBound = true;
+					process.once("exit", disableFocusReporting);
+				}
+			} catch {
+				// Terminal does not support direct writes; idle-resume input fallback still works
+			}
+			unsubInput = tui.addInputListener((data) => {
+				let sawFocusIn = false;
+				let sawFocusOut = false;
+				let stripped = data;
+				if (stripped.includes("\x1b[I")) {
+					sawFocusIn = true;
+					stripped = stripped.replaceAll("\x1b[I", "");
+				}
+				if (stripped.includes("\x1b[O")) {
+					sawFocusOut = true;
+					stripped = stripped.replaceAll("\x1b[O", "");
+				}
+				if (sawFocusIn) {
+					lastInputAtMs = Date.now();
+					quotaManager?.setFocused(true);
+				} else if (sawFocusOut) {
+					quotaManager?.setFocused(false);
+				}
+				if (stripped.length > 0) {
+					const now = Date.now();
+					if (now - lastInputAtMs >= 15_000) {
+						quotaManager?.notifyFocusGained(now);
+					}
+					lastInputAtMs = now;
+				}
+				if (sawFocusIn || sawFocusOut) {
+					return stripped.length === 0 ? { consume: true } : { data: stripped };
+				}
+				return undefined;
+			});
 
 			const unsubBranch = footerData.onBranchChange(() => {
 				gitMonitor?.scheduleRefresh(50);
@@ -297,6 +365,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				},
 				dispose() {
 					unsubBranch();
+					disableFocusReporting();
 					if (activeTui === tui) activeTui = undefined;
 				},
 			};
@@ -379,6 +448,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("agent_start", (_event, ctx) => {
 		activeCtx = ctx;
+		usageTracker.onAgentStart();
 		subagents.clearAttention();
 		bumpAndRender();
 	});
@@ -410,7 +480,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("agent_settled", (_event, ctx) => {
 		activeCtx = ctx;
-		usageTracker.invalidate();
+		usageTracker.onAgentSettled(ctx.sessionManager.getBranch());
 		quotaManager?.notifyTurnSettled();
 		const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		gitMonitor?.setCwd(effectiveCwd);
@@ -516,7 +586,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 			if (sub === "refresh") {
 				subagents.refresh();
-				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true)]);
+				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true, true)]);
 				bumpAndRender();
 				ctx.ui.notify("Statusline refreshed", "info");
 				return;
@@ -563,15 +633,42 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					? `${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`
 					: "not a git repo";
 				const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
+				const lastDur = u.lastRound?.durationMs
+					? ` | Last: ${formatDurationCompact(u.lastRound.durationMs)}${
+							u.lastRound.inferenceMs && Math.abs(u.lastRound.durationMs - u.lastRound.inferenceMs) >= 500
+								? ` (${formatDurationCompact(u.lastRound.inferenceMs)} llm)`
+								: ""
+						}`
+					: "";
 				const nowMs = Date.now();
 				const sub = subagents.getSnapshot(nowMs);
-				const subSummary = sub.items.length > 0 ? ` | Subagents: ${sub.activeCount} active (${sub.items.length} shown)` : "";
+				let subSummary = "";
+				if (sub.items.length > 0) {
+					const retainedCount = sub.items.length - sub.activeCount;
+					const parentModel = ctx.model
+						? {
+								provider: ctx.model.provider,
+								id: ctx.model.id,
+								reasoning: Boolean(ctx.model.reasoning),
+								thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
+								availableProviderCount: 1,
+							}
+						: undefined;
+					const activeBrief = sub.items
+						.filter((item) => isActiveSubagentState(item.state))
+						.map((item) => {
+							const diffModel = subagentUsesDifferentModel(item.model, parentModel) ? `@${item.model}` : "";
+							return `${item.agent}${diffModel}(${item.state})`;
+						})
+						.join(", ");
+					subSummary = ` | Subagents: ${sub.activeCount} active${retainedCount > 0 ? `, ${retainedCount} recent` : ""}${activeBrief ? ` [${activeBrief}]` : ""}`;
+				}
 				const sc = sub.schedules;
 				const schedSummary = sc
 					? ` | Schedules: ${sc.activeCount} active${sc.pausedCount > 0 ? `, ${sc.pausedCount} paused` : ""}${sc.nextRunAtMs ? ` (next: ${sc.nextName ?? "run"} in ${formatResetCountdown(sc.nextRunAtMs, nowMs)})` : ""}`
 					: "";
 				ctx.ui.notify(
-					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps} | Total: ${formatCost(u.sessionTotal.cost)}${subSummary}${schedSummary}`,
+					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps}${lastDur} | Total: ${formatCost(u.sessionTotal.cost)}${subSummary}${schedSummary}`,
 					"info",
 				);
 				return;
@@ -590,7 +687,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			if (!choice) return;
 			if (choice.startsWith("Refresh")) {
 				subagents.refresh();
-				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true)]);
+				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true, true)]);
 				bumpAndRender();
 				ctx.ui.notify("Statusline refreshed", "info");
 			} else if (choice.startsWith("Layout: auto")) {
