@@ -66,3 +66,15 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
   }
 }
 ```
+
+## Visual Verification
+
+Run real Pi 1.8.0 PTY visual regression checks rendered at 2x Retina via macOS CoreText (using your active Rex terminal font):
+
+```bash
+npm run verify:visual            # Run affected scenarios based on git diff
+npm run verify:visual:all        # Run the full S01–S11 matrix in parallel
+npm run verify:visual:baseline   # Refresh saved baseline images after intentional visual changes
+```
+
+Reports (interactive HTML gallery with Before/After swipe & pixel-diff viewer + synced Markdown) are written outside Git to `~/workspace/.artifacts/pi-extensions/visual-verify/latest/index.html` and `report.md`.

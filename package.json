@@ -25,7 +25,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "verify:visual": "python3 scripts/visual-verify/run.py",
+    "verify:visual:all": "python3 scripts/visual-verify/run.py --all",
+    "verify:visual:baseline": "python3 scripts/visual-verify/run.py --all --baseline"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

@@ -1,0 +1,912 @@
+"""
+Visual verification scenario registry (S01–S11) and changed-file to scenario selector.
+Each scenario runs real Pi 1.8.0 in an isolated PTY and returns structured capture data.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from terminal import (
+    MockMagpieServer,
+    audit_footer_grids,
+    find_editor_and_footer_bounds,
+    find_footer_bounds,
+    make_temp_agent_dir,
+    run_git,
+    run_pi_pty,
+)
+
+
+@dataclass
+class ScenarioSpec:
+    id: str
+    slug: str
+    title: str
+    subtitle: str
+    tags: tuple[str, ...]
+    cols: int
+    deterministic: bool
+    runner: Callable[[RunContext], dict[str, Any]]
+
+
+@dataclass
+class RunContext:
+    repo_root: Path
+    img_dir: Path
+    req_dir: Path
+    renderer_bin: Path
+    font_name: str
+    font_size: float
+    wide_icons: set[str]
+    magpie_live: bool
+
+    def render_png(
+        self,
+        filename: str,
+        title: str,
+        subtitle: str,
+        rows: list[list[dict[str, Any]]] | None = None,
+        sections: list[dict[str, Any]] | None = None,
+    ) -> Path:
+        out_path = self.img_dir / filename
+        req: dict[str, Any] = {
+            "outputPath": str(out_path),
+            "title": title,
+            "subtitle": subtitle,
+            "fontName": self.font_name,
+            "fontSize": self.font_size,
+            "scale": 2.0,
+            "bgColor": [20, 17, 16],
+            "defaultFg": [226, 226, 228],
+        }
+        if sections is not None:
+            req["sections"] = sections
+        else:
+            req["rows"] = rows or []
+        req_path = self.req_dir / f"_req_{out_path.stem}.json"
+        req_path.write_text(json.dumps(req), encoding="utf-8")
+        subprocess.run([str(self.renderer_bin), str(req_path)], check=True)
+        return out_path
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Fixtures (Mock Magpie, Rich Pi v3 Session, Git Worktree Sandbox)
+# ---------------------------------------------------------------------------
+
+def check_magpie_live() -> bool:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:3425/v1/magpie/quotas", timeout=0.8) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def make_codex_payload(
+    used_pct: int = 88,
+    reset_delta_ms: int = (4 * 24 + 13) * 3_600_000 + 1_800_000,
+    exp_delta_ms: int = (7 * 24 + 2) * 3_600_000,
+) -> dict[str, Any]:
+    now_ms = int(time.time() * 1000)
+    return {
+        "data": [
+            {
+                "provider": "codex",
+                "name": "Codex",
+                "plan": "prolite",
+                "windows": [
+                    {
+                        "name": "7d",
+                        "used": used_pct,
+                        "remaining": 100 - used_pct,
+                        "resetsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + reset_delta_ms) / 1000)),
+                        "credits": True,
+                    }
+                ],
+                "balance": "39,200 credits",
+                "resets": {
+                    "count": 2,
+                    "until": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + exp_delta_ms) / 1000)),
+                },
+            }
+        ]
+    }
+
+
+def write_rich_session(path: Path, cwd: str, session_name: str | None = "refactor-auth") -> None:
+    ts1 = "2026-12-05T23:05:00.000Z"
+    ts2 = "2026-12-05T23:06:12.000Z"
+    ts3 = "2026-12-05T23:07:30.000Z"
+    ts4 = "2026-12-05T23:08:05.000Z"
+    entries: list[dict[str, Any]] = [
+        {"type": "session", "version": 3, "id": "test-rich-session-01", "timestamp": ts1, "cwd": cwd},
+        {"type": "model_change", "id": "e1", "parentId": None, "timestamp": ts1, "provider": "magpie", "modelId": "codex/gpt-6.2-astra"},
+        {"type": "thinking_level_change", "id": "e2", "parentId": "e1", "timestamp": ts1, "thinkingLevel": "max"},
+    ]
+    parent = "e2"
+    if session_name:
+        entries.append({"type": "session_info", "id": "e3", "parentId": parent, "timestamp": ts1, "name": session_name})
+        parent = "e3"
+    entries.extend([
+        {
+            "type": "message", "id": "e4", "parentId": parent, "timestamp": ts2,
+            "message": {"role": "user", "content": [{"type": "text", "text": "Audit git worktree support"}], "timestamp": 1796511972000},
+        },
+        {
+            "type": "message", "id": "e5", "parentId": "e4", "timestamp": ts2,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Completed initial worktree audit."}],
+                "api": "openai-responses", "provider": "magpie", "model": "codex/gpt-6.2-astra",
+                "stopReason": "stop", "timestamp": 1796511980000, "durationMs": 14200,
+                "usage": {
+                    "input": 82000, "output": 940, "cacheRead": 118000, "cacheWrite": 4200, "totalTokens": 205140,
+                    "cost": {"input": 1.12, "output": 0.14, "cacheRead": 0.48, "cacheWrite": 0.06, "total": 1.80},
+                },
+            },
+        },
+        {
+            "type": "usage", "id": "e6", "parentId": "e5", "timestamp": ts3,
+            "kind": "subagent", "provider": "magpie", "model": "codex/gpt-6.2-astra",
+            "usage": {
+                "input": 12400, "output": 620, "cacheRead": 28000, "cacheWrite": 0, "totalTokens": 41020,
+                "cost": {"input": 0.09, "output": 0.03, "cacheRead": 0.02, "cacheWrite": 0, "total": 0.14},
+            },
+        },
+        {
+            "type": "message", "id": "e7", "parentId": "e6", "timestamp": ts4,
+            "message": {"role": "user", "content": [{"type": "text", "text": "Implement first-class worktree support"}], "timestamp": 1796512085000},
+        },
+        {
+            "type": "message", "id": "e8", "parentId": "e7", "timestamp": ts4,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Implemented worktree metadata and recursive watching."}],
+                "api": "openai-responses", "provider": "magpie", "model": "codex/gpt-6.2-astra",
+                "stopReason": "stop", "timestamp": 1796512092000, "durationMs": 6593,
+                "usage": {
+                    "input": 18297, "output": 451, "cacheRead": 215800, "cacheWrite": 0, "totalTokens": 234548,
+                    "cost": {"input": 0.182, "output": 0.042, "cacheRead": 0.088, "cacheWrite": 0, "total": 0.312},
+                },
+            },
+        },
+    ])
+    path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+
+def build_git_worktree_sandbox(base: Path) -> tuple[Path, Path, Path]:
+    """Create deterministic main repo + locked local-tracking worktree + conflict worktree."""
+    sandbox = base / "sandbox"
+    main_repo = sandbox / "alpha-repo"
+    wt_auth = sandbox / "wt-auth"
+    wt_conflict = sandbox / "wt-conflict"
+    main_repo.mkdir(parents=True)
+
+    run_git(str(main_repo), "init", "-b", "main")
+    (main_repo / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+    run_git(str(main_repo), "add", "app.ts")
+    run_git(str(main_repo), "commit", "-m", "init", commit_date="2026-12-05T12:00:00Z")
+
+    run_git(str(main_repo), "worktree", "add", "-b", "feat/auth-flow", "--track", str(wt_auth), "main")
+    (wt_auth / "auth.ts").write_text("export const auth = true;\n", encoding="utf-8")
+    run_git(str(wt_auth), "add", "auth.ts")
+    run_git(str(wt_auth), "commit", "-m", "wt ahead 1", commit_date="2026-12-05T12:01:00Z")
+
+    (main_repo / "m1.ts").write_text("1\n", encoding="utf-8")
+    run_git(str(main_repo), "add", "m1.ts")
+    run_git(str(main_repo), "commit", "-m", "main +1", commit_date="2026-12-05T12:02:00Z")
+    (main_repo / "app.ts").write_text("export const v = 2;\n", encoding="utf-8")
+    run_git(str(main_repo), "add", "app.ts")
+    run_git(str(main_repo), "commit", "-m", "main +2", commit_date="2026-12-05T12:03:00Z")
+
+    (wt_auth / "staged.ts").write_text("staged\n", encoding="utf-8")
+    run_git(str(wt_auth), "add", "staged.ts")
+    (wt_auth / "auth.ts").write_text("export const auth = 'modified';\n", encoding="utf-8")
+    (wt_auth / "scratch.tmp").write_text("untracked\n", encoding="utf-8")
+    run_git(str(main_repo), "worktree", "lock", str(wt_auth))
+
+    run_git(str(main_repo), "worktree", "add", "-b", "fix/conflict", str(wt_conflict), "HEAD~2")
+    (wt_conflict / "app.ts").write_text("export const v = 999;\n", encoding="utf-8")
+    run_git(str(wt_conflict), "add", "app.ts")
+    run_git(str(wt_conflict), "commit", "-m", "diverge", commit_date="2026-12-05T12:04:00Z")
+    try:
+        run_git(str(wt_conflict), "merge", "main")
+    except subprocess.CalledProcessError:
+        pass
+    return main_repo, wt_auth, wt_conflict
+
+
+def build_clean_demo_repo(base: Path) -> Path:
+    repo = base / "sandbox" / "demo-project"
+    repo.mkdir(parents=True)
+    run_git(str(repo), "init", "-b", "feat/statusline")
+    (repo / "README.md").write_text("# demo\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".pi/\n", encoding="utf-8")
+    run_git(str(repo), "add", "README.md", ".gitignore")
+    run_git(str(repo), "commit", "-m", "init", commit_date="2026-12-05T12:00:00Z")
+    return repo
+
+
+# ---------------------------------------------------------------------------
+# Individual Scenario Runners (S01 – S11)
+# ---------------------------------------------------------------------------
+
+def _run_s01(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s01-"))
+    srv: MockMagpieServer | None = None
+    try:
+        extra_args = ["--no-session", "--no-extensions", "--model", "magpie/codex/gpt-6.2-astra", "--thinking", "max"]
+        env_ov: dict[str, str] | None = None
+        note = "Live Magpie gateway + real pi-extensions repo"
+        if not ctx.magpie_live:
+            srv = MockMagpieServer(make_codex_payload())
+            adir = make_temp_agent_dir(tmp, srv.url)
+            extra_args.extend(["--agent-dir", str(adir)])
+            env_ov = {"PI_CODING_AGENT_DIR": str(adir)}
+            note = "Mock Magpie fallback (gateway offline) + real pi-extensions repo"
+
+        sc, rc = run_pi_pty(str(ctx.repo_root), str(ctx.repo_root), 160, 22, extra_args=extra_args, env_overrides=env_ov)
+        t0, t1 = find_editor_and_footer_bounds(sc)
+        f0, f1 = find_footer_bounds(sc)
+        footer_rows = sc.slice_rows(f0, f1)
+        ctx.render_png(
+            "s01_main_baseline.png",
+            title="S01 · Main Repo Baseline (Live Magpie Codex)",
+            subtitle=f"pi 1.8.0 · 160×22 · {ctx.font_name} {ctx.font_size:g}pt",
+            rows=sc.slice_rows(t0, t1),
+        )
+        return {
+            "footerLines": [sc.row_text(r) for r in range(f0, f1)],
+            "exitCode": rc,
+            "checks": audit_footer_grids([(160, footer_rows)], ctx.wide_icons, rc),
+            "notes": note,
+        }
+    finally:
+        if srv:
+            srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s02(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s02-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        rich_sess = tmp / "rich.jsonl"
+        write_rich_session(rich_sess, str(demo_repo), session_name="refactor-auth")
+        sub_ext = tmp / "sub_s02.mjs"
+        sub_ext.write_text(
+            """export default function (pi) {
+  pi.on("session_start", () => {
+    setTimeout(() => {
+      const now = Date.now();
+      pi.events.emit("subagent:async-started", { id: "s2-1", agent: "scout", label: "auth", description: "Audit OAuth refresh flow", startedAt: now - 18000 });
+      pi.events.emit("subagent:async-started", { id: "s2-2", agent: "reviewer", description: "Verify worktree watchers", startedAt: now - 42000 });
+    }, 600);
+  });
+}
+""",
+            encoding="utf-8",
+        )
+        sc, rc = run_pi_pty(
+            str(ctx.repo_root), str(demo_repo), 180, 22,
+            extra_args=["--no-extensions", "--agent-dir", str(adir), "-e", str(sub_ext), "--session", str(rich_sess)],
+            env_overrides={"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"},
+            settle_sec=2.8,
+        )
+        t0, t1 = find_editor_and_footer_bounds(sc)
+        f0, f1 = find_footer_bounds(sc)
+        footer_rows = sc.slice_rows(f0, f1)
+        ctx.render_png(
+            "s02_rich_session_active.png",
+            title="S02 · Full-Load Active Session (3-Zone Line 1 + Subagents + Session Tag)",
+            subtitle="pi 1.8.0 · 180×22 · High context 86.2% + billing + 68.4 tok/s + 2 active subagents",
+            rows=sc.slice_rows(t0, t1),
+        )
+        return {
+            "footerLines": [sc.row_text(r) for r in range(f0, f1)],
+            "exitCode": rc,
+            "checks": audit_footer_grids([(180, footer_rows)], ctx.wide_icons, rc),
+            "notes": "High context 86.2% (red), high cache hit (green), 68.4 tok/s (green), session tag, 2 subagent rows",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s03(ctx: RunContext) -> dict[str, Any]:
+    sc, rc = run_pi_pty(
+        str(ctx.repo_root), str(ctx.repo_root), 160, 22,
+        extra_args=["--no-session", "--no-extensions", "--model", "magpie/group/auto-deepseek-flash", "--thinking", "high"],
+    )
+    t0, t1 = find_editor_and_footer_bounds(sc)
+    f0, f1 = find_footer_bounds(sc)
+    footer_rows = sc.slice_rows(f0, f1)
+    ctx.render_png(
+        "s03_magpie_group_routing.png",
+        title="S03 · Live Magpie Routing Group (group/auto-deepseek-flash)",
+        subtitle="pi 1.8.0 · 160×22 · Dynamic Route Attribution + Group Peers + narrow high bulb",
+        rows=sc.slice_rows(t0, t1),
+    )
+    return {
+        "footerLines": [sc.row_text(r) for r in range(f0, f1)],
+        "exitCode": rc,
+        "checks": audit_footer_grids([(160, footer_rows)], ctx.wide_icons, rc),
+        "notes": "Live Magpie providers.json + route attribution + groupPeers + narrow thinking:high icon",
+    }
+
+
+def _run_s04(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s04-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        main_repo, wt_auth, _ = build_git_worktree_sandbox(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        common = ["--no-session", "--no-extensions", "--agent-dir", str(adir)]
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        s_main, rc1 = run_pi_pty(str(ctx.repo_root), str(main_repo), 160, 16, extra_args=common, env_overrides=env)
+        s_wt, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 160, 16, extra_args=common, env_overrides=env)
+        mf0, mf1 = find_footer_bounds(s_main)
+        wf0, wf1 = find_footer_bounds(s_wt)
+        m_rows = s_main.slice_rows(mf0, mf1)
+        w_rows = s_wt.slice_rows(wf0, wf1)
+        ctx.render_png(
+            "s04_git_worktree_comparison.png",
+            title="S04 · Git Worktree States (Main Repo vs Locked Local-Tracking Worktree)",
+            subtitle="pi 1.8.0 · 160 cols · Real git worktree + remote=. ahead/behind + lock",
+            sections=[
+                {"label": "1) Main Checkout (alpha-repo · 2 active linked worktrees attached)", "rows": m_rows},
+                {"label": "2) Linked Worktree (wt-auth · feat/auth-flow tracking main · locked · +1 ~1 ?1 ↑1 ↓2)", "rows": w_rows},
+            ],
+        )
+        rc = max(rc1, rc2)
+        return {
+            "footerLines": [s_main.row_text(r) for r in range(mf0, mf1)] + [s_wt.row_text(r) for r in range(wf0, wf1)],
+            "exitCode": rc,
+            "checks": audit_footer_grids([(160, m_rows), (160, w_rows)], ctx.wide_icons, rc),
+            "notes": "Main checkout shows linked worktree count; locked worktree shows repo name, count, lock, and local tracking ahead/behind",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s05(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s05-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        _, _, wt_conflict = build_git_worktree_sandbox(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        common = ["--no-session", "--no-extensions", "--agent-dir", str(adir)]
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        s_conf, rc1 = run_pi_pty(str(ctx.repo_root), str(wt_conflict), 160, 16, extra_args=common, env_overrides=env)
+        run_git(str(wt_conflict), "merge", "--abort")
+        run_git(str(wt_conflict), "checkout", "--detach", "HEAD")
+        s_det, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_conflict), 160, 16, extra_args=common, env_overrides=env)
+
+        cf0, cf1 = find_footer_bounds(s_conf)
+        df0, df1 = find_footer_bounds(s_det)
+        c_rows = s_conf.slice_rows(cf0, cf1)
+        d_rows = s_det.slice_rows(df0, df1)
+        ctx.render_png(
+            "s05_git_conflict_detached.png",
+            title="S05 · Git Worktree Edge States (Merge Conflict & Detached HEAD)",
+            subtitle="pi 1.8.0 · 160 cols · Real MERGE_HEAD conflict + detached commit icon",
+            sections=[
+                {"label": "1) Active Merge Conflict in Linked Worktree (MERGE + conflict count)", "rows": c_rows},
+                {"label": "2) Detached HEAD in Linked Worktree (detached commit icon + short SHA)", "rows": d_rows},
+            ],
+        )
+        rc = max(rc1, rc2)
+        return {
+            "footerLines": [s_conf.row_text(r) for r in range(cf0, cf1)] + [s_det.row_text(r) for r in range(df0, df1)],
+            "exitCode": rc,
+            "checks": audit_footer_grids([(160, c_rows), (160, d_rows)], ctx.wide_icons, rc),
+            "notes": "Red error styling for MERGE conflict + amber detached HEAD commit icon with calibrated spacing",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s06(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s06-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        sections: list[dict[str, Any]] = []
+        batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
+        lines: list[str] = []
+        max_rc = 0
+        for lvl in levels:
+            sc, rc = run_pi_pty(
+                str(ctx.repo_root), str(demo_repo), 140, 16,
+                extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "--thinking", lvl],
+                env_overrides=env,
+                settle_sec=2.1,
+            )
+            max_rc = max(max_rc, rc)
+            f0, f1 = find_footer_bounds(sc)
+            row_slice = sc.slice_rows(f0, min(f0 + 1, f1))
+            sections.append({"label": f"--thinking {lvl}", "rows": row_slice})
+            batches.append((140, row_slice))
+            lines.append(sc.row_text(f0))
+        ctx.render_png(
+            "s06_thinking_levels_7.png",
+            title="S06 · All 7 Thinking Effort Levels (Icons, Colors & Calibrated Spacing)",
+            subtitle="pi 1.8.0 · 140 cols · off → minimal → low → medium → high (narrow) → xhigh → max",
+            sections=sections,
+        )
+        return {
+            "footerLines": lines,
+            "exitCode": max_rc,
+            "checks": audit_footer_grids(batches, ctx.wide_icons, max_rc),
+            "notes": "Verifies all 7 icons & colors including narrow high bulb (1 space) vs wide glyphs (2 spaces)",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s07(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s07-"))
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        hour_ms = 3_600_000
+        day_ms = 24 * hour_ms
+        cases = [
+            ("> 7 days (10d) · Blue (`mdLink`) · Healthy 72% remaining", 10 * day_ms + 2 * hour_ms + 1_800_000, 28, 4 * day_ms + 1_800_000, None),
+            ("> 48h & <= 7d (5d) · Amber · Constrained 18% remaining (reset in 12h amber)", 5 * day_ms + 2 * hour_ms + 1_800_000, 82, 12 * hour_ms + 1_800_000, None),
+            ("> 0 & <= 48h (18h) · Red (`error`) · Critical 6% remaining (reset in 1h green relief)", 18 * hour_ms + 1_800_000, 94, 1 * hour_ms + 600_000, None),
+            ("Quota `used%` mode (`/statusline quota used`) · 94% used + 18h red banked reset", 18 * hour_ms + 1_800_000, 94, 4 * day_ms + 1_800_000, {"quota": {"display": "used"}}),
+        ]
+        sections: list[dict[str, Any]] = []
+        batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
+        lines: list[str] = []
+        max_rc = 0
+        for label, exp_d, used_p, rst_d, extra_cfg in cases:
+            srv = MockMagpieServer(make_codex_payload(used_pct=used_p, reset_delta_ms=rst_d, exp_delta_ms=exp_d))
+            try:
+                adir = make_temp_agent_dir(tmp, srv.url, extra_cfg)
+                sc, rc = run_pi_pty(
+                    str(ctx.repo_root), str(demo_repo), 160, 16,
+                    extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)],
+                    env_overrides={"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"},
+                    settle_sec=2.3,
+                )
+                max_rc = max(max_rc, rc)
+                f0, f1 = find_footer_bounds(sc)
+                row_slice = sc.slice_rows(f0, min(f0 + 1, f1))
+                sections.append({"label": label, "rows": row_slice})
+                batches.append((160, row_slice))
+                lines.append(sc.row_text(f0))
+            finally:
+                srv.close()
+        ctx.render_png(
+            "s07_semantic_colors_quota.png",
+            title="S07 · Banked Reset 3-Tier Semantic Colors & Quota Display Modes",
+            subtitle="pi 1.8.0 · 160 cols · Deterministic HTTP /v1/magpie/quotas",
+            sections=sections,
+        )
+        return {
+            "footerLines": lines,
+            "exitCode": max_rc,
+            "checks": audit_footer_grids(batches, ctx.wide_icons, max_rc),
+            "notes": "Verifies >7d blue, 48h..7d amber, <=48h red banked reset + quota reset urgency tones + used% mode",
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s08(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s08-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        _, wt_auth, _ = build_git_worktree_sandbox(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        rich_sess = tmp / "rich_wt.jsonl"
+        write_rich_session(rich_sess, str(wt_auth), session_name="wt-auth")
+        common = ["--no-extensions", "--agent-dir", str(adir), "--session", str(rich_sess)]
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        s_bal, rc1 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, settle_sec=2.6)
+        s_cmp, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode compact\r")], settle_sec=2.4)
+        s_det, rc3 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode detailed\r")], settle_sec=2.4)
+
+        bf0, bf1 = find_footer_bounds(s_bal)
+        cf0, cf1 = find_footer_bounds(s_cmp)
+        df0, df1 = find_footer_bounds(s_det)
+        c_rows, b_rows, d_rows = s_cmp.slice_rows(cf0, cf1), s_bal.slice_rows(bf0, bf1), s_det.slice_rows(df0, df1)
+        ctx.render_png(
+            "s08_layout_modes.png",
+            title="S08 · Interactive Layout Modes (compact / balanced / detailed)",
+            subtitle="pi 1.8.0 · 140 cols · Live `/statusline mode` switching",
+            sections=[
+                {"label": "1) compact (1 line via `/statusline mode compact`)", "rows": c_rows},
+                {"label": "2) balanced (2 lines · default)", "rows": b_rows},
+                {"label": "3) detailed (3 lines via `/statusline mode detailed`)", "rows": d_rows},
+            ],
+        )
+        rc = max(rc1, rc2, rc3)
+        return {
+            "footerLines": [s_cmp.row_text(r) for r in range(cf0, cf1)] + [s_bal.row_text(r) for r in range(bf0, bf1)] + [s_det.row_text(r) for r in range(df0, df1)],
+            "exitCode": rc,
+            "checks": audit_footer_grids([(140, c_rows), (140, b_rows), (140, d_rows)], ctx.wide_icons, rc),
+            "notes": "Live PTY stdin `/statusline mode compact` (1 line) & `detailed` (3 lines)",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s09(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s09-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        _, wt_auth, _ = build_git_worktree_sandbox(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        rich_sess = tmp / "rich_wt.jsonl"
+        write_rich_session(rich_sess, str(wt_auth), session_name="wt-auth")
+        common = ["--no-extensions", "--agent-dir", str(adir), "--session", str(rich_sess)]
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        widths = [160, 120, 88, 64, 52]
+        sections: list[dict[str, Any]] = []
+        batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
+        lines: list[str] = []
+        max_rc = 0
+        for w in widths:
+            sc, rc = run_pi_pty(str(ctx.repo_root), str(wt_auth), w, 20, extra_args=common, env_overrides=env, settle_sec=2.3)
+            max_rc = max(max_rc, rc)
+            f0, f1 = find_footer_bounds(sc)
+            rows_slice = sc.slice_rows(f0, f1)
+            batches.append((w, rows_slice))
+            padded_rows: list[list[dict[str, Any]]] = []
+            for r_cells in rows_slice:
+                row_copy = list(r_cells)
+                if w < 160:
+                    row_copy.append({"ch": "▏", "fg": [72, 66, 64]})
+                    row_copy.extend({"ch": " "} for _ in range(160 - w - 1))
+                padded_rows.append(row_copy)
+            sections.append({"label": f"Width = {w} cols (live PTY TIOCSWINSZ = 20×{w})", "rows": padded_rows})
+            for r in range(f0, f1):
+                lines.append(f"[{w}] {sc.row_text(r)}")
+        ctx.render_png(
+            "s09_responsive_widths.png",
+            title="S09 · Responsive Width Degradation Matrix (160 → 120 → 88 → 64 → 52 cols)",
+            subtitle="pi 1.8.0 · Rich session + locked worktree · Right boundary marked by `▏`",
+            sections=sections,
+        )
+        return {
+            "footerLines": lines,
+            "exitCode": max_rc,
+            "checks": audit_footer_grids(batches, ctx.wide_icons, max_rc),
+            "notes": "Zero line overflow or wrap across all 5 widths; graceful full → compact → minimal → drop",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s10(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s10-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        # Write 5 concurrent subagent status dirs
+        now_ms = int(time.time() * 1000)
+        d1, d2, d3, d4, d5 = [tmp / f"run-{i}" for i in range(1, 6)]
+        for d in (d1, d2, d3, d4, d5):
+            d.mkdir()
+        (d1 / "status.json").write_text(json.dumps({
+            "runId": "r1", "mode": "chain", "chainStepCount": 3, "state": "running", "startedAt": now_ms - 134_000,
+            "steps": [{"childId": "r1-c", "agent": "tester", "description": "Run integration test suite", "status": "running", "currentTool": "bash", "currentToolArgs": "npm test"}],
+        }), encoding="utf-8")
+        (d2 / "status.json").write_text(json.dumps({
+            "runId": "r2", "mode": "single", "state": "running", "startedAt": now_ms - 18_000,
+            "steps": [{"childId": "r2-c", "agent": "scout", "label": "review-auth", "description": "Audit OAuth token refresh and session boundaries", "status": "running", "currentTool": "read", "currentToolArgs": "/repo/src/auth/token.ts"}],
+        }), encoding="utf-8")
+        (d3 / "status.json").write_text(json.dumps({
+            "runId": "r3", "mode": "single", "state": "running", "startedAt": now_ms - 42_000,
+            "steps": [{"childId": "r3-c", "agent": "reviewer", "phase": "audit", "description": "Check worktree concurrency and watcher races", "status": "running", "progressText": "Found 2 lock ordering issues"}],
+        }), encoding="utf-8")
+        (d4 / "status.json").write_text(json.dumps({
+            "runId": "r4", "mode": "single", "state": "running", "startedAt": now_ms - 12_000,
+            "steps": [{"childId": "r4-c", "agent": "docs", "description": "Update README", "status": "pending"}],
+        }), encoding="utf-8")
+        (d5 / "status.json").write_text(json.dumps({
+            "runId": "r5", "mode": "single", "state": "running", "startedAt": now_ms - 9_000,
+            "steps": [{"childId": "r5-c", "agent": "linter", "description": "Verify formatting", "status": "running"}],
+        }), encoding="utf-8")
+
+        em_active = tmp / "em_active.mjs"
+        em_active.write_text(
+            f"""export default function (pi) {{
+  pi.on("session_start", () => {{
+    setTimeout(() => {{
+      pi.events.emit("subagent:async-started", {{ id: "r1", asyncDir: {json.dumps(str(d1))}, agent: "tester" }});
+      pi.events.emit("subagent:async-started", {{ id: "r2", asyncDir: {json.dumps(str(d2))}, agent: "scout" }});
+      pi.events.emit("subagent:async-started", {{ id: "r3", asyncDir: {json.dumps(str(d3))}, agent: "reviewer" }});
+      pi.events.emit("subagent:async-started", {{ id: "r4", asyncDir: {json.dumps(str(d4))}, agent: "docs" }});
+      pi.events.emit("subagent:async-started", {{ id: "r5", asyncDir: {json.dumps(str(d5))}, agent: "linter" }});
+      pi.events.emit("subagent:control-event", {{ source: "async", event: {{ type: "needs_attention", runId: "r1", childId: "r1-c", reason: "bash waiting 2m" }} }});
+    }}, 650);
+  }});
+}}
+""",
+            encoding="utf-8",
+        )
+        em_done = tmp / "em_done.mjs"
+        em_done.write_text(
+            f"""export default function (pi) {{
+  pi.on("session_start", () => {{
+    setTimeout(() => {{
+      pi.events.emit("subagent:async-started", {{ id: "r2", asyncDir: {json.dumps(str(d2))}, agent: "scout" }});
+      pi.events.emit("subagent:async-started", {{ id: "r3", asyncDir: {json.dumps(str(d3))}, agent: "reviewer" }});
+      setTimeout(() => {{
+        pi.events.emit("subagent:async-complete", {{ id: "r2", success: true }});
+        pi.events.emit("subagent:async-complete", {{ id: "r3", success: false, error: "exit 1" }});
+      }}, 300);
+    }}, 650);
+  }});
+}}
+""",
+            encoding="utf-8",
+        )
+
+        s_busy, rc1 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em_active)], env_overrides=env, settle_sec=2.6)
+        s_done, rc2 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em_done)], env_overrides=env, settle_sec=2.6)
+        s_narrow, rc3 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 88, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em_active)], env_overrides=env, settle_sec=2.6)
+
+        bf0, bf1 = find_footer_bounds(s_busy)
+        df0, df1 = find_footer_bounds(s_done)
+        nf0, nf1 = find_footer_bounds(s_narrow)
+        b_rows, d_rows, n_rows = s_busy.slice_rows(bf0, bf1), s_done.slice_rows(df0, df1), s_narrow.slice_rows(nf0, nf1)
+
+        padded_narrow: list[list[dict[str, Any]]] = []
+        for r_cells in n_rows:
+            row_copy = list(r_cells)
+            row_copy.append({"ch": "▏", "fg": [72, 66, 64]})
+            row_copy.extend({"ch": " "} for _ in range(156 - 88 - 1))
+            padded_narrow.append(row_copy)
+
+        ctx.render_png(
+            "s10_subagent_task_rows.png",
+            title="S10 · Dynamic Per-Task Subagent Rows (Cap 3 + Overflow + 30s Retention)",
+            subtitle="pi 1.8.0 · 156 & 88 cols · Urgency ranking, live tool/progress, 30s done/fail badges",
+            sections=[
+                {"label": "1) 5 concurrent tasks -> top 3 shown (`attention` sorted first) + `+2` overflow", "rows": b_rows},
+                {"label": "2) 30s post-completion retention (green check + red failure note)", "rows": d_rows},
+                {"label": "3) Narrow split pane (88 cols · task truncated with `...`, alert/tool/clock preserved)", "rows": padded_narrow},
+            ],
+        )
+        rc = max(rc1, rc2, rc3)
+        return {
+            "footerLines": [s_busy.row_text(r) for r in range(bf0, bf1)] + [s_done.row_text(r) for r in range(df0, df1)] + [f"[88] {s_narrow.row_text(r)}" for r in range(nf0, nf1)],
+            "exitCode": rc,
+            "checks": audit_footer_grids([(156, b_rows), (156, d_rows), (88, n_rows)], ctx.wide_icons, rc),
+            "notes": "5 concurrent tasks capped at 3 + +2 overflow, urgency sorting, 30s done/failed badges, 88-col truncation",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s11(ctx: RunContext) -> dict[str, Any]:
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s11-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        sched_dir = demo_repo / ".pi" / "subagents" / "schedules"
+        now_ms = int(time.time() * 1000)
+
+        def write_sched(sid: str, data: dict[str, Any]) -> None:
+            d = sched_dir / sid
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "schedule.json").write_text(json.dumps(data), encoding="utf-8")
+
+        def clear_scheds() -> None:
+            if sched_dir.exists():
+                shutil.rmtree(sched_dir)
+
+        def write_emitter(path: Path, async_runs: list[dict[str, Any]]) -> None:
+            path.write_text(
+                f"""export default function (pi) {{
+  pi.on("session_start", () => {{
+    const runs = {json.dumps(async_runs)};
+    setTimeout(() => {{
+      for (const r of runs) pi.events.emit("subagent:async-started", r);
+    }}, 650);
+  }});
+}}
+""",
+                encoding="utf-8",
+            )
+
+        sections: list[dict[str, Any]] = []
+        batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
+        lines: list[str] = []
+        max_rc = 0
+
+        # 1) Single active schedule (idle)
+        clear_scheds()
+        write_sched("nightly-qa", {
+            "id": "nightly-qa", "name": "nightly", "paused": False,
+            "trigger": {"kind": "interval", "every": "6h", "nextRunAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 14 * 60_000 + 30_000) / 1000))},
+        })
+        sc1, rc1 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 18, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)], env_overrides=env, settle_sec=2.3)
+        max_rc = max(max_rc, rc1)
+        f0, f1 = find_footer_bounds(sc1)
+        r1 = sc1.slice_rows(f0, f1)
+        sections.append({"label": "1) Single active schedule (idle · 2 lines · teal countdown on Line 2 Right)", "rows": r1})
+        batches.append((156, r1))
+        lines.extend(sc1.row_text(r) for r in range(f0, f1))
+
+        # 2) Imminent multi-schedule (<=5m amber) + scheduleOrigin + hung tool + deadline + wrap-up + toolBudget
+        clear_scheds()
+        write_sched("nightly-qa", {
+            "id": "nightly-qa", "name": "nightly", "paused": False,
+            "trigger": {"kind": "interval", "every": "6h", "nextRunAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 3 * 60_000 + 30_000) / 1000))},
+        })
+        write_sched("dep-audit", {
+            "id": "dep-audit", "name": "deps", "paused": False,
+            "trigger": {"kind": "interval", "every": "1d", "nextRunAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 90 * 60_000) / 1000))},
+        })
+        d1, d2, d3 = tmp / "s11-r1", tmp / "s11-r2", tmp / "s11-r3"
+        for d in (d1, d2, d3):
+            d.mkdir()
+        now2 = int(time.time() * 1000)
+        (d1 / "status.json").write_text(json.dumps({
+            "runId": "r-sched-1", "mode": "single", "state": "running", "startedAt": now2 - 180_000, "deadlineAt": now2 + 92_000,
+            "scheduleOrigin": {"id": "nightly-qa", "name": "nightly"},
+            "steps": [{"childId": "r-sched-1", "agent": "tester", "label": "e2e", "description": "Run nightly integration suite", "status": "running", "activityState": "active_long_running", "currentTool": "bash", "currentToolArgs": "npm run test:e2e", "currentToolStartedAt": now2 - 134_000}],
+        }), encoding="utf-8")
+        (d2 / "status.json").write_text(json.dumps({
+            "runId": "r-wrap-2", "mode": "single", "state": "running", "startedAt": now2 - 65_000, "wrapUpRequested": True,
+            "steps": [{"childId": "r-wrap-2", "agent": "reviewer", "description": "Audit OAuth token refresh boundaries", "status": "running", "currentTool": "read", "currentToolArgs": "/repo/src/auth/token.ts", "currentToolStartedAt": now2 - 6_000}],
+        }), encoding="utf-8")
+        (d3 / "status.json").write_text(json.dumps({
+            "runId": "r-budget-3", "mode": "single", "state": "running", "startedAt": now2 - 40_000,
+            "steps": [{"childId": "r-budget-3", "agent": "worker", "description": "Migrate statusline schema", "status": "running", "progressText": "Updating layout renderers", "toolBudget": {"toolCount": 18, "hard": 20, "outcome": "soft-reached"}}],
+        }), encoding="utf-8")
+        em2 = tmp / "em_s11_2.mjs"
+        write_emitter(em2, [
+            {"id": "r-sched-1", "asyncDir": str(d1), "agent": "tester"},
+            {"id": "r-wrap-2", "asyncDir": str(d2), "agent": "reviewer"},
+            {"id": "r-budget-3", "asyncDir": str(d3), "agent": "worker"},
+        ])
+        sc2, rc2 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em2)], env_overrides=env, settle_sec=2.6)
+        max_rc = max(max_rc, rc2)
+        f0, f1 = find_footer_bounds(sc2)
+        r2 = sc2.slice_rows(f0, f1)
+        sections.append({"label": "2) Imminent schedule (3m amber) + scheduleOrigin, hung tool, deadline (<=2m), wrap-up & tools 18/20", "rows": r2})
+        batches.append((156, r2))
+        lines.extend(sc2.row_text(r) for r in range(f0, f1))
+
+        # 3) Critical red alerts (<=30s deadline + hard cost limit)
+        d4, d5 = tmp / "s11-r4", tmp / "s11-r5"
+        d4.mkdir()
+        d5.mkdir()
+        now3 = int(time.time() * 1000)
+        (d4 / "status.json").write_text(json.dumps({
+            "runId": "r-crit-1", "mode": "single", "state": "running", "startedAt": now3 - 320_000, "deadlineAt": now3 + 22_000,
+            "steps": [{"childId": "r-crit-1", "agent": "tester", "description": "Stress-test database failover", "status": "running", "activityState": "active_long_running", "currentTool": "bash", "currentToolArgs": "pytest tests/failover", "currentToolStartedAt": now3 - 185_000}],
+        }), encoding="utf-8")
+        (d5 / "status.json").write_text(json.dumps({
+            "runId": "r-crit-2", "mode": "single", "state": "running", "startedAt": now3 - 95_000, "usageBudget": {"exhausted": True, "reason": "costUsd"},
+            "steps": [{"childId": "r-crit-2", "agent": "researcher", "description": "Deep-dive multi-repo trace", "status": "running", "progressText": "Wrapping up final summary"}],
+        }), encoding="utf-8")
+        em3 = tmp / "em_s11_3.mjs"
+        write_emitter(em3, [
+            {"id": "r-crit-1", "asyncDir": str(d4), "agent": "tester"},
+            {"id": "r-crit-2", "asyncDir": str(d5), "agent": "researcher"},
+        ])
+        sc3, rc3 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em3)], env_overrides=env, settle_sec=2.6)
+        max_rc = max(max_rc, rc3)
+        f0, f1 = find_footer_bounds(sc3)
+        r3 = sc3.slice_rows(f0, f1)
+        sections.append({"label": "3) Critical red alerts: deadline <=30s + hung tool + hard `cost limit`", "rows": r3})
+        batches.append((156, r3))
+        lines.extend(sc3.row_text(r) for r in range(f0, f1))
+
+        # 4) All schedules paused
+        clear_scheds()
+        write_sched("nightly-qa", {"id": "nightly-qa", "name": "nightly", "paused": True, "trigger": {"kind": "interval"}})
+        write_sched("dep-audit", {"id": "dep-audit", "name": "deps", "paused": True, "trigger": {"kind": "interval"}})
+        sc4, rc4 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 18, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)], env_overrides=env, settle_sec=2.3)
+        max_rc = max(max_rc, rc4)
+        f0, f1 = find_footer_bounds(sc4)
+        r4 = sc4.slice_rows(f0, f1)
+        sections.append({"label": "4) All schedules paused (calm dim `2 paused` on Line 2 Right, idle 2 lines)", "rows": r4})
+        batches.append((156, r4))
+        lines.extend(sc4.row_text(r) for r in range(f0, f1))
+
+        ctx.render_png(
+            "s11_subagent_schedules_alerts.png",
+            title="S11 · Scheduled Runs, Schedule Origin, Tool-Hang & Pressure Alerts",
+            subtitle="pi 1.8.0 · 156 cols · Real .pi/subagents/schedules & <asyncDir>/status.json fs.watch",
+            sections=sections,
+        )
+        return {
+            "footerLines": lines,
+            "exitCode": max_rc,
+            "checks": audit_footer_grids(batches, ctx.wide_icons, max_rc),
+            "notes": "Line 2 schedule badge (teal/amber/dim), scheduleOrigin, hung tool amber duration, deadline/wrap-up/budget alerts",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Scenario Registry & Smart File-Change Selection
+# ---------------------------------------------------------------------------
+
+SCENARIOS: list[ScenarioSpec] = [
+    ScenarioSpec("S01", "s01_main_baseline", "Main Repo Baseline (Live Magpie)", "Live Magpie Codex + pi-extensions repo", ("quota", "baseline", "layout"), 160, False, _run_s01),
+    ScenarioSpec("S02", "s02_rich_session_active", "Full-Load Active Session", "3-zone Line 1 + high context + billing + 2 subagents", ("usage", "subagents", "layout"), 180, False, _run_s02),
+    ScenarioSpec("S03", "s03_magpie_group_routing", "Magpie Routing Group", "Dynamic group/* route attribution + peers", ("quota",), 160, False, _run_s03),
+    ScenarioSpec("S04", "s04_git_worktree_comparison", "Git Worktree Comparison", "Main repo vs locked local-tracking worktree", ("git",), 160, True, _run_s04),
+    ScenarioSpec("S05", "s05_git_conflict_detached", "Git Conflict & Detached HEAD", "Active MERGE conflict + detached short SHA", ("git",), 160, True, _run_s05),
+    ScenarioSpec("S06", "s06_thinking_levels_7", "All 7 Thinking Effort Levels", "off → minimal → low → medium → high → xhigh → max", ("icons", "layout"), 140, True, _run_s06),
+    ScenarioSpec("S07", "s07_semantic_colors_quota", "Banked Reset & Quota Semantics", ">7d blue / 48h..7d amber / <=48h red + used%", ("quota", "colors"), 160, True, _run_s07),
+    ScenarioSpec("S08", "s08_layout_modes", "Layout Modes (1 / 2 / 3 Lines)", "Live `/statusline mode` compact / balanced / detailed", ("layout", "usage"), 140, True, _run_s08),
+    ScenarioSpec("S09", "s09_responsive_widths", "Responsive Width Degradation", "160 → 120 → 88 → 64 → 52 cols zero-overflow matrix", ("layout", "git", "usage"), 160, True, _run_s09),
+    ScenarioSpec("S10", "s10_subagent_task_rows", "Dynamic Subagent Task Rows", "Cap 3 + +2 overflow + urgency sort + 30s retention", ("subagents",), 156, False, _run_s10),
+    ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Line 2 schedules + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
+]
+
+SCENARIO_BY_ID: dict[str, ScenarioSpec] = {s.id: s for s in SCENARIOS}
+
+FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
+    ("extensions/statusline/git.ts", ("S04", "S05", "S09")),
+    ("extensions/statusline/subagents.ts", ("S02", "S10", "S11")),
+    ("extensions/statusline/quota/", ("S01", "S03", "S07")),
+    ("extensions/statusline/usage.ts", ("S02", "S08", "S09")),
+    # Core layout / icons / format / config / types / index affect the entire matrix (None = ALL)
+    ("extensions/statusline/layout.ts", None),
+    ("extensions/statusline/icons.ts", None),
+    ("extensions/statusline/format.ts", None),
+    ("extensions/statusline/config.ts", None),
+    ("extensions/statusline/types.ts", None),
+    ("extensions/statusline/index.ts", None),
+]
+
+
+def select_scenarios_for_files(changed_files: list[str]) -> tuple[list[ScenarioSpec], str]:
+    """Map changed repo-relative paths to the minimal affected scenario set."""
+    if not changed_files:
+        return list(SCENARIOS), "all scenarios (no changed statusline files detected)"
+    selected_ids: set[str] = set()
+    matched_any = False
+    for f in changed_files:
+        norm = f.replace("\\", "/")
+        for prefix, ids in FILE_TO_SCENARIOS:
+            if norm == prefix or norm.startswith(prefix):
+                matched_any = True
+                if ids is None:
+                    return list(SCENARIOS), f"all scenarios (core file changed: {norm})"
+                selected_ids.update(ids)
+    if not matched_any:
+        return list(SCENARIOS), "all scenarios (no statusline module filter matched)"
+    ordered = [s for s in SCENARIOS if s.id in selected_ids]
+    return ordered, f"affected scenarios ({', '.join(s.id for s in ordered)})"
