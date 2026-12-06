@@ -1,0 +1,211 @@
+import { isAbsolute, normalize, relative, resolve } from "node:path";
+import type { BtwThreadMode } from "./types.ts";
+
+export interface ToolGateDecision {
+	allowed: boolean;
+	reason?: string;
+}
+
+const MUTATING_FILE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "delete", "move", "rename"]);
+const SHELL_TOOLS = new Set(["bash", "powershell", "shell", "codemode"]);
+
+/**
+ * Execution-Boundary Capability Attenuation:
+ * Keeps parent tool declarations unchanged in the wire request (preserving Prompt Cache
+ * Prefix Invariance), while enforcing the read-only allowlist when the model attempts a call.
+ */
+export function evaluateBtwToolCall(
+	toolName: string,
+	mode: BtwThreadMode,
+	readonlyTools: readonly string[],
+): ToolGateDecision {
+	const normalized = toolName.trim();
+	if (mode !== "readonly") {
+		return { allowed: true };
+	}
+
+	const allowSet = new Set(readonlyTools.map((t) => t.trim().toLowerCase()));
+	if (allowSet.has(normalized.toLowerCase())) {
+		return { allowed: true };
+	}
+
+	const allowedLabel = readonlyTools.length > 0 ? readonlyTools.join(", ") : "none";
+	return {
+		allowed: false,
+		reason:
+			`Blocked by BTW read-only capability gate: tool "${normalized}" is not executable in a read-only BTW sidechain ` +
+			`(allowed: ${allowedLabel}). Tool declarations are kept verbatim to reuse the parent prompt cache. ` +
+			`Answer read-only or instruct the user to run /btw:promote to hand off to a write-capable subagent.`,
+	};
+}
+
+export interface TouchedFileRecord {
+	path: string;
+	toolName: string;
+	lastTouchedAtMs: number;
+	inFlight: boolean;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function normalizeRepoPath(rawPath: string, cwd: string): string | undefined {
+	const trimmed = rawPath.trim().replace(/^["'`]|["'`]$/g, "");
+	if (!trimmed || trimmed.startsWith("-")) return undefined;
+	const abs = isAbsolute(trimmed) ? normalize(trimmed) : resolve(cwd, trimmed);
+	const rel = relative(cwd, abs);
+	return rel && !rel.startsWith("..") ? rel : abs;
+}
+
+/**
+ * Heuristic extraction of file paths likely mutated by a shell command (`>`, `>>`, `tee`, `rm`, `mv`, `cp`, `sed -i`, `touch`).
+ */
+export function extractShellMutatedPaths(command: string, cwd: string): string[] {
+	const found = new Set<string>();
+	const redirectRe = /(?:^|[^0-9])>>?\s*("[^"]+"|'[^']+'|[^\s|;&]+)/g;
+	for (const match of command.matchAll(redirectRe)) {
+		const raw = match[1];
+		if (!raw || raw === "/dev/null") continue;
+		const norm = normalizeRepoPath(raw, cwd);
+		if (norm) found.add(norm);
+	}
+
+	const cmdTargetRe = /\b(?:tee(?:\s+-a)?|touch|rm(?:\s+-[rf]+)?|sed\s+-i(?:\s+['"][^'"]*['"])?\s+['"][^'"]*['"])\s+("[^"]+"|'[^']+'|[^\s|;&]+)/g;
+	for (const match of command.matchAll(cmdTargetRe)) {
+		const raw = match[1];
+		if (!raw) continue;
+		const norm = normalizeRepoPath(raw, cwd);
+		if (norm) found.add(norm);
+	}
+
+	const pairCmdRe = /\b(?:mv|cp)(?:\s+-[a-zA-Z]+)*\s+(?:"[^"]+"|'[^']+'|[^\s|;&]+)\s+("[^"]+"|'[^']+'|[^\s|;&]+)/g;
+	for (const match of command.matchAll(pairCmdRe)) {
+		const raw = match[1];
+		if (!raw) continue;
+		const norm = normalizeRepoPath(raw, cwd);
+		if (norm) found.add(norm);
+	}
+
+	return [...found];
+}
+
+export function extractMutatedPathsFromToolInput(toolName: string, input: unknown, cwd: string): string[] {
+	const lower = toolName.trim().toLowerCase();
+	const rec = asRecord(input);
+	if (!rec) return [];
+
+	if (MUTATING_FILE_TOOLS.has(lower)) {
+		const paths: string[] = [];
+		for (const key of ["path", "file_path", "filePath", "target", "destination", "dest"]) {
+			const val = rec[key];
+			if (typeof val === "string" && val.trim().length > 0) {
+				const norm = normalizeRepoPath(val, cwd);
+				if (norm) paths.push(norm);
+			}
+		}
+		if (Array.isArray(rec.files)) {
+			for (const f of rec.files) {
+				if (typeof f === "string") {
+					const norm = normalizeRepoPath(f, cwd);
+					if (norm) paths.push(norm);
+				}
+			}
+		}
+		return [...new Set(paths)];
+	}
+
+	if (SHELL_TOOLS.has(lower)) {
+		const cmd = typeof rec.command === "string" ? rec.command : typeof rec.cmd === "string" ? rec.cmd : undefined;
+		return cmd ? extractShellMutatedPaths(cmd, cwd) : [];
+	}
+
+	return [];
+}
+
+/**
+ * Tracks files mutated by the parent session so BTW promotion can detect concurrent write overlap
+ * and recommend or enable managed `git worktree` isolation via `pi-subagents`.
+ */
+export class FileOverlapTracker {
+	private readonly touched = new Map<string, TouchedFileRecord>();
+	private readonly inFlightByCallId = new Map<string, string[]>();
+	private activeMutationCalls = 0;
+
+	onParentToolStart(toolCallId: string, toolName: string, input: unknown, cwd: string, nowMs = Date.now()): void {
+		const lower = toolName.trim().toLowerCase();
+		const isMutating = MUTATING_FILE_TOOLS.has(lower) || SHELL_TOOLS.has(lower);
+		if (!isMutating) return;
+
+		this.activeMutationCalls += 1;
+		const paths = extractMutatedPathsFromToolInput(toolName, input, cwd);
+		this.inFlightByCallId.set(toolCallId, paths);
+		for (const p of paths) {
+			this.touched.set(p, {
+				path: p,
+				toolName,
+				lastTouchedAtMs: nowMs,
+				inFlight: true,
+			});
+		}
+	}
+
+	onParentToolEnd(toolCallId: string, nowMs = Date.now()): void {
+		const paths = this.inFlightByCallId.get(toolCallId);
+		if (paths === undefined) return;
+		this.inFlightByCallId.delete(toolCallId);
+		this.activeMutationCalls = Math.max(0, this.activeMutationCalls - 1);
+		for (const p of paths) {
+			const existing = this.touched.get(p);
+			if (existing) {
+				existing.inFlight = false;
+				existing.lastTouchedAtMs = nowMs;
+			}
+		}
+	}
+
+	hasActiveParentMutations(): boolean {
+		return this.activeMutationCalls > 0;
+	}
+
+	getTouchedFilesSince(sinceMs: number): string[] {
+		const out: string[] = [];
+		for (const rec of this.touched.values()) {
+			if (rec.inFlight || rec.lastTouchedAtMs >= sinceMs) {
+				out.push(rec.path);
+			}
+		}
+		return out.sort();
+	}
+
+	getAllTouchedFiles(): string[] {
+		return [...this.touched.keys()].sort();
+	}
+
+	shouldIsolateWorktree(sinceMs: number): { isolate: boolean; reason?: string; touchedFiles: string[] } {
+		const touchedSinceFork = this.getTouchedFilesSince(sinceMs);
+		if (this.activeMutationCalls > 0) {
+			return {
+				isolate: true,
+				reason: "main session is actively executing mutating tools",
+				touchedFiles: touchedSinceFork,
+			};
+		}
+		if (touchedSinceFork.length > 0) {
+			return {
+				isolate: true,
+				reason: `main session modified ${touchedSinceFork.length} file(s) since BTW fork`,
+				touchedFiles: touchedSinceFork,
+			};
+		}
+		return { isolate: false, touchedFiles: [] };
+	}
+
+	reset(): void {
+		this.touched.clear();
+		this.inFlightByCallId.clear();
+		this.activeMutationCalls = 0;
+	}
+}

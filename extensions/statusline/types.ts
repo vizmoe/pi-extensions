@@ -167,6 +167,8 @@ export interface SubagentCostSnapshot {
 	inFlightForeground?: SubagentUsageLedger;
 	/** Live usage from active (or briefly handing-off) async runs, keyed by `runId` for exact dedup against branch/RPC. */
 	inFlightAsync?: ReadonlyArray<{ runId: string; usage: SubagentUsageLedger }>;
+	/** Cumulative BTW-local sidechain usage (pre-promotion and direct debates; never double-counts promoted pi-subagents runs). */
+	btwLocal?: SubagentUsageLedger;
 }
 
 export interface OutputRateSnapshot {

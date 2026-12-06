@@ -548,6 +548,7 @@ export class SubagentTracker {
 	private rpcCostInFlight = false;
 	private rpcCostResyncNeeded = false;
 	private rpcCost: (SubagentUsageLedger & { settledRunIds: Set<string> }) | undefined;
+	private btwLocalUsage: SubagentUsageLedger | undefined;
 
 	private readonly onChange: () => void;
 	private readonly getRetainMs: () => number;
@@ -581,6 +582,28 @@ export class SubagentTracker {
 			this.scheduleRpcSync(50);
 			this.requestRpcSchedules();
 			this.scheduleRpcCost(80);
+		});
+
+		// Unified BTW-local sidechain spend (excludes promoted pi-subagents runs so there is zero double-counting)
+		sub("btw:usage:v1", (raw) => {
+			const data = asRecord(raw);
+			const usageRec = asRecord(data?.sessionLocalUsage);
+			if (!usageRec) return;
+			const parsed = parseUsageFields(usageRec);
+			const runs = Math.max(0, Math.round(finiteNonNeg(usageRec.turns)));
+			if (!parsed && runs === 0) return;
+			const next: SubagentUsageLedger = {
+				input: parsed?.input ?? 0,
+				output: parsed?.output ?? 0,
+				cacheRead: parsed?.cacheRead ?? 0,
+				cacheWrite: parsed?.cacheWrite ?? 0,
+				cost: parsed?.cost ?? 0,
+				runs: runs > 0 ? runs : 1,
+			};
+			if (!ledgersEqual(this.btwLocalUsage, next)) {
+				this.btwLocalUsage = next;
+				this.onChange();
+			}
 		});
 
 		// Background async run launched
@@ -1225,6 +1248,7 @@ export class SubagentTracker {
 				: {}),
 			...(ledgerHasValue(fgSum) ? { inFlightForeground: fgSum } : {}),
 			...(inFlightAsync.length > 0 ? { inFlightAsync } : {}),
+			...(this.btwLocalUsage && ledgerHasValue(this.btwLocalUsage) ? { btwLocal: { ...this.btwLocalUsage } } : {}),
 		};
 	}
 
@@ -1241,6 +1265,7 @@ export class SubagentTracker {
 		this.liveToolUsage.clear();
 		this.liveAsyncUsage.clear();
 		this.rpcCost = undefined;
+		this.btwLocalUsage = undefined;
 		this.cwd = undefined;
 		if (this.rpcDebounceTimer) {
 			clearTimeout(this.rpcDebounceTimer);

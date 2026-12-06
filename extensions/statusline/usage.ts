@@ -147,6 +147,10 @@ function subagentCostSignature(subagentCost: SubagentCostSnapshot | undefined): 
 			parts.push(`a:${a.runId}:${u.input}:${u.output}:${u.cacheRead}:${u.cacheWrite}:${u.cost.toFixed(6)}:${u.runs}`);
 		}
 	}
+	if (subagentCost.btwLocal) {
+		const b = subagentCost.btwLocal;
+		parts.push(`b:${b.input}:${b.output}:${b.cacheRead}:${b.cacheWrite}:${b.cost.toFixed(6)}:${b.runs}`);
+	}
 	return parts.join(";");
 }
 
@@ -337,6 +341,11 @@ export function applySubagentCostOverlay(
 			const u = item.usage;
 			addDelta(u.input, u.output, u.cacheRead, u.cacheWrite, u.cost, u.runs);
 		}
+	}
+
+	if (subagentCost.btwLocal) {
+		const b = subagentCost.btwLocal;
+		addDelta(b.input, b.output, b.cacheRead, b.cacheWrite, b.cost, b.runs);
 	}
 
 	out.totalTokens = out.input + out.output + out.cacheRead + out.cacheWrite;

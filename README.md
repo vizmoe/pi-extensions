@@ -1,8 +1,19 @@
 # pi-extensions
 
-Minimalist, zero-subprocess, responsive multi-line statusline extension for [Pi coding agent](https://pi.dev) (`@earendil-works/pi-coding-agent` v1.8+).
+Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-works/pi-coding-agent` v1.8+):
 
-## Features
+1. **`statusline`** (`extensions/statusline/index.ts`): Minimalist responsive multi-line statusline with native Magpie + built-in provider quotas, TTFT/execution supervision, pure-TS `.git` reader, and `pi-subagents` + `pi-btw` unified cost attribution.
+2. **`pi-btw`** (`extensions/btw/index.ts`): Prefix-sharing session fork & promotable dual-workspace sidechain (`/btw`, `/side`) with execution-boundary read-only gating, mid-execution fork surgery, tree-anchored persistence & search, `pi-subagents` promotion with worktree conflict protection, multi-model debate, and Pi fullscreen split-pane interaction.
+
+## `pi-btw` Highlights
+
+- **Prefix Invariance & Session-Affinity Forking**: Captures the parent's `context_with_system` snapshot (`tools → system → messages`) verbatim, injects `<btw_instructions>` only at the first own BTW user turn, routes same-model `x-session-affinity` / `prompt_cache_key` to the parent session, applies tail-only **Fork Surgery** when forked mid-tool-execution, and preserves signed Anthropic `thinking` blocks for same-model while safely downgrading/stripping cross-model.
+- **Execution-Boundary Read-Only Gate & Stateful Promotion**: Keeps parent tool declarations unchanged while blocking non-read-only calls (`read`, `grep`, `find`, `ls` allowed) at `tool_call`. `/btw:promote [--worktree] [--agent=worker] [goal]` hands off to `pi-subagents` via `subagents:rpc:v1:*` (`context: "fork"` on same model, automatic `worktree: true` when parent file overlap is detected) and routes follow-ups to `steer`/`resume`.
+- **Tree-Anchored Lifecycle & Drift Management**: Binds threads to `(parentSessionId, anchorLeafId)` without mutating parent JSONL. Default `ephemeral`; supports `/btw:name`, `/btw:save`, `/btw:list`, `/btw:search`, `/btw:resume`, `/btw:delete`, snapshot drift/compaction/orphan badges, tail-only `/btw:sync`, `/btw:refork`, and selective `/btw:inject [last|summary|all]`.
+- **Multi-Model Debate**: `/btw:debate [--models=m1,m2] [--rounds=2] [--via=direct|subagents] <topic>` distills a compact brief and runs multi-round cross-examination + synthesis across heterogeneous models.
+- **Fullscreen Dual-Workspace UI (`tui.mode === "fullscreen"`)**: Right-docked resizable split pane (`split`), borderless edge-to-edge (`full`), and compact floating (`float`) layouts; `Alt+/` focus toggle; focus-decoupled wheel routing; draggable left divider; IME hardware `CURSOR_MARKER`; and unified `btw:usage:v1` statusline accounting + parent `cache_warming_decision` keepalive.
+
+## `statusline` Features
 
 - **Model & Thinking Effort**: Active model (smart Magpie `vendor/model` display) with Pi native `thinking*` themed effort badge (`off` → `max`).
 - **Context Window**: Dynamic severity color (`<60%` / `60–79%` / `≥80%`), micro progress bar, percentage, `used/window` token readout, branch compaction cycle count (`c2`, shown only when `≥1`), and live streaming context updates during active assistant generation.
