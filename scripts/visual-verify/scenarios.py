@@ -318,9 +318,9 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
         row0_text = sc.row_text(f0) if f1 > f0 else ""
         checks.append({
             "id": "fast_mode_on",
-            "label": "Fast Mode thunder icon on Codex",
-            "ok": ("· \uF0E7" in row0_text) and ("fast" not in row0_text.lower()) and ("\uF066" not in row0_text),
-            "detail": "Row 1 shows icon-only thunder Fast Mode and omits autoCompact" if ("· \uF0E7" in row0_text and "fast" not in row0_text.lower() and "\uF066" not in row0_text) else f"row0={row0_text!r}",
+            "label": "Fast Mode filled lightning on Codex",
+            "ok": ("· \U000F0241" in row0_text) and ("\U000F06D5" not in row0_text) and ("fast" not in row0_text.lower()) and ("\uF066" not in row0_text),
+            "detail": "Row 1 shows filled lightning Fast Mode and omits autoCompact" if ("· \U000F0241" in row0_text and "\U000F06D5" not in row0_text and "fast" not in row0_text.lower() and "\uF066" not in row0_text) else f"row0={row0_text!r}",
         })
         return {
             "footerLines": [sc.row_text(r) for r in range(f0, f1)],
@@ -352,8 +352,8 @@ def _run_s03(ctx: RunContext) -> dict[str, Any]:
     checks.append({
         "id": "fast_mode_hidden",
         "label": "Fast Mode hidden on unsupported",
-        "ok": "\uF0E7" not in row0_text,
-        "detail": "group/auto-deepseek-flash omits Fast Mode" if "\uF0E7" not in row0_text else f"unexpected fast icon in {row0_text!r}",
+        "ok": ("\U000F0241" not in row0_text) and ("\U000F06D5" not in row0_text),
+        "detail": "group/auto-deepseek-flash omits Fast Mode" if ("\U000F0241" not in row0_text and "\U000F06D5" not in row0_text) else f"unexpected fast icon in {row0_text!r}",
     })
     return {
         "footerLines": [sc.row_text(r) for r in range(f0, f1)],
@@ -972,7 +972,7 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
                 send_and_drain(sgr_left_click(*think_pos), 0.3)
 
             f0, f1 = find_footer_bounds(screen)
-            fast_pos = find_token_cell(screen, f0, f0 + 1, "\uF0E7")
+            fast_pos = find_token_cell(screen, f0, f0 + 1, "\U000F06D5")
             if fast_pos:
                 send_and_drain(sgr_left_click(*fast_pos), 0.25)
 
@@ -994,7 +994,8 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
             after_think_changed = before_think_label is not None and (f" {before_think_label} " not in row_texts_3[0])
             captured["click_effects_ok"] = (
                 after_think_changed
-                and ("\uF0E7  [fast]" in row_texts_3[0])
+                and ("\U000F0241 [fast]" in row_texts_3[0])
+                and ("\U000F06D5" not in row_texts_3[0])
                 and ("88%" in joined_3)
                 and ("[used%]" in joined_3)
                 and ("[copied]" in joined_3)

@@ -198,8 +198,8 @@ function buildFastModeSegment(
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.fastMode?.supported) return undefined;
 	const icon = snap.fastMode.enabled
-		? paintTone(theme, "amber", ICONS.fastMode)
-		: theme.fg("dim", ICONS.fastMode);
+		? paintTone(theme, "amber", ICONS.fastModeOn)
+		: theme.fg("dim", ICONS.fastModeOff);
 	return {
 		id: "fast_mode",
 		priority: 4,
@@ -1451,7 +1451,9 @@ interface ActiveItem {
 
 function endsWithWideIcon(styled: string): boolean {
 	const plain = stripVTControlCharacters(styled);
-	return plain.length > 0 && isWideIcon(plain[plain.length - 1]!);
+	if (plain.length === 0) return false;
+	const lastChar = Array.from(plain).at(-1);
+	return lastChar !== undefined && isWideIcon(lastChar);
 }
 
 function measureZone(items: readonly ActiveItem[], sepWidth: number): number {

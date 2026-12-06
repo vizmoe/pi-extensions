@@ -17,7 +17,8 @@ export const ICONS = {
 	thinkingMax: "\uF135", // nf-fa-rocket
 	context: "\uF1C0", // nf-fa-database
 	autoCompact: "\uF066", // nf-fa-compress (active compaction phase)
-	fastMode: "\uF0E7", // nf-fa-bolt (thunder icon-only Fast Mode indicator)
+	fastModeOn: "\u{F0241}", // nf-md-flash (filled lightning bolt, narrow 1c)
+	fastModeOff: "\u{F06D5}", // nf-md-flash_outline (outline lightning bolt, narrow 1c)
 	quota: "\uF0E4", // nf-fa-tachometer
 	reset: "\uF021", // nf-fa-refresh
 	clock: "\uF017", // nf-fa-clock_o
@@ -76,7 +77,6 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.thinkingMax,
 	ICONS.context,
 	ICONS.autoCompact,
-	ICONS.fastMode,
 	ICONS.quota,
 	ICONS.reset,
 	ICONS.clock,

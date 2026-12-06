@@ -653,8 +653,8 @@ def load_wide_icons(repo_root: Path) -> set[str]:
         return set()
     src = icons_path.read_text(encoding="utf-8")
     icon_map: dict[str, str] = {}
-    for m in re.finditer(r'(\w+):\s*"\\u([0-9A-Fa-f]{4})"', src):
-        icon_map[m.group(1)] = chr(int(m.group(2), 16))
+    for m in re.finditer(r'(\w+):\s*"\\u(?:\{([0-9A-Fa-f]{4,6})\}|([0-9A-Fa-f]{4}))"', src):
+        icon_map[m.group(1)] = chr(int(m.group(2) or m.group(3), 16))
     wide: set[str] = set()
     block = re.search(r"const WIDE_ICONS[^=]*=\s*new Set\(\[(.*?)\]\)", src, re.S)
     if block:

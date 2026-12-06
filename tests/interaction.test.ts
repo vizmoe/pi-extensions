@@ -379,33 +379,34 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const footer = fs.getFooter();
 			const row0OffRaw = footer.render(160)[0]!;
 			const row0Off = stripVTControlCharacters(row0OffRaw);
-			assert.match(row0Off, /· \uF0E7/, "Codex model with Fast Mode off renders dim icon-only thunderbolt");
+			assert.match(row0Off, /· \u{F06D5}/u, "Codex model with Fast Mode off renders dim outline lightning icon");
+			assert.doesNotMatch(row0Off, /\u{F0241}/u);
 			assert.doesNotMatch(row0Off, /\b(?:fast|off)\b/i);
-			assert.equal(row0OffRaw.includes(DARK_THEME.fg("dim", "\uF0E7")), true);
+			assert.equal(row0OffRaw.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);
 
 			// No override yet -> before_provider_request leaves payload untouched
 			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
 
-			// Left-click fast_mode -> toggles ON, flashes [fast], and injects service_tier: "priority"
-			const fastCol = row0Off.indexOf("\uF0E7");
+			// Left-click fast_mode -> toggles ON (filled lightning), flashes [fast], and injects service_tier: "priority"
+			const fastCol = row0Off.indexOf("\u{F06D5}");
 			assert.ok(fastCol > 0);
 			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "left" }));
 			const row0OnRaw = footer.render(160)[0]!;
 			const row0On = stripVTControlCharacters(row0OnRaw);
-			assert.match(row0On, /\uF0E7  \[fast\]/);
-			assert.equal(row0OnRaw.includes(DARK_THEME.fg("dim", "\uF0E7")), false);
+			assert.match(row0On, /\u{F0241} \[fast\]/u);
+			assert.doesNotMatch(row0On, /\u{F06D5}/u);
 			const priorityPayload = fs.emit("before_provider_request", {
 				type: "before_provider_request",
 				payload: { model: "codex/gpt-6.2-astra" },
 			}) as { service_tier?: string };
 			assert.equal(priorityPayload.service_tier, "priority");
 
-			// Right-click fast_mode -> resets back to auto (Magpie default = off)
+			// Right-click fast_mode -> resets back to auto (Magpie default = off, outline lightning)
 			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "right" }));
 			const row0AutoRaw = footer.render(160)[0]!;
 			const row0Auto = stripVTControlCharacters(row0AutoRaw);
-			assert.match(row0Auto, /\uF0E7  \[auto\]/);
-			assert.equal(row0AutoRaw.includes(DARK_THEME.fg("dim", "\uF0E7")), true);
+			assert.match(row0Auto, /\u{F06D5} \[auto\]/u);
+			assert.equal(row0AutoRaw.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);
 			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
 
 			// Switching to unsupported provider hides Fast Mode completely
@@ -417,7 +418,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				contextWindow: 256_000,
 			});
 			const row0Grok = stripVTControlCharacters(footer.render(160)[0]!);
-			assert.doesNotMatch(row0Grok, /\uF0E7/, "Unsupported providers must not show Fast Mode");
+			assert.doesNotMatch(row0Grok, /[\u{F0241}\u{F06D5}]/u, "Unsupported providers must not show Fast Mode");
 		} finally {
 			fs.cleanup();
 			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
