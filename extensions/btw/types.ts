@@ -137,8 +137,6 @@ export interface BtwConfig {
 	enabled: boolean;
 	defaultLayout: BtwLayoutMode;
 	readonlyTools: string[];
-	focusShortcuts: string[];
-	layoutShortcuts: string[];
 	defaultPromoteAgent: string;
 	autoWorktreeOnOverlap: boolean;
 	keepParentCacheWarm: boolean;

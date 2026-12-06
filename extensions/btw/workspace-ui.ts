@@ -28,8 +28,8 @@ import {
 export interface BtwWorkspaceCallbacks {
 	onSubmit: (text: string) => void;
 	onAbort: () => void;
-	/** Minimize modal to background (`handle.setHidden(true)`), preserving draft, scroll, and live stream. */
-	onMinimize: () => void;
+	/** Close the centered modal cleanly (`done()` / `overlayHandle.hide()`), preserving thread & draft in memory. */
+	onClose: () => void;
 	onLayoutCycle: () => void;
 	onPromote: () => void;
 	onDebatePrompt: () => void;
@@ -208,7 +208,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 	private readonly tui: TUI;
 	private readonly theme: Theme;
-	private readonly config: BtwConfig;
 	private readonly callbacks: BtwWorkspaceCallbacks;
 	private readonly overlayOptions: OverlayOptions;
 	private overlayHandle: OverlayHandle | undefined;
@@ -223,12 +222,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 	private lastTranscriptTotal = 0;
 	private hitRegions: HitRegion[] = [];
 
-	private panelMode: "chat" | "threads" | "search" | "rename" = "chat";
+	private panelMode: "chat" | "threads" | "rename" = "chat";
 	private drawerQuery = "";
 	private drawerAllSessions = false;
 	private drawerSelectedIdx = 0;
 	private drawerResults: BtwSearchResult[] = [];
-	private transcriptSearchQuery = "";
 	private renameTargetId: string | undefined;
 	private renameDraft = "";
 
@@ -242,7 +240,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}) {
 		this.tui = options.tui;
 		this.theme = options.theme;
-		this.config = options.config;
+		void options.config;
 		this.overlayOptions = options.overlayOptions;
 		this.state = options.initialState;
 		this.callbacks = options.callbacks;
@@ -261,7 +259,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		return this.state;
 	}
 
-	getPanelMode(): "chat" | "threads" | "search" | "rename" {
+	getPanelMode(): "chat" | "threads" | "rename" {
 		return this.panelMode;
 	}
 
@@ -379,7 +377,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		if (event.type === "click" && event.button === "left") {
 			const hit = this.hitRegions.find((r) => r.row === event.y && event.x >= r.x0 && event.x < r.x1);
 			if (hit) {
-				const shouldKeepFocus = hit.action !== "hide" && hit.action !== "inject";
+				const shouldKeepFocus = hit.action !== "close" && hit.action !== "inject";
 				this.executeHitAction(hit);
 				return { handled: true, focus: shouldKeepFocus, render: true };
 			}
@@ -394,8 +392,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 	private executeHitAction(hit: HitRegion): void {
 		switch (hit.action) {
-			case "hide":
-				this.callbacks.onMinimize();
+			case "close":
+				this.callbacks.onClose();
 				break;
 			case "layout":
 				this.callbacks.onLayoutCycle();
@@ -446,28 +444,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 	handleInput(data: string): void {
 		if (!data) return;
 
-		// Global toggle shortcut always minimizes immediately (even while streaming in background!)
-		if (this.matchesFocusShortcut(data)) {
-			this.callbacks.onMinimize();
-			return;
-		}
-
-		if (this.matchesLayoutShortcut(data)) {
-			this.callbacks.onLayoutCycle();
-			return;
-		}
-
-		// Quick reintegration shortcuts inside the centered modal
-		if (data === "\x1bi" || data === "\x1b[105;3u") {
-			this.callbacks.onInject();
-			return;
-		}
-		if (data === "\x1by" || data === "\x1b[121;3u") {
-			this.callbacks.onCopy();
-			return;
-		}
-
-		// Layered Escape Dismissal: sub-mode -> abort active stream -> minimize preserving draft & scroll
+		// Sole panel shortcut: Esc backs out of sub-views -> aborts active stream -> closes overlay cleanly
 		if (data === "\x1b" || data === "\x1b[27u") {
 			if (this.panelMode === "rename") {
 				this.panelMode = "threads";
@@ -483,55 +460,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 				this.callbacks.onAbort();
 				return;
 			}
-			this.callbacks.onMinimize();
-			return;
-		}
-
-		// Ctrl+C: abort active stream -> clear composer draft -> minimize cleanly
-		if (data === "\x03") {
-			if (this.state.streaming) {
-				this.callbacks.onAbort();
-				return;
-			}
-			if (this.panelMode !== "chat") {
-				this.panelMode = "chat";
-				this.tui.requestRender();
-				return;
-			}
-			if (this.draft.length > 0) {
-				this.draft = "";
-				this.cursor = 0;
-				this.notifyDraftState();
-				this.tui.requestRender();
-				return;
-			}
-			this.callbacks.onMinimize();
-			return;
-		}
-
-		if (data === "\x14") {
-			if (this.panelMode === "threads") {
-				this.panelMode = "chat";
-				this.tui.requestRender();
-			} else {
-				this.openThreadsDrawer("", false);
-			}
-			return;
-		}
-
-		if (data === "\x06") {
-			if (this.panelMode === "search") {
-				this.panelMode = "chat";
-			} else {
-				this.panelMode = "search";
-				this.transcriptSearchQuery = "";
-			}
-			this.tui.requestRender();
-			return;
-		}
-
-		if (data === "\x0e" && this.panelMode === "chat") {
-			this.callbacks.onNewThread();
+			this.callbacks.onClose();
 			return;
 		}
 
@@ -543,14 +472,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			this.scrollTranscriptBy(Math.max(3, this.lastViewportRows - 2));
 			return;
 		}
-		if (data === "\x1b[1;3A") {
-			this.scrollTranscriptBy(-3);
-			return;
-		}
-		if (data === "\x1b[1;3B") {
-			this.scrollTranscriptBy(3);
-			return;
-		}
 
 		if (this.panelMode === "threads") {
 			this.handleThreadsDrawerInput(data);
@@ -560,28 +481,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 			this.handleRenameInput(data);
 			return;
 		}
-		if (this.panelMode === "search") {
-			this.handleTranscriptSearchInput(data);
-			return;
-		}
 
 		this.handleComposerInput(data);
-	}
-
-	private matchesFocusShortcut(data: string): boolean {
-		if (data === "\x1b/" || data === "\x1b[47;3u") return this.config.focusShortcuts.includes("alt+/");
-		if (data === "\x1b\x02" || data === "\x1b[98;7u") return this.config.focusShortcuts.includes("ctrl+alt+b");
-		if (data === "\x1b\x17" || data === "\x1b[119;7u") return this.config.focusShortcuts.includes("ctrl+alt+w");
-		return false;
-	}
-
-	private matchesLayoutShortcut(data: string): boolean {
-		if (data === "\x1bm" || data === "\x1b[109;3u") return this.config.layoutShortcuts.includes("alt+m");
-		if (data === "\x1bw" || data === "\x1b[119;3u") return this.config.layoutShortcuts.includes("alt+w");
-		if (data === "\x1bM" || data === "\x1b[77;4u" || data === "\x1b[109;4u") {
-			return this.config.layoutShortcuts.includes("alt+shift+m");
-		}
-		return false;
 	}
 
 	private handleThreadsDrawerInput(data: string): void {
@@ -665,23 +566,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 		}
 		if (!data.startsWith("\x1b") && data.charCodeAt(0) >= 32) {
 			this.renameDraft += data;
-			this.tui.requestRender();
-		}
-	}
-
-	private handleTranscriptSearchInput(data: string): void {
-		if (data === "\r" || data === "\n") {
-			this.panelMode = "chat";
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "\x7f" || data === "\b") {
-			this.transcriptSearchQuery = this.transcriptSearchQuery.slice(0, -1);
-			this.tui.requestRender();
-			return;
-		}
-		if (!data.startsWith("\x1b") && data.charCodeAt(0) >= 32) {
-			this.transcriptSearchQuery += data;
 			this.tui.requestRender();
 		}
 	}
@@ -787,26 +671,18 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const t = this.theme;
 		const contentWidth = Math.max(8, innerWidth - 2);
 		const lines: string[] = [];
-		const searchLower = this.transcriptSearchQuery.trim().toLowerCase();
-
-		const styleMatch = (raw: string): string => {
-			if (!searchLower) return raw;
-			const idx = raw.toLowerCase().indexOf(searchLower);
-			if (idx === -1) return raw;
-			return `${raw.slice(0, idx)}${t.fg("warning", raw.slice(idx, idx + searchLower.length))}${raw.slice(idx + searchLower.length)}`;
-		};
 
 		if (this.state.thread.exchanges.length === 0 && !this.state.streaming) {
 			lines.push(t.fg("dim", "Read-only BTW sidechain anchored to parent session."));
 			lines.push(t.fg("dim", "Same-model follow-ups reuse the parent prompt cache prefix."));
-			lines.push(t.fg("dim", "Wheel outside this sheet scrolls the main conversation behind it."));
+			lines.push(t.fg("dim", "Press Esc to close and return to main (draft & thread are preserved)."));
 			lines.push("");
-			lines.push(t.fg("muted", "Return & Handoff:"));
-			lines.push(t.fg("dim", "  Esc / Alt+/                 minimize & return focus to main (keeps draft)"));
-			lines.push(t.fg("dim", "  Alt+I  /btw:inject [scope]  stage reply into main editor & minimize"));
-			lines.push(t.fg("dim", "  Alt+Y                       copy last reply to clipboard"));
-			lines.push(t.fg("dim", "  /btw:promote [agent] [goal] hand off with full tools via pi-subagents"));
-			lines.push(t.fg("dim", "  /btw:debate [m1,m2] <topic> multi-model critique · /btw:sync · /btw:name"));
+			lines.push(t.fg("muted", "Slash Commands:"));
+			lines.push(t.fg("dim", "  /btw:inject [last|summary|all]  stage reply into main editor & close"));
+			lines.push(t.fg("dim", "  /btw:copy [last|summary|all]    copy reply to clipboard"));
+			lines.push(t.fg("dim", "  /btw:promote [agent] [goal]     hand off with full tools via pi-subagents"));
+			lines.push(t.fg("dim", "  /btw:debate [m1,m2] <topic>     multi-model critique"));
+			lines.push(t.fg("dim", "  /btw:list · /btw:search · /btw:name · /btw:sync · /btw:layout · /btw:new"));
 			return lines;
 		}
 
@@ -815,7 +691,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 				const wrapped = wrapMultiline(ex.text, Math.max(6, contentWidth - 2));
 				for (let i = 0; i < wrapped.length; i++) {
 					const prefix = i === 0 ? t.fg("accent", "> ") : "  ";
-					lines.push(`${prefix}${t.fg("text", styleMatch(wrapped[i]!))}`);
+					lines.push(`${prefix}${t.fg("text", wrapped[i]!)}`);
 				}
 				lines.push("");
 				continue;
@@ -823,7 +699,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 			if (ex.role === "system_note") {
 				for (const wl of wrapMultiline(ex.text, contentWidth)) {
-					lines.push(t.fg("dim", styleMatch(wl)));
+					lines.push(t.fg("dim", wl));
 				}
 				lines.push("");
 				continue;
@@ -865,13 +741,13 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 
 			for (const wl of wrapMultiline(ex.text, contentWidth)) {
-				lines.push(t.fg("text", styleMatch(wl)));
+				lines.push(t.fg("text", wl));
 			}
 			lines.push("");
 		}
 
 		if (this.state.streaming) {
-			lines.push(`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming... (Alt+/ background · Esc abort)")}`);
+			lines.push(`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming... (Esc abort)")}`);
 			if (this.state.streamingTools.length > 0) {
 				const sep = renderSep(t);
 				const pills = this.state.streamingTools
@@ -996,12 +872,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 			right = rightParts.join(sep);
 		} else {
-			right = t.fg(
-				"dim",
-				this.state.streaming
-					? "Alt+/ background · Esc abort"
-					: "Alt+/ hide · Alt+I inject · ^F find · Esc back",
-			);
+			right = t.fg("dim", this.state.streaming ? "Esc abort" : "Esc close · /btw:* commands");
 		}
 
 		const left = leftParts.join(sep);
@@ -1009,8 +880,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 			const gap = innerWidth - visibleWidth(left) - visibleWidth(right);
 			return `${left}${" ".repeat(gap)}${right}`;
 		}
-		if (!hasActivity && visibleWidth(left) + 2 + 18 <= innerWidth) {
-			const shortHint = t.fg("dim", "Alt+/ hide · Esc back");
+		if (!hasActivity && visibleWidth(left) + 2 + 9 <= innerWidth) {
+			const shortHint = t.fg("dim", "Esc close");
 			if (visibleWidth(left) + 2 + visibleWidth(shortHint) <= innerWidth) {
 				const gap = innerWidth - visibleWidth(left) - visibleWidth(shortHint);
 				return `${left}${" ".repeat(gap)}${shortHint}`;
@@ -1077,7 +948,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const rightPills1: Array<{ label: string; action: string; color: "muted" | "dim" }> = [
 			{ label: "[Threads]", action: "threads", color: "muted" },
 			{ label: isFull ? "[Center]" : "[Max]", action: "layout", color: "dim" },
-			{ label: "[Hide]", action: "hide", color: "dim" },
+			{ label: "[x]", action: "close", color: "dim" },
 		];
 		const rightText1Plain = rightPills1.map((p) => p.label).join(" ");
 		const leftBudget1 = Math.max(8, innerWidth - rightText1Plain.length - 1);
@@ -1211,42 +1082,37 @@ export class BtwWorkspacePane implements Component, Focusable {
 		out.push(rule(frameColor));
 
 		// Composer input row (with hardware CURSOR_MARKER + fake cursor + 1-col breathing gap before placeholder)
-		if (this.panelMode === "search") {
-			const searchPrompt = `${t.fg("accent", "/")} ${this.transcriptSearchQuery}${this.focused ? CURSOR_MARKER : ""}`;
-			out.push(frameLine(searchPrompt));
+		const promptPrefix = this.state.thread.mode === "promoted" ? t.fg("success", "sub> ") : t.fg("accent", "btw> ");
+		const prefixCols = visibleWidth(promptPrefix);
+		const inputBudget = Math.max(4, innerWidth - prefixCols);
+
+		const beforeCursor = this.draft.slice(0, this.cursor).replace(/\n/g, " ↵ ");
+		const afterCursor = this.draft.slice(this.cursor).replace(/\n/g, " ↵ ");
+
+		let renderedInput: string;
+		if (this.draft.length === 0) {
+			const placeholder =
+				this.state.thread.mode === "promoted"
+					? "Steer promoted subagent..."
+					: "Ask a read-only follow-up (Esc close, /btw:* commands)...";
+			renderedInput = this.focused
+				? `${CURSOR_MARKER}${renderFakeCursor(" ")} ${t.fg("dim", truncateAscii(placeholder, Math.max(1, inputBudget - 2)))}`
+				: t.fg("dim", truncateAscii(placeholder, inputBudget));
 		} else {
-			const promptPrefix = this.state.thread.mode === "promoted" ? t.fg("success", "sub> ") : t.fg("accent", "btw> ");
-			const prefixCols = visibleWidth(promptPrefix);
-			const inputBudget = Math.max(4, innerWidth - prefixCols);
-
-			const beforeCursor = this.draft.slice(0, this.cursor).replace(/\n/g, " ↵ ");
-			const afterCursor = this.draft.slice(this.cursor).replace(/\n/g, " ↵ ");
-
-			let renderedInput: string;
-			if (this.draft.length === 0) {
-				const placeholder =
-					this.state.thread.mode === "promoted"
-						? "Steer promoted subagent..."
-						: "Ask a read-only follow-up (/btw:debate, /btw:promote)...";
-				renderedInput = this.focused
-					? `${CURSOR_MARKER}${renderFakeCursor(" ")} ${t.fg("dim", truncateAscii(placeholder, Math.max(1, inputBudget - 2)))}`
-					: t.fg("dim", truncateAscii(placeholder, inputBudget));
-			} else {
-				const beforeWidth = visibleWidth(beforeCursor);
-				let visibleBefore = beforeCursor;
-				if (beforeWidth >= inputBudget - 2) {
-					visibleBefore = sliceByColumn(beforeCursor, beforeWidth - (inputBudget - 3), inputBudget - 3, true);
-				}
-				const remCols = Math.max(0, inputBudget - visibleWidth(visibleBefore) - (this.focused ? 1 : 0));
-				const cursorChar = afterCursor.length > 0 ? sliceByColumn(afterCursor, 0, 1, true) : " ";
-				const restAfter = afterCursor.length > 0 ? afterCursor.slice(cursorChar.length) : "";
-				const visibleAfter = remCols > 0 ? sliceByColumn(restAfter, 0, remCols, true) : "";
-				renderedInput = this.focused
-					? `${t.fg("text", visibleBefore)}${CURSOR_MARKER}${renderFakeCursor(cursorChar)}${t.fg("text", visibleAfter)}`
-					: `${t.fg("text", visibleBefore)}${t.fg("text", sliceByColumn(afterCursor, 0, Math.max(0, inputBudget - visibleWidth(visibleBefore)), true))}`;
+			const beforeWidth = visibleWidth(beforeCursor);
+			let visibleBefore = beforeCursor;
+			if (beforeWidth >= inputBudget - 2) {
+				visibleBefore = sliceByColumn(beforeCursor, beforeWidth - (inputBudget - 3), inputBudget - 3, true);
 			}
-			out.push(frameLine(`${promptPrefix}${renderedInput}`));
+			const remCols = Math.max(0, inputBudget - visibleWidth(visibleBefore) - (this.focused ? 1 : 0));
+			const cursorChar = afterCursor.length > 0 ? sliceByColumn(afterCursor, 0, 1, true) : " ";
+			const restAfter = afterCursor.length > 0 ? afterCursor.slice(cursorChar.length) : "";
+			const visibleAfter = remCols > 0 ? sliceByColumn(restAfter, 0, remCols, true) : "";
+			renderedInput = this.focused
+				? `${t.fg("text", visibleBefore)}${CURSOR_MARKER}${renderFakeCursor(cursorChar)}${t.fg("text", visibleAfter)}`
+				: `${t.fg("text", visibleBefore)}${t.fg("text", sliceByColumn(afterCursor, 0, Math.max(0, inputBudget - visibleWidth(visibleBefore)), true))}`;
 		}
+		out.push(frameLine(`${promptPrefix}${renderedInput}`));
 
 		// Composer bottom rule
 		out.push(rule(frameColor));

@@ -111,13 +111,6 @@ function resolveModelSpec(ctx: ExtensionContext, spec: string): Model<Api> | und
 	return all.find((m) => m.id.toLowerCase().includes(lower) || `${m.provider}/${m.id}`.toLowerCase().includes(lower));
 }
 
-function isFocusShortcutSequence(data: string, shortcuts: readonly string[]): boolean {
-	if (data === "\x1b/" || data === "\x1b[47;3u") return shortcuts.includes("alt+/");
-	if (data === "\x1b\x02" || data === "\x1b[98;7u") return shortcuts.includes("ctrl+alt+b");
-	if (data === "\x1b\x17" || data === "\x1b[119;7u") return shortcuts.includes("ctrl+alt+w");
-	return false;
-}
-
 export default function btwExtension(pi: ExtensionAPI): void {
 	let activeCtx: ExtensionContext | undefined;
 	let config: BtwConfig = loadBtwConfig(process.cwd(), false);
@@ -134,10 +127,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	let activeTui: TUI | undefined;
 	let paneOverlayOptions: OverlayOptions | undefined;
 	let closeOverlayDone: (() => void) | undefined;
+	let savedDraft = "";
 	let layoutMode: BtwLayoutMode = config.defaultLayout;
 	let statusMessage: string | undefined;
 	let statusTimer: ReturnType<typeof setTimeout> | undefined;
-	let unsubTerminalInput: (() => void) | undefined;
 	let isDebating = false;
 	let debateStreamingText = "";
 	const unreadThreadIds = new Set<string>();
@@ -158,7 +151,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				(activeRuntime?.thread.id === rec.id && activeRuntime.isStreaming()) ||
 				(isDebating && activeThread?.id === rec.id);
 			const isUnread = !visible && unreadThreadIds.has(rec.id);
-			const hasDraft = !visible && activeThread?.id === rec.id && Boolean(activePane?.hasDraft());
+			const hasDraft = !visible && activeThread?.id === rec.id && savedDraft.trim().length > 0;
 			threads.push({
 				threadId: rec.id,
 				...(rec.title ? { title: rec.title } : {}),
@@ -176,7 +169,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		return {
 			version: 1,
 			sessionId,
-			...(!visible && activePane ? { minimized: true } : {}),
+			...(!visible && (savedDraft.trim().length > 0 || unreadThreadIds.size > 0) ? { minimized: true } : {}),
 			threads,
 		};
 	};
@@ -260,19 +253,16 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	};
 
 	/**
-	 * Minimize the centered modal to background (`handle.setHidden(true)`), deterministically
-	 * clearing `overlayFocusRestore` and returning keyboard focus to the main editor while
-	 * preserving the thread, composer draft, scroll position, and any live LLM stream.
+	 * Truly close the centered overlay (`done()` -> `overlayHandle.hide()`), removing it from
+	 * Pi's `overlayStack` so keyboard focus, mouse scrollbars, text selection, and `switchTuiMode`
+	 * return 100% natively to the main session while preserving the active thread & unsent draft.
 	 */
-	const minimizePane = (): void => {
-		const handle = activePane?.getHandle();
-		if (handle && !handle.isHidden()) {
-			handle.setHidden(true);
+	const closePane = (clearDraft = false): void => {
+		if (clearDraft) {
+			savedDraft = "";
+		} else if (activePane) {
+			savedDraft = activePane.getDraft();
 		}
-		emitLedgerChanged(activeCtx);
-	};
-
-	const closePane = (): void => {
 		if (closeOverlayDone) {
 			const done = closeOverlayDone;
 			closeOverlayDone = undefined;
@@ -672,8 +662,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const existing = ctx.ui.getEditorText().trim();
 		const nextText = existing ? `${existing}\n\n${formatted}` : formatted;
 		ctx.ui.setEditorText(nextText);
-		// Minimize the centered modal so the main editor is immediately unobstructed & focused!
-		minimizePane();
+		// Close the centered modal cleanly so the main editor is immediately unobstructed & focused
+		closePane();
 		ctx.ui.notify(`Injected BTW (${scope}) into main editor.`, "info");
 	};
 
@@ -773,8 +763,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 								setTransientStatus("BTW stream aborted.", 3_000);
 							}
 						},
-						onMinimize: () => {
-							minimizePane();
+						onClose: () => {
+							closePane();
 						},
 						onLayoutCycle: () => cycleLayout(),
 						onPromote: () => {
@@ -800,6 +790,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 						},
 						onNewThread: () => {
 							if (!activeCtx) return;
+							savedDraft = "";
 							ensureThread(activeCtx, true);
 							setTransientStatus("Started new BTW fork.", 2_500);
 						},
@@ -808,6 +799,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 							if (!loaded) return;
 							disposeRuntime();
 							activeThread = loaded;
+							savedDraft = "";
 							unreadThreadIds.delete(loaded.id);
 							setTransientStatus(`Resumed ${loaded.title ?? loaded.id}`, 3_000);
 							emitLedgerChanged(activeCtx);
@@ -828,6 +820,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 								if (deletingActive && activeCtx) {
 									disposeRuntime();
 									activeThread = undefined;
+									savedDraft = "";
 									ensureThread(activeCtx, true);
 								}
 								emitLedgerChanged(activeCtx);
@@ -836,6 +829,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 							}
 						},
 						onDraftChange: () => {
+							savedDraft = activePane?.getDraft() ?? "";
 							emitLedgerChanged(activeCtx);
 						},
 						searchThreads: (query, allSessions) =>
@@ -847,6 +841,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				});
 
 				activePane = pane;
+				if (savedDraft) {
+					pane.setDraft(savedDraft);
+				}
 				if (options.openDrawer) {
 					pane.openThreadsDrawer(options.drawerQuery ?? "", Boolean(options.drawerAll));
 				}
@@ -935,6 +932,96 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				});
 				return;
 			}
+			case "/btw:resume": {
+				if (!args) {
+					await openOrFocusPane(ctx, { focus: true, openDrawer: true });
+					return;
+				}
+				const found = store.findThread(args, ctx.sessionManager.getSessionId());
+				if (!found) {
+					setTransientStatus(`BTW thread not found: ${args}`, 3_500);
+					return;
+				}
+				disposeRuntime();
+				activeThread = found;
+				savedDraft = "";
+				unreadThreadIds.delete(found.id);
+				setTransientStatus(`Resumed ${found.title ?? found.id}`, 3_000);
+				emitLedgerChanged(ctx);
+				refreshPane();
+				return;
+			}
+			case "/btw:delete": {
+				const target = args ? store.findThread(args, ctx.sessionManager.getSessionId()) : activeThread;
+				if (!target) {
+					setTransientStatus("No matching BTW thread to delete.", 3_500);
+					return;
+				}
+				const wasActive = activeThread?.id === target.id;
+				unreadThreadIds.delete(target.id);
+				store.deleteThread(target.id);
+				if (wasActive) {
+					disposeRuntime();
+					activeThread = undefined;
+					closePane(true);
+				} else {
+					emitLedgerChanged(ctx);
+					setTransientStatus(`Deleted ${target.title ?? target.id}`, 3_000);
+					refreshPane();
+				}
+				return;
+			}
+			case "/btw:model": {
+				const thread = ensureThread(ctx);
+				if (!args || args === "reset") {
+					thread.modelOverride = undefined;
+					disposeRuntime();
+					store.persistThread(thread);
+					setTransientStatus("BTW model reset to parent model.", 3_500);
+					refreshPane();
+					return;
+				}
+				const model = resolveModelSpec(ctx, args);
+				if (!model) {
+					setTransientStatus(`Model not found: ${args}`, 3_500);
+					return;
+				}
+				thread.modelOverride = { provider: model.provider, id: model.id, api: model.api };
+				disposeRuntime();
+				store.persistThread(thread);
+				const same = sameModelIdentity(thread.anchor.parentModel, model);
+				setTransientStatus(
+					same ? `BTW model -> ${model.provider}/${model.id} (cache warm)` : `BTW model -> ${model.provider}/${model.id} (cross-model cold cache)`,
+					4_000,
+				);
+				refreshPane();
+				return;
+			}
+			case "/btw:thinking": {
+				const thread = ensureThread(ctx);
+				const val = args.toLowerCase();
+				if (!val || val === "reset") {
+					thread.thinkingOverride = undefined;
+					disposeRuntime();
+					store.persistThread(thread);
+					setTransientStatus("BTW thinking reset to parent setting.", 3_000);
+					refreshPane();
+					return;
+				}
+				if (!VALID_THINKING_LEVELS.has(val as ThinkingLevel)) {
+					setTransientStatus("Thinking must be: off|minimal|low|medium|high|xhigh|max|reset", 4_000);
+					return;
+				}
+				thread.thinkingOverride = val as ThinkingLevel;
+				activeRuntime?.setThinkingLevel(thread.thinkingOverride);
+				store.persistThread(thread);
+				setTransientStatus(`BTW thinking -> ${val}`, 3_000);
+				refreshPane();
+				return;
+			}
+			case "/btw:close":
+				closePane();
+				return;
 			default:
 				setTransientStatus(`Unknown inline command: ${cmd}`, 3_500);
 		}
@@ -1090,7 +1177,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			if (wasActive) {
 				disposeRuntime();
 				activeThread = undefined;
-				closePane();
+				closePane(true);
 			}
 			emitLedgerChanged(ctx);
 			ctx.ui.notify(`Deleted BTW thread ${target.title ?? target.id}.`, "info");
@@ -1208,6 +1295,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerCommand("btw:close", {
+		description: "Close the BTW modal and return focus cleanly to the main conversation (preserves thread & draft).",
+		handler: async () => {
+			closePane();
+		},
+	});
+
 	pi.registerCommand("btw:layout", {
 		description: "Switch BTW sheet layout. Usage: /btw:layout [center|full]",
 		handler: async (args, ctx) => {
@@ -1296,32 +1390,6 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	// --- Parent Lifecycle Hooks ---
 
-	const bindTerminalShortcut = (ctx: ExtensionContext): void => {
-		unsubTerminalInput?.();
-		unsubTerminalInput = undefined;
-		if (ctx.mode !== "tui" || !ctx.hasUI) return;
-		unsubTerminalInput = ctx.ui.onTerminalInput((data) => {
-			if (!isFocusShortcutSequence(data, config.focusShortcuts)) return undefined;
-			if (!activePane) {
-				if (activeCtx) void openOrFocusPane(activeCtx, { focus: true });
-				return { consume: true };
-			}
-			const handle = activePane.getHandle();
-			if (!handle) return undefined;
-			if (handle.isHidden()) {
-				if (activeThread) unreadThreadIds.delete(activeThread.id);
-				handle.setHidden(false);
-				handle.focus();
-				emitLedgerChanged(activeCtx);
-			} else {
-				// Honest modal toggle: always minimize to background instead of leaving an unfocused floating overlay
-				minimizePane();
-			}
-			refreshPane();
-			return { consume: true };
-		});
-	};
-
 	pi.on("session_start", (_event, ctx) => {
 		activeCtx = ctx;
 		config = loadBtwConfig(ctx.cwd, ctx.isProjectTrusted());
@@ -1333,9 +1401,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		overlapTracker.reset();
 		parentPrefixSnapshot = undefined;
 		unreadThreadIds.clear();
+		savedDraft = "";
 		disposeRuntime();
 		activeThread = undefined;
-		bindTerminalShortcut(ctx);
 		pi.events.emit(BTW_LEDGER_READY_EVENT, { version: 1, sessionId: ctx.sessionManager.getSessionId() });
 		emitLedgerChanged(ctx);
 	});
@@ -1401,10 +1469,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		activeDebateAbort?.abort();
 		activeDebateAbort = undefined;
 		disposeRuntime();
-		closePane();
+		closePane(true);
 		unreadThreadIds.clear();
-		unsubTerminalInput?.();
-		unsubTerminalInput = undefined;
 		unsubRpcLifecycle();
 		unsubLedgerReq();
 		unsubBtwOpen();

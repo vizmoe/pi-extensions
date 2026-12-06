@@ -47,8 +47,8 @@ function loadDarkTheme(): Theme {
 
 const DARK_THEME = loadDarkTheme();
 
-describe("BtwWorkspacePane centered modal sheet rendering & interaction", () => {
-	it("renders Clear-and-Center rounded chrome, zero overflow, zero bold SGR, pure ASCII truncation, and capturing modal options", () => {
+describe("BtwWorkspacePane centered modal sheet rendering & Esc-only shortcuts", () => {
+	it("renders Clear-and-Center rounded chrome, zero overflow, zero bold SGR, pure ASCII truncation, and Esc-only close", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-btw-ui-"));
 		try {
 			const store = new BtwThreadStore({ rootDir: dir });
@@ -110,7 +110,7 @@ describe("BtwWorkspacePane centered modal sheet rendering & interaction", () => 
 				callbacks: {
 					onSubmit: (t) => eventsFired.push(`submit:${t}`),
 					onAbort: () => eventsFired.push("abort"),
-					onMinimize: () => eventsFired.push("minimize"),
+					onClose: () => eventsFired.push("close"),
 					onLayoutCycle: () => eventsFired.push("layout"),
 					onPromote: () => eventsFired.push("promote"),
 					onDebatePrompt: () => eventsFired.push("debate"),
@@ -137,7 +137,7 @@ describe("BtwWorkspacePane centered modal sheet rendering & interaction", () => 
 			assert.ok(narrowGeo.width >= 60 && narrowGeo.width <= 76);
 			assert.ok(narrowGeo.height >= 12 && narrowGeo.height <= 16);
 
-			// Capturing modal options (nonCapturing must NOT be set!)
+			// Capturing modal options (nonCapturing must NOT be set)
 			applyOverlayLayoutOptions(overlayOptions, "center", 160, 30);
 			assert.equal(overlayOptions.anchor, "center");
 			assert.equal(overlayOptions.width, 118);
@@ -177,12 +177,13 @@ describe("BtwWorkspacePane centered modal sheet rendering & interaction", () => 
 				}
 			}
 
-			// Shared Design Tokens & Progressive Disclosure: zero ASCII `|`, zero `$0.0000` on idle footer
+			// Shared Design Tokens & Progressive Disclosure: zero ASCII `|`, zero `$0.0000`, Esc-only hint
 			pane.setState({ ...pane.getState(), layoutMode: "center" });
 			const idleLines = pane.render(100);
 			const footerPlain = stripVTControlCharacters(idleLines[idleLines.length - 2] ?? "");
 			assert.equal(footerPlain.includes("|"), false, "BTW footer must use · separators instead of ASCII |");
 			assert.equal(footerPlain.includes("$0.0000"), false, "Idle BTW footer must hide $0.0000 noise");
+			assert.match(footerPlain, /Esc close/);
 
 			// Non-zero localUsage includes cacheWrite and uses compact format + adaptive cost
 			thread.localUsage = { input: 1_500, output: 300, cacheRead: 12_000, cacheWrite: 200, cost: 0.045, turns: 3 };
@@ -192,32 +193,31 @@ describe("BtwWorkspacePane centered modal sheet rendering & interaction", () => 
 			assert.match(activeFooterPlain, /3t/);
 			assert.match(activeFooterPlain, /\$0\.045/);
 
-			// Layered Escape Dismissal: search -> chat, streaming -> abort, idle -> minimize (draft preserved!)
+			// Removed excess shortcuts must NOT fire actions (handled via slash commands instead)
 			pane.focused = true;
 			pane.handleInput("keep draft");
 			assert.equal(pane.hasDraft(), true);
-			pane.handleInput("\x06"); // Ctrl+F opens transcript search
-			assert.equal(pane.getPanelMode(), "search");
-			pane.handleInput("\x1b"); // Esc closes search, does NOT minimize
+			for (const ignored of ["\x1b/", "\x1bm", "\x1bw", "\x1bi", "\x1by", "\x06", "\x14", "\x0e"]) {
+				pane.handleInput(ignored);
+			}
+			assert.deepEqual(eventsFired, [], "Excess Alt/Ctrl shortcuts must not fire panel actions");
 			assert.equal(pane.getPanelMode(), "chat");
-			assert.equal(eventsFired.length, 0);
+
+			// Layered Esc: threads drawer -> chat -> abort active stream -> close cleanly (draft preserved)
+			pane.openThreadsDrawer("", false);
+			assert.equal(pane.getPanelMode(), "threads");
+			pane.handleInput("\x1b");
+			assert.equal(pane.getPanelMode(), "chat");
+			assert.deepEqual(eventsFired, []);
 
 			pane.setState({ ...pane.getState(), streaming: true });
-			pane.handleInput("\x1b"); // Esc while streaming aborts instead of minimizing
+			pane.handleInput("\x1b");
 			assert.deepEqual(eventsFired, ["abort"]);
-			pane.handleInput("\x1b/"); // Alt+/ minimizes even while streaming in background
-			assert.deepEqual(eventsFired, ["abort", "minimize"]);
 
 			pane.setState({ ...pane.getState(), streaming: false });
-			pane.handleInput("\x1b"); // Esc when idle minimizes while preserving draft
-			assert.deepEqual(eventsFired, ["abort", "minimize", "minimize"]);
+			pane.handleInput("\x1b");
+			assert.deepEqual(eventsFired, ["abort", "close"]);
 			assert.equal(pane.getDraft(), "keep draft");
-
-			// Alt+I triggers inject, Alt+Y triggers copy, Alt+M cycles center/full
-			pane.handleInput("\x1bi");
-			pane.handleInput("\x1by");
-			pane.handleInput("\x1bm");
-			assert.deepEqual(eventsFired.slice(-3), ["inject", "copy", "layout"]);
 
 			// Enter submits draft cleanly
 			pane.handleInput("\r");
@@ -258,8 +258,8 @@ describe("BtwWorkspacePane centered modal sheet rendering & interaction", () => 
 	});
 });
 
-describe("btwExtension centered modal lifecycle, deterministic focus return, and statusline re-entry", () => {
-	it("minimizes via setHidden(true) on Alt+/ and /btw:inject, preserves draft, copies via OSC 52, and reopens on statusline BTW click", async () => {
+describe("btwExtension centered modal Esc-close, slash-command workflow, and statusline re-entry", () => {
+	it("registers zero global key listeners, closes cleanly on Esc preserving draft, reopens via /btw or statusline click, and runs slash commands", async () => {
 		const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
 		const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
 		const busMap = new Map<string, Set<(data: unknown) => void>>();
@@ -330,6 +330,7 @@ describe("btwExtension centered modal lifecycle, deterministic focus return, and
 			"btw:refork",
 			"btw:inject",
 			"btw:copy",
+			"btw:close",
 			"btw:model",
 			"btw:thinking",
 			"btw:layout",
@@ -337,37 +338,15 @@ describe("btwExtension centered modal lifecycle, deterministic focus return, and
 			assert.ok(commands.has(expected), `Missing command /${expected}`);
 		}
 
+		let overlayOpen = false;
 		let overlayFocused = false;
-		let overlayHidden = false;
 		let mountedPane: BtwWorkspacePane | undefined;
 		let mountedFooter: { render(w: number): string[]; handleMouse?(e: unknown): unknown; dispose?(): void } | undefined;
 		let editorText = "existing main prompt";
 		const terminalWrites: string[] = [];
 		const notifications: string[] = [];
-		let terminalInputListener: ((data: string) => { consume?: boolean } | undefined) | undefined;
+		let terminalInputRegistrations = 0;
 		let lastOverlayOpts: OverlayOptions | undefined;
-
-		// Faithfully mirror Pi TuiBase setHidden(true) clearing focus back to main editor
-		const fakeHandle: OverlayHandle = {
-			hide: () => {
-				overlayHidden = true;
-				overlayFocused = false;
-			},
-			setHidden: (h) => {
-				overlayHidden = h;
-				if (h) overlayFocused = false;
-				else overlayFocused = true;
-			},
-			isHidden: () => overlayHidden,
-			focus: () => {
-				if (!overlayHidden) overlayFocused = true;
-			},
-			unfocus: () => {
-				overlayFocused = false;
-			},
-			isFocused: () => overlayFocused,
-			getBounds: () => ({ row: 3, col: 22, width: 116, height: 22 }),
-		};
 
 		const fakeTui = {
 			mode: "fullscreen",
@@ -404,11 +383,9 @@ describe("btwExtension centered modal lifecycle, deterministic focus return, and
 			},
 			ui: {
 				notify: (msg: string) => notifications.push(msg),
-				onTerminalInput: (fn: (data: string) => { consume?: boolean } | undefined) => {
-					terminalInputListener = fn;
-					return () => {
-						terminalInputListener = undefined;
-					};
+				onTerminalInput: () => {
+					terminalInputRegistrations += 1;
+					return () => {};
 				},
 				getEditorText: () => editorText,
 				setEditorText: (v: string) => {
@@ -427,66 +404,86 @@ describe("btwExtension centered modal lifecycle, deterministic focus return, and
 					opts?: { overlayOptions?: OverlayOptions; onHandle?: (h: OverlayHandle) => void },
 				) => {
 					lastOverlayOpts = opts?.overlayOptions;
-					mountedPane = factory(fakeTui, DARK_THEME, {}, () => {});
-					opts?.onHandle?.(fakeHandle);
+					overlayOpen = true;
+					const done = () => {
+						overlayOpen = false;
+						overlayFocused = false;
+					};
+					mountedPane = factory(fakeTui, DARK_THEME, {}, done);
+					const handle: OverlayHandle = {
+						hide: done,
+						setHidden: (h) => {
+							overlayOpen = !h;
+							overlayFocused = !h;
+						},
+						isHidden: () => !overlayOpen,
+						focus: () => {
+							if (overlayOpen) overlayFocused = true;
+						},
+						unfocus: () => {
+							overlayFocused = false;
+						},
+						isFocused: () => overlayFocused,
+						getBounds: () => ({ row: 2, col: 21, width: 118, height: 20 }),
+					};
+					opts?.onHandle?.(handle);
 					return new Promise<void>(() => {});
 				},
 			},
 		};
 
-		// Start session + open centered modal via /side
+		// Start session: must register ZERO global onTerminalInput shortcuts
 		for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+		assert.equal(terminalInputRegistrations, 0, "btwExtension must not bind global keyboard shortcuts");
+
+		// Open centered modal via /side
 		await commands.get("side")!.handler("", fakeCtx);
-		assert.equal(overlayHidden, false);
+		assert.equal(overlayOpen, true);
 		assert.equal(overlayFocused, true);
 		assert.equal(lastOverlayOpts?.anchor, "center");
 		assert.equal(lastOverlayOpts?.nonCapturing, undefined);
 		assert.ok(mountedPane);
 		assert.ok(mountedFooter);
 
-		// Type draft in BTW, then press Alt+/ -> minimizes via setHidden(true) & returns focus cleanly to main!
+		// Type draft in BTW, then press Esc -> closes overlay completely (`done()`) while preserving draft!
 		mountedPane.focused = true;
 		mountedPane.handleInput("unsent side question");
-		assert.ok(terminalInputListener);
-		const toggleHide = terminalInputListener("\x1b/");
-		assert.equal(toggleHide?.consume, true);
-		assert.equal(overlayHidden, true, "Alt+/ must minimize the centered modal via setHidden(true)");
-		assert.equal(overlayFocused, false, "Minimizing must deterministically return focus to main editor");
-		assert.equal(mountedPane.getDraft(), "unsent side question", "Draft must survive minimization");
+		mountedPane.handleInput("\x1b");
+		assert.equal(overlayOpen, false, "Esc must close overlay completely so focus returns natively to main");
+		assert.equal(overlayFocused, false);
 
-		// While minimized with an unsent draft, pi-statusline renders full 160-col footer with ambient `btw draft` pill!
+		// While closed with an unsent draft, pi-statusline shows ambient `btw draft` pill on Row 2
 		const footerLines = mountedFooter.render(160);
 		const footerText = footerLines.map((l) => stripVTControlCharacters(l)).join("\n");
-		assert.match(footerText, /btw draft/, "Statusline must surface ambient `btw draft` re-entry pill while minimized");
-		assert.ok(footerLines.every((l) => visibleWidth(l) <= 160));
+		assert.match(footerText, /btw draft/, "Statusline must surface ambient `btw draft` re-entry pill");
 
-		// Emitting BTW_OPEN_EVENT (as statusline click does) restores modal & preserves draft!
+		// Clicking statusline BTW pill (BTW_OPEN_EVENT) or running /btw restores modal with exact draft!
 		events.emit(BTW_OPEN_EVENT, { version: 1 });
-		assert.equal(overlayHidden, false, "Statusline BTW click must restore centered modal");
+		assert.equal(overlayOpen, true);
 		assert.equal(overlayFocused, true);
 		assert.equal(mountedPane.getDraft(), "unsent side question");
 
-		// While BTW modal is visible, cache_warming_decision keeps parent prompt cache warm
+		// While BTW modal is open, cache_warming_decision keeps parent prompt cache warm
 		const warmRes = (hooks.get("cache_warming_decision") ?? [])[0]?.({ action: "stop" }, fakeCtx) as { action?: string } | undefined;
 		assert.equal(warmRes?.action, "warm");
 
-		// Seed an assistant exchange and test selective reintegration: /btw:copy + /btw:inject auto-minimizes!
+		// Selective reintegration via slash commands: /btw:copy + /btw:inject auto-closes cleanly!
 		mountedPane.getState().thread.exchanges.push({
 			id: "a-copy",
 			timestamp: Date.now(),
 			role: "assistant",
-			text: "Key finding: use setHidden(true) for clean focus return.",
+			text: "Key finding: Esc closes overlay cleanly while preserving draft.",
 		});
 		await commands.get("btw:copy")!.handler("last", fakeCtx);
 		assert.ok(terminalWrites.some((w) => w.startsWith("\x1b]52;c;")), "Copy must emit OSC 52 clipboard sequence");
 
 		await commands.get("btw:inject")!.handler("last", fakeCtx);
-		assert.equal(overlayHidden, true, "Inject must auto-minimize the modal so main editor is unobstructed");
+		assert.equal(overlayOpen, false, "Inject must close the modal cleanly so main editor is unobstructed");
 		assert.equal(overlayFocused, false);
 		assert.ok(editorText.includes("existing main prompt"), "Inject must preserve existing main editor text");
-		assert.ok(editorText.includes("Key finding: use setHidden(true)"), "Inject must append BTW finding");
+		assert.ok(editorText.includes("Key finding: Esc closes overlay cleanly"), "Inject must append BTW finding");
 
-		// Naming & promoting hands off to pi-subagents over EventBus RPC
+		// Naming & promoting via slash commands hands off to pi-subagents over EventBus RPC
 		await commands.get("btw:name")!.handler("investigate-bug", fakeCtx);
 		await commands.get("btw:promote")!.handler("--worktree Fix the auth check", fakeCtx);
 		await new Promise((r) => setTimeout(r, 25));

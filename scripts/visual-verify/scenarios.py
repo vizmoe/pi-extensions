@@ -1287,7 +1287,7 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
                     and "·" in modal_footer
                 )
 
-            # 2) Type draft in BTW, press Esc to minimize, then type directly into main editor (proves deterministic focus return!)
+            # 2) Type draft in BTW, press Esc to close overlay completely, then type directly into main editor
             send_and_drain("keep-my-draft", 0.4)
             send_and_drain("\x1b", 0.6)
             send_and_drain("hello-main", 0.6)
@@ -1299,18 +1299,18 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
                 and "hello-main" in after_min_all
                 and "keep-my-draft" not in after_min_all
             )
-            # Ambient `btw draft` re-entry badge visible on statusline Row 2 while minimized
+            # Ambient `btw draft` re-entry badge visible on statusline Row 2 while closed with draft
             captured["ambient_badge_ok"] = "btw draft" in "\n".join(after_min_texts[-4:])
 
-            # 3) Press Alt+/ to summon modal back and confirm draft survived intact
-            send_and_drain("\x1b/", 0.7)
+            # 3) Clear main draft and reopen via `/btw` slash command; confirm `keep-my-draft` survived intact
+            send_and_drain("\x15", 0.2)
+            send_and_drain("/btw\r", 1.0)
             captured["r3"] = screen.slice_rows(0, screen.rows)
             reopen_texts = [screen.row_text(r) for r in range(screen.rows)]
             captured["draft_restored_ok"] = any("keep-my-draft" in t for t in reopen_texts) and any("╭" in t for t in reopen_texts)
 
-            # 4) Clean teardown: minimize modal + clear main editor text so Pi exits cleanly with code 0
+            # 4) Clean teardown: Esc closes overlay so Pi exits cleanly with code 0
             send_and_drain("\x1b", 0.3)
-            send_and_drain("\x15", 0.2)
 
         screen, rc = run_pi_pty_session(
             str(ctx.repo_root),
@@ -1345,32 +1345,32 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
             },
             {
                 "id": "btw_focus_return",
-                "label": "Esc minimizes & returns focus to main editor",
+                "label": "Esc closes & returns focus to main editor",
                 "ok": bool(captured["focus_return_ok"]),
-                "detail": "`hello-main` landed 100% in main editor after Esc with modal minimized" if captured["focus_return_ok"] else "Focus failed to return cleanly to main editor after Esc",
+                "detail": "`hello-main` landed 100% in main editor after Esc closed modal" if captured["focus_return_ok"] else "Focus failed to return cleanly to main editor after Esc",
             },
             {
                 "id": "btw_ambient_badge",
                 "label": "Ambient `btw draft` statusline badge",
                 "ok": bool(captured["ambient_badge_ok"]),
-                "detail": "Row 2 shows clickable `btw draft` re-entry pill while minimized" if captured["ambient_badge_ok"] else "Missing `btw draft` badge on statusline while minimized",
+                "detail": "Row 2 shows clickable `btw draft` re-entry pill while closed" if captured["ambient_badge_ok"] else "Missing `btw draft` badge on statusline while closed",
             },
             {
                 "id": "btw_draft_preserved",
-                "label": "Alt+/ reopens modal with draft preserved",
+                "label": "/btw reopens modal with draft preserved",
                 "ok": bool(captured["draft_restored_ok"]),
-                "detail": "Preserved `keep-my-draft` restored inside centered modal on Alt+/" if captured["draft_restored_ok"] else "Modal failed to reopen or lost composer draft",
+                "detail": "Preserved `keep-my-draft` restored inside centered modal on /btw" if captured["draft_restored_ok"] else "Modal failed to reopen or lost composer draft",
             },
         ])
 
         ctx.render_png(
             "s14_btw_centered_modal.png",
-            title="S14 · pi-btw Centered Modal Sheet, Focus Return & Ambient Statusline Re-Entry",
-            subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Clear-and-Center rounded frame · Esc minimize + focus return · Alt+/ restore draft",
+            title="S14 · pi-btw Centered Modal Sheet (Esc Close & /btw Slash Workflow)",
+            subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Clear-and-Center rounded frame · Esc close + focus return · /btw restores draft",
             sections=[
-                {"label": "1) /btw centered modal open (╭─╮ rounded frame, margins for Pass-Through Scroll, intact statusline below)", "rows": captured["r1"]},
-                {"label": "2) After typing `keep-my-draft` -> Esc minimize -> typing `hello-main` (100% in main editor + `btw draft` badge on Row 2)", "rows": captured["r2"]},
-                {"label": "3) Alt+/ reopens centered modal with `keep-my-draft` intact inside btw>", "rows": captured["r3"]},
+                {"label": "1) /btw centered modal open (╭─╮ rounded frame, Esc-only close, slash-command workflow)", "rows": captured["r1"]},
+                {"label": "2) After typing `keep-my-draft` -> Esc close -> typing `hello-main` (100% in main editor + `btw draft` badge on Row 2)", "rows": captured["r2"]},
+                {"label": "3) /btw reopens centered modal with `keep-my-draft` intact inside btw>", "rows": captured["r3"]},
             ],
         )
         return {

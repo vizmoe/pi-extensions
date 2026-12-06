@@ -9,8 +9,6 @@ export const DEFAULT_BTW_CONFIG: BtwConfig = {
 	enabled: true,
 	defaultLayout: "center",
 	readonlyTools: [...DEFAULT_READONLY_TOOLS],
-	focusShortcuts: ["alt+/", "ctrl+alt+b", "ctrl+alt+w"],
-	layoutShortcuts: ["alt+m", "alt+w", "alt+shift+m"],
 	defaultPromoteAgent: "worker",
 	autoWorktreeOnOverlap: true,
 	keepParentCacheWarm: true,
@@ -61,22 +59,11 @@ function parseStringList(raw: unknown): string[] | undefined {
 	return list.length > 0 ? [...new Set(list)] : undefined;
 }
 
-function parseShortcutEnv(raw: string | undefined): string[] | undefined {
-	if (!raw?.trim()) return undefined;
-	const parts = raw
-		.split(",")
-		.map((s) => s.trim().toLowerCase())
-		.filter((s) => s.length > 0);
-	return parts.length > 0 ? parts : undefined;
-}
-
 function applyRawConfig(base: BtwConfig, raw: Record<string, unknown> | undefined): BtwConfig {
 	if (!raw) return base;
 	const next: BtwConfig = {
 		...base,
 		readonlyTools: [...base.readonlyTools],
-		focusShortcuts: [...base.focusShortcuts],
-		layoutShortcuts: [...base.layoutShortcuts],
 		debateDefaultModels: [...base.debateDefaultModels],
 	};
 
@@ -85,10 +72,6 @@ function applyRawConfig(base: BtwConfig, raw: Record<string, unknown> | undefine
 	if (layout) next.defaultLayout = layout;
 	const readonlyTools = parseStringList(raw.readonlyTools);
 	if (readonlyTools) next.readonlyTools = readonlyTools;
-	const focusShortcuts = parseStringList(raw.focusShortcuts);
-	if (focusShortcuts) next.focusShortcuts = focusShortcuts.map((s) => s.toLowerCase());
-	const layoutShortcuts = parseStringList(raw.layoutShortcuts);
-	if (layoutShortcuts) next.layoutShortcuts = layoutShortcuts.map((s) => s.toLowerCase());
 	if (typeof raw.defaultPromoteAgent === "string" && raw.defaultPromoteAgent.trim().length > 0) {
 		next.defaultPromoteAgent = raw.defaultPromoteAgent.trim();
 	}
@@ -121,8 +104,6 @@ export function loadBtwConfig(cwd: string, projectTrusted: boolean, agentDir = r
 	let cfg: BtwConfig = {
 		...DEFAULT_BTW_CONFIG,
 		readonlyTools: [...DEFAULT_BTW_CONFIG.readonlyTools],
-		focusShortcuts: [...DEFAULT_BTW_CONFIG.focusShortcuts],
-		layoutShortcuts: [...DEFAULT_BTW_CONFIG.layoutShortcuts],
 		debateDefaultModels: [...DEFAULT_BTW_CONFIG.debateDefaultModels],
 	};
 
@@ -136,9 +117,6 @@ export function loadBtwConfig(cwd: string, projectTrusted: boolean, agentDir = r
 		const projectSettings = readJsonFile(join(cwd, ".pi", "settings.json"));
 		cfg = applyRawConfig(cfg, asRecord(projectSettings?.btw));
 	}
-
-	const envFocus = parseShortcutEnv(process.env.PI_BTW_FOCUS_KEYS);
-	if (envFocus) cfg.focusShortcuts = envFocus;
 
 	const envRetention = process.env.PI_CACHE_RETENTION?.trim().toLowerCase();
 	if (envRetention === "long") {
