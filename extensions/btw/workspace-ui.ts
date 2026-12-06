@@ -12,7 +12,6 @@ import {
 	type TuiMouseEventResult,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import type { BtwViewportPayload } from "../shared/btw-protocol.ts";
 import { formatCompactNumber, formatCost, formatModelName, totalUsageTokens } from "../shared/format.ts";
 import { cacheHitRatioTone, costTone, ICONS, iconGap, paintTone, renderSep } from "../shared/icons.ts";
 import type { ParentCacheWarmthStatus } from "./session-runtime.ts";
@@ -29,18 +28,19 @@ import {
 export interface BtwWorkspaceCallbacks {
 	onSubmit: (text: string) => void;
 	onAbort: () => void;
-	onClose: () => void;
-	onFocusToggle: () => void;
+	/** Minimize modal to background (`handle.setHidden(true)`), preserving draft, scroll, and live stream. */
+	onMinimize: () => void;
 	onLayoutCycle: () => void;
 	onPromote: () => void;
 	onDebatePrompt: () => void;
 	onSyncDrift: () => void;
 	onInject: () => void;
+	onCopy: () => void;
 	onNewThread: () => void;
 	onSelectThread: (threadId: string) => void;
 	onRenameThread: (threadId: string, newTitle: string) => void;
 	onDeleteThread: (threadId: string) => void;
-	onViewportChange?: (viewport: BtwViewportPayload) => void;
+	onDraftChange?: (hasDraft: boolean) => void;
 	searchThreads: (query: string, allSessions: boolean) => BtwSearchResult[];
 }
 
@@ -53,13 +53,10 @@ export interface BtwWorkspaceViewState {
 	streamingTools: readonly BtwToolActivity[];
 	statusMessage?: string;
 	layoutMode: BtwLayoutMode;
-	splitWidthPercent: number;
 	modelProvider: string;
 	modelId: string;
 	availableProviderCount: number;
 	sameModelCache: boolean;
-	/** Synchronized row count of main `pi-statusline` footer for horizontal baseline alignment. */
-	syncedFooterRows?: number;
 }
 
 interface HitRegion {
@@ -70,9 +67,9 @@ interface HitRegion {
 	arg?: string;
 }
 
-const MIN_SPLIT_PCT = 28;
-const MAX_SPLIT_PCT = 75;
-const MIN_SPLIT_COLS = 36;
+const MAX_CENTER_WIDTH = 116;
+const MIN_CENTER_WIDTH = 56;
+const MIN_NARROW_WIDTH = 34;
 
 function padToWidth(line: string, width: number): string {
 	const w = visibleWidth(line);
@@ -120,57 +117,58 @@ function wrapMultiline(text: string, width: number): string[] {
 	return out;
 }
 
-export function resolveEffectiveLayout(
-	requested: BtwLayoutMode,
-	termWidth: number,
-	minSplitTerminalWidth: number,
-): BtwLayoutMode {
-	if (requested === "split" && termWidth < minSplitTerminalWidth) {
-		return "float";
-	}
-	return requested;
-}
-
-/** Exact occluded right-edge columns matching `pi-tui`'s `parseSizeValue("${pct}%", termWidth)` + `minWidth`. */
-export function computeSplitOccludedCols(
-	mode: BtwLayoutMode,
-	splitWidthPercent: number,
-	termWidth: number,
-	minSplitTerminalWidth: number,
-): number {
-	const effective = resolveEffectiveLayout(mode, termWidth, minSplitTerminalWidth);
-	if (effective !== "split" || termWidth <= 0) return 0;
-	const pct = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Math.round(splitWidthPercent)));
-	const raw = Math.floor((termWidth * pct) / 100);
-	return Math.max(1, Math.min(termWidth, Math.max(MIN_SPLIT_COLS, raw)));
+export interface CenteredModalGeometry {
+	width: number;
+	height: number;
+	marginX: number;
+	marginTop: number;
+	marginBottom: number;
 }
 
 /**
- * Compute mutable `OverlayOptions` for Pi 1.8.0 `TuiAltScreen` / `TuiBase`.
+ * Compute responsive centered modal dimensions that float cleanly above the main editor/statusline
+ * bottom dock while leaving surrounding parent transcript margins visible for `#10769` Pass-Through
+ * Background Scrolling and clamping line width to a comfortable reading measure (<= 118 cols).
+ */
+export function computeCenteredModalGeometry(termWidth: number, termHeight: number): CenteredModalGeometry {
+	const safeCols = Math.max(24, Math.floor(termWidth));
+	const safeRows = Math.max(12, Math.floor(termHeight));
+
+	const marginX = safeCols >= 100 ? 3 : safeCols >= 70 ? 2 : 1;
+	const availCols = Math.max(20, safeCols - marginX * 2);
+	const targetCols =
+		safeCols >= 100
+			? Math.min(MAX_CENTER_WIDTH + 2, Math.max(MIN_CENTER_WIDTH, Math.floor(safeCols * 0.84)))
+			: Math.max(MIN_NARROW_WIDTH, Math.floor(safeCols * 0.94));
+	const width = Math.max(20, Math.min(availCols, targetCols));
+
+	// Reserve the bottom dock (editor + statusline) on standard terminals so ╰───╯ never collides with editor rules
+	const marginTop = safeRows >= 24 ? 2 : 1;
+	const marginBottom = safeRows >= 24 ? 6 : safeRows >= 18 ? 4 : 1;
+	const availRows = Math.max(10, safeRows - marginTop - marginBottom);
+	const targetRows = safeRows >= 24 ? Math.max(14, Math.floor(safeRows * 0.72)) : availRows;
+	const height = Math.max(10, Math.min(availRows, targetRows));
+
+	return { width, height, marginX, marginTop, marginBottom };
+}
+
+/**
+ * Configure capturing modal `OverlayOptions` for Pi 1.8.0 `TuiAltScreen` / `TuiBase`.
+ *
+ * Deliberately omits `nonCapturing`: while visible, the centered sheet exclusively owns
+ * keyboard focus (`Focus Scope Containment`); returning to main always minimizes via
+ * `OverlayHandle.setHidden(true)`, which clears `overlayFocusRestore` and restores focus
+ * deterministically to the main editor.
  */
 export function applyOverlayLayoutOptions(
 	target: OverlayOptions,
 	mode: BtwLayoutMode,
-	splitWidthPercent: number,
 	termWidth: number,
-	minSplitTerminalWidth: number,
+	termHeight = 32,
 ): void {
-	const effective = resolveEffectiveLayout(mode, termWidth, minSplitTerminalWidth);
-	target.nonCapturing = true;
+	delete target.nonCapturing;
 
-	if (effective === "split") {
-		const pct = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Math.round(splitWidthPercent)));
-		target.anchor = "top-right";
-		target.width = `${pct}%`;
-		target.minWidth = MIN_SPLIT_COLS;
-		target.maxHeight = "100%";
-		target.row = 0;
-		target.col = undefined;
-		target.margin = { top: 0, right: 0, bottom: 0, left: 0 };
-		return;
-	}
-
-	if (effective === "full") {
+	if (mode === "full") {
 		target.anchor = "top-left";
 		target.width = "100%";
 		target.minWidth = 24;
@@ -181,13 +179,14 @@ export function applyOverlayLayoutOptions(
 		return;
 	}
 
-	target.anchor = "top-center";
-	target.width = "82%";
-	target.minWidth = 34;
-	target.maxHeight = "68%";
+	const geo = computeCenteredModalGeometry(termWidth, termHeight);
+	target.anchor = "center";
+	target.width = geo.width;
+	target.minWidth = Math.min(MIN_NARROW_WIDTH, geo.width);
+	target.maxHeight = geo.height;
 	target.row = undefined;
 	target.col = undefined;
-	target.margin = { top: 1, right: 2, bottom: 1, left: 2 };
+	target.margin = { top: geo.marginTop, right: geo.marginX, bottom: geo.marginBottom, left: geo.marginX };
 }
 
 function styledIcon(theme: Theme, icon: string, color: Parameters<typeof paintTone>[1]): string {
@@ -195,14 +194,13 @@ function styledIcon(theme: Theme, icon: string, color: Parameters<typeof paintTo
 }
 
 /**
- * Dual-Workspace Fullscreen & Adaptive TUI Pane for `pi-btw`.
+ * Centered Modal Transient Sheet (`Quick Chat`) for `pi-btw`.
  *
- * Shares the exact Design Tokens (`extensions/shared/icons.ts` + `format.ts`) with `pi-statusline`:
- * - Uniform regular weight (zero bold SGR) & calibrated Nerd Font icon spacing
- * - Pure ASCII `...` truncation & middle-dot (`·`) separators
- * - Progressive disclosure & exception-only model display (no duplicate global chrome)
- * - Baseline-aligned composer dock matching main `pi-statusline` footer height
- * - Broadcasts Safe Area `occludedRightCols` in `split` mode so `pi-statusline` shrinks cleanly
+ * Design invariants:
+ * - Clear-and-Center rounded framing (`╭─╮╰─╯`) that fully clears underlying cells inside its rect
+ * - Shared Design Tokens (`extensions/shared/icons.ts` + `format.ts`) matching `pi-statusline`
+ * - Uniform regular weight (zero bold SGR), calibrated Nerd Font wide-icon gaps, pure ASCII `...`
+ * - Honest modal focus containment + Layered Escape Dismissal + Minimize-vs-Dismiss draft preservation
  */
 export class BtwWorkspacePane implements Component, Focusable {
 	focused = false;
@@ -218,13 +216,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 	private state: BtwWorkspaceViewState;
 	private draft = "";
 	private cursor = 0;
+	private lastNotifiedHasDraft = false;
 	private scrollOffset = 0;
 	private followEnd = true;
-	private lastViewportRows = 12;
+	private lastViewportRows = 10;
 	private lastTranscriptTotal = 0;
 	private hitRegions: HitRegion[] = [];
-	private draggingDivider = false;
-	private lastEmittedViewportKey = "";
 
 	private panelMode: "chat" | "threads" | "search" | "rename" = "chat";
 	private drawerQuery = "";
@@ -249,104 +246,106 @@ export class BtwWorkspacePane implements Component, Focusable {
 		this.overlayOptions = options.overlayOptions;
 		this.state = options.initialState;
 		this.callbacks = options.callbacks;
+		this.syncOverlayGeometry();
 	}
 
 	attachHandle(handle: OverlayHandle): void {
 		this.overlayHandle = handle;
-		this.emitViewportState();
 	}
 
 	getHandle(): OverlayHandle | undefined {
 		return this.overlayHandle;
 	}
 
-	setState(next: BtwWorkspaceViewState): void {
-		const threadChanged = next.thread.id !== this.state.thread.id;
-		this.state = next;
-		if (threadChanged) {
-			this.followEnd = true;
-			this.scrollOffset = 0;
-			if (this.panelMode === "threads" || this.panelMode === "rename") {
-				this.panelMode = "chat";
-			}
-		}
-		this.syncOverlayGeometry();
-		this.tui.requestRender();
-	}
-
 	getState(): BtwWorkspaceViewState {
 		return this.state;
 	}
 
-	setDraft(text: string): void {
-		this.draft = text;
-		this.cursor = text.length;
-		this.tui.requestRender();
+	getPanelMode(): "chat" | "threads" | "search" | "rename" {
+		return this.panelMode;
 	}
 
 	getDraft(): string {
 		return this.draft;
 	}
 
-	openThreadsDrawer(query = "", allSessions = false): void {
+	hasDraft(): boolean {
+		return this.draft.trim().length > 0;
+	}
+
+	setState(next: BtwWorkspaceViewState): void {
+		const prevLayout = this.state.layoutMode;
+		const prevThreadId = this.state.thread.id;
+		const prevExCount = this.state.thread.exchanges.length;
+		this.state = next;
+
+		if (prevThreadId !== next.thread.id || next.thread.exchanges.length > prevExCount) {
+			if (this.followEnd) {
+				this.scrollOffset = Number.MAX_SAFE_INTEGER;
+			}
+		}
+		if (prevLayout !== next.layoutMode) {
+			this.syncOverlayGeometry();
+		}
+		if (this.panelMode === "threads") {
+			this.refreshDrawerResults();
+		}
+		this.tui.requestRender();
+	}
+
+	setDraft(text: string): void {
+		this.draft = text;
+		this.cursor = text.length;
+		this.notifyDraftState();
+		this.tui.requestRender();
+	}
+
+	openThreadsDrawer(initialQuery = "", allSessions = false): void {
 		this.panelMode = "threads";
-		this.drawerQuery = query;
+		this.drawerQuery = initialQuery;
 		this.drawerAllSessions = allSessions;
 		this.drawerSelectedIdx = 0;
 		this.refreshDrawerResults();
 		this.tui.requestRender();
 	}
 
-	openSearchBar(): void {
-		this.panelMode = "search";
+	closeSubMode(): void {
+		this.panelMode = "chat";
 		this.tui.requestRender();
 	}
 
-	getCurrentViewportPayload(): BtwViewportPayload {
-		const termWidth = this.tui.terminal.columns || 120;
-		const hidden = this.overlayHandle?.isHidden() === true;
-		if (hidden) {
-			return { version: 1, open: false, mode: "closed", occludedRightCols: 0, terminalCols: termWidth };
+	scrollTranscriptBy(deltaLines: number): void {
+		const maxScroll = Math.max(0, this.lastTranscriptTotal - this.lastViewportRows);
+		if (maxScroll === 0) {
+			this.scrollOffset = 0;
+			this.followEnd = true;
+			return;
 		}
-		const effective = resolveEffectiveLayout(this.state.layoutMode, termWidth, this.config.minSplitTerminalWidth);
-		const occludedRightCols = computeSplitOccludedCols(
-			this.state.layoutMode,
-			this.state.splitWidthPercent,
-			termWidth,
-			this.config.minSplitTerminalWidth,
-		);
-		return {
-			version: 1,
-			open: true,
-			mode: effective,
-			occludedRightCols,
-			terminalCols: termWidth,
-		};
+		const base = this.followEnd ? maxScroll : this.scrollOffset;
+		const next = Math.max(0, Math.min(maxScroll, base + deltaLines));
+		this.scrollOffset = next;
+		this.followEnd = next >= maxScroll;
+		this.tui.requestRender();
 	}
 
-	emitViewportState(force = false): void {
-		const payload = this.getCurrentViewportPayload();
-		const key = `${payload.open}|${payload.mode}|${payload.occludedRightCols}|${payload.terminalCols}`;
-		if (!force && key === this.lastEmittedViewportKey) return;
-		this.lastEmittedViewportKey = key;
-		this.callbacks.onViewportChange?.(payload);
+	jumpToLatest(): void {
+		this.followEnd = true;
+		this.scrollOffset = Math.max(0, this.lastTranscriptTotal - this.lastViewportRows);
+		this.tui.requestRender();
 	}
 
-	syncOverlayGeometry(): void {
-		const termWidth = this.tui.terminal.columns || 120;
-		applyOverlayLayoutOptions(
-			this.overlayOptions,
-			this.state.layoutMode,
-			this.state.splitWidthPercent,
-			termWidth,
-			this.config.minSplitTerminalWidth,
-		);
-		this.emitViewportState();
+	private notifyDraftState(): void {
+		const nextHas = this.hasDraft();
+		if (nextHas !== this.lastNotifiedHasDraft) {
+			this.lastNotifiedHasDraft = nextHas;
+			this.callbacks.onDraftChange?.(nextHas);
+		}
 	}
 
-	private effectiveLayout(): BtwLayoutMode {
-		const termWidth = this.tui.terminal.columns || 120;
-		return resolveEffectiveLayout(this.state.layoutMode, termWidth, this.config.minSplitTerminalWidth);
+	private syncOverlayGeometry(): void {
+		const termCols = Math.max(24, this.tui.terminal.columns || 120);
+		const termRows = Math.max(12, this.tui.terminal.rows || 32);
+		applyOverlayLayoutOptions(this.overlayOptions, this.state.layoutMode, termCols, termRows);
 	}
 
 	private refreshDrawerResults(): void {
@@ -356,50 +355,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 		}
 	}
 
-	private scrollTranscriptBy(delta: number): void {
-		const maxScroll = Math.max(0, this.lastTranscriptTotal - this.lastViewportRows);
-		if (maxScroll === 0) {
-			this.scrollOffset = 0;
-			this.followEnd = true;
-			return;
-		}
-		const base = this.followEnd ? maxScroll : this.scrollOffset;
-		const next = Math.max(0, Math.min(maxScroll, base + delta));
-		this.scrollOffset = next;
-		this.followEnd = next >= maxScroll;
-	}
-
-	private jumpToLatest(): void {
-		this.followEnd = true;
-		this.scrollOffset = Math.max(0, this.lastTranscriptTotal - this.lastViewportRows);
-	}
-
 	invalidate(): void {
-		// Recomputed cleanly on render
+		// Stateless per-frame rendering
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		const effective = this.effectiveLayout();
-
-		if (this.draggingDivider) {
-			if (event.type === "drag" || event.type === "move") {
-				const termWidth = Math.max(40, this.tui.terminal.columns || 120);
-				const desiredWidth = Math.max(24, termWidth - event.screenX);
-				const pct = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Math.round((desiredWidth / termWidth) * 100)));
-				if (pct !== this.state.splitWidthPercent) {
-					this.state = { ...this.state, splitWidthPercent: pct };
-					this.syncOverlayGeometry();
-					return { handled: true, capture: true, render: true };
-				}
-				return { handled: true, capture: true, render: false };
-			}
-			if (event.type === "release") {
-				this.draggingDivider = false;
-				return { handled: true, capture: false, render: true };
-			}
-		}
-
-		// Wheel scrolls ONLY BTW transcript — never steals keyboard focus, never leaks to main
+		// Wheel inside the centered modal scrolls ONLY BTW transcript/drawer (never leaks to main)
 		if (event.type === "wheel") {
 			const delta = event.wheelDelta ?? 0;
 			if (delta !== 0) {
@@ -415,16 +376,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return { handled: true, render: true };
 		}
 
-		if (event.type === "press" && event.button === "left" && effective === "split" && event.x <= 1) {
-			this.draggingDivider = true;
-			return { handled: true, capture: true, render: true };
-		}
-
 		if (event.type === "click" && event.button === "left") {
 			const hit = this.hitRegions.find((r) => r.row === event.y && event.x >= r.x0 && event.x < r.x1);
 			if (hit) {
+				const shouldKeepFocus = hit.action !== "hide" && hit.action !== "inject";
 				this.executeHitAction(hit);
-				return { handled: true, focus: hit.action !== "close", render: true };
+				return { handled: true, focus: shouldKeepFocus, render: true };
 			}
 		}
 
@@ -437,8 +394,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 	private executeHitAction(hit: HitRegion): void {
 		switch (hit.action) {
-			case "close":
-				this.callbacks.onClose();
+			case "hide":
+				this.callbacks.onMinimize();
 				break;
 			case "layout":
 				this.callbacks.onLayoutCycle();
@@ -454,6 +411,9 @@ export class BtwWorkspacePane implements Component, Focusable {
 				break;
 			case "inject":
 				this.callbacks.onInject();
+				break;
+			case "copy":
+				this.callbacks.onCopy();
 				break;
 			case "threads":
 				if (this.panelMode === "threads") {
@@ -486,8 +446,9 @@ export class BtwWorkspacePane implements Component, Focusable {
 	handleInput(data: string): void {
 		if (!data) return;
 
+		// Global toggle shortcut always minimizes immediately (even while streaming in background!)
 		if (this.matchesFocusShortcut(data)) {
-			this.callbacks.onFocusToggle();
+			this.callbacks.onMinimize();
 			return;
 		}
 
@@ -496,16 +457,38 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		if (data === "\x1b[" || data === "\x1b[91;3u") {
-			this.nudgeSplitWidth(-4);
+		// Quick reintegration shortcuts inside the centered modal
+		if (data === "\x1bi" || data === "\x1b[105;3u") {
+			this.callbacks.onInject();
 			return;
 		}
-		if (data === "\x1b]" || data === "\x1b[93;3u") {
-			this.nudgeSplitWidth(4);
+		if (data === "\x1by" || data === "\x1b[121;3u") {
+			this.callbacks.onCopy();
 			return;
 		}
 
+		// Layered Escape Dismissal: sub-mode -> abort active stream -> minimize preserving draft & scroll
 		if (data === "\x1b" || data === "\x1b[27u") {
+			if (this.panelMode === "rename") {
+				this.panelMode = "threads";
+				this.tui.requestRender();
+				return;
+			}
+			if (this.panelMode !== "chat") {
+				this.panelMode = "chat";
+				this.tui.requestRender();
+				return;
+			}
+			if (this.state.streaming) {
+				this.callbacks.onAbort();
+				return;
+			}
+			this.callbacks.onMinimize();
+			return;
+		}
+
+		// Ctrl+C: abort active stream -> clear composer draft -> minimize cleanly
+		if (data === "\x03") {
 			if (this.state.streaming) {
 				this.callbacks.onAbort();
 				return;
@@ -515,26 +498,57 @@ export class BtwWorkspacePane implements Component, Focusable {
 				this.tui.requestRender();
 				return;
 			}
-			this.callbacks.onClose();
+			if (this.draft.length > 0) {
+				this.draft = "";
+				this.cursor = 0;
+				this.notifyDraftState();
+				this.tui.requestRender();
+				return;
+			}
+			this.callbacks.onMinimize();
 			return;
 		}
 
-		if (data === "\x03") {
-			if (this.state.streaming) {
-				this.callbacks.onAbort();
-			} else if (this.draft.length > 0) {
-				this.draft = "";
-				this.cursor = 0;
+		if (data === "\x14") {
+			if (this.panelMode === "threads") {
+				this.panelMode = "chat";
 				this.tui.requestRender();
 			} else {
-				this.callbacks.onClose();
+				this.openThreadsDrawer("", false);
 			}
 			return;
 		}
 
 		if (data === "\x06") {
-			this.panelMode = this.panelMode === "search" ? "chat" : "search";
+			if (this.panelMode === "search") {
+				this.panelMode = "chat";
+			} else {
+				this.panelMode = "search";
+				this.transcriptSearchQuery = "";
+			}
 			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "\x0e" && this.panelMode === "chat") {
+			this.callbacks.onNewThread();
+			return;
+		}
+
+		if (data === "\x1b[5~") {
+			this.scrollTranscriptBy(-Math.max(3, this.lastViewportRows - 2));
+			return;
+		}
+		if (data === "\x1b[6~") {
+			this.scrollTranscriptBy(Math.max(3, this.lastViewportRows - 2));
+			return;
+		}
+		if (data === "\x1b[1;3A") {
+			this.scrollTranscriptBy(-3);
+			return;
+		}
+		if (data === "\x1b[1;3B") {
+			this.scrollTranscriptBy(3);
 			return;
 		}
 
@@ -551,27 +565,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		if (data === "\x1b[5~") {
-			this.scrollTranscriptBy(-Math.max(3, this.lastViewportRows - 2));
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "\x1b[6~") {
-			this.scrollTranscriptBy(Math.max(3, this.lastViewportRows - 2));
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "\x1b[1;2A" || (data === "\x1b[A" && this.draft.length === 0)) {
-			this.scrollTranscriptBy(-2);
-			this.tui.requestRender();
-			return;
-		}
-		if (data === "\x1b[1;2B" || (data === "\x1b[B" && this.draft.length === 0)) {
-			this.scrollTranscriptBy(2);
-			this.tui.requestRender();
-			return;
-		}
-
 		this.handleComposerInput(data);
 	}
 
@@ -583,20 +576,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}
 
 	private matchesLayoutShortcut(data: string): boolean {
+		if (data === "\x1bm" || data === "\x1b[109;3u") return this.config.layoutShortcuts.includes("alt+m");
 		if (data === "\x1bw" || data === "\x1b[119;3u") return this.config.layoutShortcuts.includes("alt+w");
 		if (data === "\x1bM" || data === "\x1b[77;4u" || data === "\x1b[109;4u") {
 			return this.config.layoutShortcuts.includes("alt+shift+m");
 		}
 		return false;
-	}
-
-	private nudgeSplitWidth(deltaPct: number): void {
-		if (this.effectiveLayout() !== "split") return;
-		const next = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, this.state.splitWidthPercent + deltaPct));
-		if (next === this.state.splitWidthPercent) return;
-		this.state = { ...this.state, splitWidthPercent: next };
-		this.syncOverlayGeometry();
-		this.tui.requestRender();
 	}
 
 	private handleThreadsDrawerInput(data: string): void {
@@ -708,6 +693,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			this.draft = "";
 			this.cursor = 0;
 			this.followEnd = true;
+			this.notifyDraftState();
 			this.callbacks.onSubmit(trimmed);
 			this.tui.requestRender();
 			return;
@@ -716,6 +702,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		if (data === "\x1b\r" || data === "\x1b[13;2u" || data === "\x1b[13;3u") {
 			this.draft = `${this.draft.slice(0, this.cursor)}\n${this.draft.slice(this.cursor)}`;
 			this.cursor += 1;
+			this.notifyDraftState();
 			this.tui.requestRender();
 			return;
 		}
@@ -724,6 +711,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			if (this.cursor > 0) {
 				this.draft = `${this.draft.slice(0, this.cursor - 1)}${this.draft.slice(this.cursor)}`;
 				this.cursor -= 1;
+				this.notifyDraftState();
 				this.tui.requestRender();
 			}
 			return;
@@ -732,6 +720,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		if (data === "\x1b[3~") {
 			if (this.cursor < this.draft.length) {
 				this.draft = `${this.draft.slice(0, this.cursor)}${this.draft.slice(this.cursor + 1)}`;
+				this.notifyDraftState();
 				this.tui.requestRender();
 			}
 			return;
@@ -760,11 +749,13 @@ export class BtwWorkspacePane implements Component, Focusable {
 		if (data === "\x15") {
 			this.draft = this.draft.slice(this.cursor);
 			this.cursor = 0;
+			this.notifyDraftState();
 			this.tui.requestRender();
 			return;
 		}
 		if (data === "\x0b") {
 			this.draft = this.draft.slice(0, this.cursor);
+			this.notifyDraftState();
 			this.tui.requestRender();
 			return;
 		}
@@ -773,6 +764,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			const nextBefore = before.replace(/\S+\s*$/, "");
 			this.draft = `${nextBefore}${this.draft.slice(this.cursor)}`;
 			this.cursor = nextBefore.length;
+			this.notifyDraftState();
 			this.tui.requestRender();
 			return;
 		}
@@ -787,6 +779,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 		this.draft = `${this.draft.slice(0, this.cursor)}${sanitized}${this.draft.slice(this.cursor)}`;
 		this.cursor += sanitized.length;
+		this.notifyDraftState();
 		this.tui.requestRender();
 	}
 
@@ -805,13 +798,15 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 		if (this.state.thread.exchanges.length === 0 && !this.state.streaming) {
 			lines.push(t.fg("dim", "Read-only BTW sidechain anchored to parent session."));
-			lines.push(t.fg("dim", "Same-model queries reuse the parent prompt cache prefix."));
+			lines.push(t.fg("dim", "Same-model follow-ups reuse the parent prompt cache prefix."));
+			lines.push(t.fg("dim", "Wheel outside this sheet scrolls the main conversation behind it."));
 			lines.push("");
-			lines.push(t.fg("muted", "Commands:"));
-			lines.push(t.fg("dim", "  /btw:promote [agent] [goal]   hand off with full tools"));
-			lines.push(t.fg("dim", "  /btw:debate [m1,m2] <topic>   multi-model critique"));
-			lines.push(t.fg("dim", "  /btw:sync · /btw:inject · /btw:name <title>"));
-			lines.push(t.fg("dim", "  Alt+/ focus · Alt+W layout · Ctrl+F find · Esc close"));
+			lines.push(t.fg("muted", "Return & Handoff:"));
+			lines.push(t.fg("dim", "  Esc / Alt+/                 minimize & return focus to main (keeps draft)"));
+			lines.push(t.fg("dim", "  Alt+I  /btw:inject [scope]  stage reply into main editor & minimize"));
+			lines.push(t.fg("dim", "  Alt+Y                       copy last reply to clipboard"));
+			lines.push(t.fg("dim", "  /btw:promote [agent] [goal] hand off with full tools via pi-subagents"));
+			lines.push(t.fg("dim", "  /btw:debate [m1,m2] <topic> multi-model critique · /btw:sync · /btw:name"));
 			return lines;
 		}
 
@@ -842,7 +837,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 				const displayModel = ex.model
 					? formatModelName(ex.provider ?? "", ex.model, this.state.availableProviderCount, "full")
 					: "assistant";
-				metaParts.push(t.fg("muted", truncateAscii(displayModel, 28)));
+				metaParts.push(t.fg("muted", truncateAscii(displayModel, 32)));
 			}
 			if (ex.cacheHitRatio !== undefined) {
 				const pct = Math.round(ex.cacheHitRatio * 100);
@@ -876,7 +871,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		}
 
 		if (this.state.streaming) {
-			lines.push(`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming...")}`);
+			lines.push(`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming... (Alt+/ background · Esc abort)")}`);
 			if (this.state.streamingTools.length > 0) {
 				const sep = renderSep(t);
 				const pills = this.state.streamingTools
@@ -902,7 +897,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 	private buildThreadsDrawerLines(innerWidth: number, bodyRows: number, rowOffset: number, contentLeftCol: number): string[] {
 		const t = this.theme;
-		const sep = renderSep(t);
 		const lines: string[] = [];
 		const scopeLabel = this.drawerAllSessions ? "All" : "Session";
 		const hintRaw = "Tab:scope · ^R:name · ^D:del · Esc:back";
@@ -942,29 +936,24 @@ export class BtwWorkspacePane implements Component, Focusable {
 			lines.push(selected ? t.fg("accent", clipped) : active ? t.fg("text", clipped) : t.fg("dim", clipped));
 		}
 
-		void sep;
 		return lines;
 	}
 
 	/**
-	 * Build the aligned per-pane statusline footer matching `pi-statusline` Design Tokens,
-	 * Progressive Disclosure, Exception-Only model display, and exact `totalUsageTokens` accounting.
+	 * Build the single compact footer line matching `pi-statusline` Design Tokens,
+	 * Progressive Disclosure (zero idle `$0.0000` / `0t`), and Exception-Only model display.
 	 */
-	private buildAlignedFooterRows(innerWidth: number, targetRows: number): string[] {
+	private buildFooterLine(innerWidth: number): string {
 		const t = this.theme;
 		const sep = renderSep(t);
 		const u = this.state.thread.localUsage;
 		const tokTotal = totalUsageTokens(u);
 		const hasActivity = u.turns > 0 || tokTotal > 0 || u.cost > 0;
 
-		const rows: string[] = [];
-
-		// Footer Row 1: Local status / exception-only model override (left) + BTW local spend/tokens when non-zero (right)
-		const left1Parts: string[] = [];
+		const leftParts: string[] = [];
 		if (this.state.statusMessage) {
-			left1Parts.push(`${styledIcon(t, ICONS.progress, "amber")}${paintTone(t, "amber", this.state.statusMessage)}`);
+			leftParts.push(`${styledIcon(t, ICONS.progress, "amber")}${paintTone(t, "amber", this.state.statusMessage)}`);
 		} else {
-			// Exception-only model badge: only show when BTW overrides the parent model (never duplicate left statusline!)
 			if (this.state.thread.modelOverride && !this.state.sameModelCache) {
 				const modelText = formatModelName(
 					this.state.modelProvider,
@@ -972,7 +961,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 					this.state.availableProviderCount,
 					"compact",
 				);
-				left1Parts.push(`${styledIcon(t, ICONS.model, "accent")}${t.fg("text", modelText)}`);
+				leftParts.push(`${styledIcon(t, ICONS.model, "accent")}${t.fg("text", modelText)}`);
 			}
 			const modeText =
 				this.state.thread.mode === "promoted"
@@ -980,20 +969,20 @@ export class BtwWorkspacePane implements Component, Focusable {
 					: this.state.thread.mode === "debate"
 						? `${styledIcon(t, ICONS.rounds, "amber")}${paintTone(t, "amber", "debate")}`
 						: `${styledIcon(t, ICONS.lock, "accent")}${t.fg("muted", "read-only")}`;
-			left1Parts.push(modeText);
+			leftParts.push(modeText);
 
 			if (this.state.thread.lastCacheHitRatio !== undefined) {
 				const pct = Math.round(this.state.thread.lastCacheHitRatio * 100);
 				const tone = cacheHitRatioTone(this.state.thread.lastCacheHitRatio);
-				left1Parts.push(`${styledIcon(t, ICONS.cacheRead, tone)}${paintTone(t, tone, `${pct}%`)}`);
+				leftParts.push(`${styledIcon(t, ICONS.cacheRead, tone)}${paintTone(t, tone, `${pct}%`)}`);
 			} else if (this.state.sameModelCache) {
-				left1Parts.push(`${styledIcon(t, ICONS.cacheRead, "dim")}${t.fg("dim", "prefix ready")}`);
+				leftParts.push(`${styledIcon(t, ICONS.cacheRead, "dim")}${t.fg("dim", "prefix ready")}`);
 			} else {
-				left1Parts.push(`${styledIcon(t, ICONS.cacheRead, "amber")}${paintTone(t, "amber", "cold xmodel")}`);
+				leftParts.push(`${styledIcon(t, ICONS.cacheRead, "amber")}${paintTone(t, "amber", "cold xmodel")}`);
 			}
 		}
 
-		let right1 = "";
+		let right = "";
 		if (hasActivity) {
 			const rightParts: string[] = [];
 			if (tokTotal > 0) {
@@ -1005,76 +994,53 @@ export class BtwWorkspacePane implements Component, Focusable {
 			if (u.cost > 0) {
 				rightParts.push(paintTone(t, costTone(u.cost, "round"), formatCost(u.cost)));
 			}
-			right1 = rightParts.join(sep);
+			right = rightParts.join(sep);
 		} else {
-			right1 = t.fg("dim", "Alt+/ focus · Alt+W layout");
+			right = t.fg(
+				"dim",
+				this.state.streaming
+					? "Alt+/ background · Esc abort"
+					: "Alt+/ hide · Alt+I inject · ^F find · Esc back",
+			);
 		}
 
-		const left1 = left1Parts.join(sep);
-		if (right1 && visibleWidth(left1) + 2 + visibleWidth(right1) <= innerWidth) {
-			const gap = innerWidth - visibleWidth(left1) - visibleWidth(right1);
-			rows.push(`${left1}${" ".repeat(gap)}${right1}`);
-		} else {
-			rows.push(left1);
+		const left = leftParts.join(sep);
+		if (right && visibleWidth(left) + 2 + visibleWidth(right) <= innerWidth) {
+			const gap = innerWidth - visibleWidth(left) - visibleWidth(right);
+			return `${left}${" ".repeat(gap)}${right}`;
 		}
-
-		// Footer Row 2 (when targetRows >= 2, aligns 1:1 with main statusline's 2-line / 3-line bottom dock)
-		if (targetRows >= 2) {
-			const left2Parts: string[] = [];
-			const leafShort = this.state.thread.anchor.anchorLeafId ? this.state.thread.anchor.anchorLeafId.slice(0, 6) : "root";
-			left2Parts.push(`${styledIcon(t, ICONS.detached, "dim")}${t.fg("muted", leafShort)}`);
-
-			const warmTone = this.state.parentCache.state === "warm" ? "dim" : "amber";
-			left2Parts.push(`${styledIcon(t, ICONS.clock, warmTone)}${paintTone(t, warmTone, this.state.parentCache.label)}`);
-
-			if (this.state.drift.parentTouchedFiles.length > 0) {
-				left2Parts.push(
-					`${styledIcon(t, ICONS.unstaged, "amber")}${paintTone(t, "amber", `${this.state.drift.parentTouchedFiles.length}f edited`)}`,
-				);
-			}
-
-			const left2 = left2Parts.join(sep);
-			const right2 = hasActivity ? t.fg("dim", "Alt+/ focus · ^F find") : t.fg("dim", "^F find · Esc close");
-			if (visibleWidth(left2) + 2 + visibleWidth(right2) <= innerWidth) {
-				const gap2 = innerWidth - visibleWidth(left2) - visibleWidth(right2);
-				rows.push(`${left2}${" ".repeat(gap2)}${right2}`);
-			} else {
-				rows.push(left2);
+		if (!hasActivity && visibleWidth(left) + 2 + 18 <= innerWidth) {
+			const shortHint = t.fg("dim", "Alt+/ hide · Esc back");
+			if (visibleWidth(left) + 2 + visibleWidth(shortHint) <= innerWidth) {
+				const gap = innerWidth - visibleWidth(left) - visibleWidth(shortHint);
+				return `${left}${" ".repeat(gap)}${shortHint}`;
 			}
 		}
-
-		// Pad any additional synchronized rows cleanly if main statusline has Row 3/4 active
-		while (rows.length < targetRows) {
-			rows.push("");
-		}
-		return rows.slice(0, targetRows);
+		return left;
 	}
 
 	render(width: number): string[] {
 		const t = this.theme;
 		const sep = renderSep(t);
 		const safeWidth = Math.max(24, width);
+		const termCols = Math.max(24, this.tui.terminal.columns || safeWidth);
 		const termHeight = Math.max(12, this.tui.terminal.rows || 32);
-		const effective = this.effectiveLayout();
-		const targetHeight = effective === "float" ? Math.max(12, Math.floor(termHeight * 0.68)) : termHeight;
+		const isFull = this.state.layoutMode === "full";
 
-		// Emit Safe Area viewport updates on terminal resize
-		this.emitViewportState();
+		// Keep overlay geometry synchronized on terminal resize
+		this.syncOverlayGeometry();
+		const targetHeight = isFull ? termHeight : computeCenteredModalGeometry(termCols, termHeight).height;
 		this.hitRegions = [];
 
-		const leftBorder =
-			effective === "split"
-				? this.focused
-					? t.fg("accent", "┃ ")
-					: t.fg("borderMuted", "│ ")
-				: effective === "float"
-					? this.focused
-						? t.fg("accent", "│ ")
-						: t.fg("borderMuted", "│ ")
-					: "";
-		const rightBorder = effective === "float" ? (this.focused ? t.fg("accent", " │") : t.fg("borderMuted", " │")) : " ";
-		const leftCols = effective === "full" ? 0 : 2;
-		const rightCols = effective === "float" ? 2 : 1;
+		const frameColor: "accent" | "borderMuted" = this.focused ? "accent" : "borderMuted";
+		// 1-col Clear Gutter halo outside the rounded box so underlying background text never touches the frame
+		const useHalo = !isFull && safeWidth >= 40;
+		const halo = useHalo ? " " : "";
+		const boxWidth = useHalo ? safeWidth - 2 : safeWidth;
+		const leftBorder = isFull ? " " : `${halo}${t.fg(frameColor, "│ ")}`;
+		const rightBorder = isFull ? " " : `${t.fg(frameColor, " │")}${halo}`;
+		const leftCols = isFull ? 1 : useHalo ? 3 : 2;
+		const rightCols = isFull ? 1 : useHalo ? 3 : 2;
 		const innerWidth = Math.max(12, safeWidth - leftCols - rightCols);
 
 		const frameLine = (content: string): string => {
@@ -1082,26 +1048,22 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return `${leftBorder}${padded}${rightBorder}`;
 		};
 
-		const rule = (char = "─", tone: "borderMuted" | "accent" = "borderMuted"): string => {
-			if (effective === "float") {
-				const color = this.focused ? "accent" : "borderMuted";
-				return t.fg(color, `├${char.repeat(Math.max(1, safeWidth - 2))}┤`);
+		const rule = (tone: "borderMuted" | "accent" = "borderMuted"): string => {
+			if (isFull) {
+				return t.fg(tone, "─".repeat(safeWidth));
 			}
-			if (effective === "split") {
-				const lead = this.focused ? t.fg("accent", "┣") : t.fg("borderMuted", "├");
-				return `${lead}${t.fg(tone, char.repeat(Math.max(1, safeWidth - 1)))}`;
-			}
-			return t.fg(tone, char.repeat(safeWidth));
+			const edge = t.fg(frameColor, "├");
+			const rightEdge = t.fg(frameColor, "┤");
+			return `${halo}${edge}${t.fg(tone, "─".repeat(Math.max(1, boxWidth - 2)))}${rightEdge}${halo}`;
 		};
 
 		const out: string[] = [];
 
-		if (effective === "float") {
-			const color = this.focused ? "accent" : "borderMuted";
-			out.push(t.fg(color, `┌${"─".repeat(Math.max(1, safeWidth - 2))}┐`));
+		if (!isFull) {
+			out.push(`${halo}${t.fg(frameColor, `╭${"─".repeat(Math.max(1, boxWidth - 2))}╮`)}${halo}`);
 		}
 
-		// Header Row 1: Shared Nerd Font icon + BTW + Mode + Thread Title ... [Threads] [split] [x]
+		// Header Row 1: Shared Nerd Font icon + BTW + Mode + Thread Title ... [Threads] [Max|Center] [Hide]
 		const row1Idx = out.length;
 		const titleRaw =
 			this.state.thread.title ?? (this.state.thread.lifecycle === "ephemeral" ? "ephemeral" : this.state.thread.id);
@@ -1114,8 +1076,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 		const rightPills1: Array<{ label: string; action: string; color: "muted" | "dim" }> = [
 			{ label: "[Threads]", action: "threads", color: "muted" },
-			{ label: `[${effective}]`, action: "layout", color: "dim" },
-			{ label: "[x]", action: "close", color: "dim" },
+			{ label: isFull ? "[Center]" : "[Max]", action: "layout", color: "dim" },
+			{ label: "[Hide]", action: "hide", color: "dim" },
 		];
 		const rightText1Plain = rightPills1.map((p) => p.label).join(" ");
 		const leftBudget1 = Math.max(8, innerWidth - rightText1Plain.length - 1);
@@ -1135,41 +1097,57 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const gap1 = Math.max(1, innerWidth - visibleWidth(leftHeader1) - rightText1Plain.length);
 		out.push(frameLine(`${leftHeader1}${" ".repeat(gap1)}${rightHeader1Parts.join(" ")}`));
 
-		// Header Row 2: Anchor + Drift action ... [Promote] [Debate] [Inject]
+		// Header Row 2: Anchor + Cache Warmth + Drift ... [Inject] [Copy] [Promote] [Debate]
 		const row2Idx = out.length;
 		const leafLabel = this.state.thread.anchor.anchorLeafId ? `@${this.state.thread.anchor.anchorLeafId.slice(0, 6)}` : "@root";
 		const leftPieces2: string[] = [`${styledIcon(t, ICONS.branch, "dim")}${t.fg("dim", leafLabel)}`];
 
-		let driftPlain = "";
+		const warmTone = this.state.parentCache.state === "warm" ? "dim" : "amber";
+		leftPieces2.push(`${styledIcon(t, ICONS.clock, warmTone)}${paintTone(t, warmTone, this.state.parentCache.label)}`);
+
 		if (this.state.drift.state === "drifted") {
-			driftPlain = `[+${this.state.drift.driftTurns} sync]`;
+			const driftPlain = `[+${this.state.drift.driftTurns} sync]`;
 			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
 			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
 			leftPieces2.push(paintTone(t, "amber", driftPlain));
 		} else if (this.state.drift.state === "compacted") {
-			driftPlain = "[compacted]";
+			const driftPlain = "[compacted]";
 			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
 			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
 			leftPieces2.push(paintTone(t, "amber", driftPlain));
 		} else if (this.state.drift.state === "orphaned") {
-			driftPlain = "[orphaned]";
+			const driftPlain = "[orphaned]";
 			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
 			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
 			leftPieces2.push(t.fg("error", driftPlain));
 		}
 
+		if (this.state.drift.parentTouchedFiles.length > 0) {
+			leftPieces2.push(
+				`${styledIcon(t, ICONS.unstaged, "amber")}${paintTone(t, "amber", `${this.state.drift.parentTouchedFiles.length}f`)}`,
+			);
+		}
+
 		const actionPills2: Array<{ label: string; action: string }> = [
+			{ label: "[Inject]", action: "inject" },
+			{ label: "[Copy]", action: "copy" },
 			{ label: "[Promote]", action: "promote" },
 			{ label: "[Debate]", action: "debate" },
-			{ label: "[Inject]", action: "inject" },
 		];
-		const rightText2Plain = actionPills2.map((p) => p.label).join(" ");
 		const leftHeader2 = leftPieces2.join(sep);
-		const rightStartCol2 = leftCols + Math.max(visibleWidth(leftHeader2) + 1, innerWidth - rightText2Plain.length);
-		if (visibleWidth(leftHeader2) + 1 + rightText2Plain.length <= innerWidth) {
+		// Fit as many action pills as comfortably fit on Row 2
+		const fittedPills = [...actionPills2];
+		while (fittedPills.length > 0) {
+			const plain = fittedPills.map((p) => p.label).join(" ");
+			if (visibleWidth(leftHeader2) + 1 + plain.length <= innerWidth) break;
+			fittedPills.pop();
+		}
+		if (fittedPills.length > 0) {
+			const rightText2Plain = fittedPills.map((p) => p.label).join(" ");
+			const rightStartCol2 = leftCols + Math.max(visibleWidth(leftHeader2) + 1, innerWidth - rightText2Plain.length);
 			let c2 = rightStartCol2;
 			const parts2: string[] = [];
-			for (const pill of actionPills2) {
+			for (const pill of fittedPills) {
 				this.hitRegions.push({ row: row2Idx, x0: c2, x1: c2 + pill.label.length, action: pill.action });
 				parts2.push(t.fg("muted", pill.label));
 				c2 += pill.label.length + 1;
@@ -1180,12 +1158,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 			out.push(frameLine(leftHeader2));
 		}
 
-		out.push(rule("─"));
+		out.push(rule("borderMuted"));
 
-		// Baseline Alignment: match main workspace bottom dock = composer box (top rule + 1 input + bottom rule = 3) + footerRows
-		const alignedFooterRows = Math.max(1, Math.min(8, this.state.syncedFooterRows ?? 2));
-		const bottomReserved = (effective === "float" ? 1 : 0) + 3 + alignedFooterRows;
-		const bodyRows = Math.max(4, targetHeight - out.length - bottomReserved);
+		// Reserve bottom chrome: composer top rule + input + composer bottom rule (3) + footer (1) + bottom border (0|1)
+		const bottomReserved = (isFull ? 0 : 1) + 3 + 1;
+		const bodyRows = Math.max(3, targetHeight - out.length - bottomReserved);
 		this.lastViewportRows = bodyRows;
 
 		if (this.panelMode === "threads") {
@@ -1230,11 +1207,10 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 		}
 
-		// Composer top rule (aligned horizontally with main editor top border!)
-		const composerRuleTone = this.focused ? "accent" : "borderMuted";
-		out.push(rule("─", composerRuleTone));
+		// Composer top rule
+		out.push(rule(frameColor));
 
-		// Composer input line (with hardware CURSOR_MARKER + fake cursor)
+		// Composer input row (with hardware CURSOR_MARKER + fake cursor + 1-col breathing gap before placeholder)
 		if (this.panelMode === "search") {
 			const searchPrompt = `${t.fg("accent", "/")} ${this.transcriptSearchQuery}${this.focused ? CURSOR_MARKER : ""}`;
 			out.push(frameLine(searchPrompt));
@@ -1251,7 +1227,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 				const placeholder =
 					this.state.thread.mode === "promoted"
 						? "Steer promoted subagent..."
-						: "Ask a read-only follow-up (/btw:promote, /btw:debate)...";
+						: "Ask a read-only follow-up (/btw:debate, /btw:promote)...";
 				renderedInput = this.focused
 					? `${CURSOR_MARKER}${renderFakeCursor(" ")} ${t.fg("dim", truncateAscii(placeholder, Math.max(1, inputBudget - 2)))}`
 					: t.fg("dim", truncateAscii(placeholder, inputBudget));
@@ -1272,17 +1248,14 @@ export class BtwWorkspacePane implements Component, Focusable {
 			out.push(frameLine(`${promptPrefix}${renderedInput}`));
 		}
 
-		// Composer bottom rule (aligned horizontally with main editor bottom border!)
-		out.push(rule("─", composerRuleTone));
+		// Composer bottom rule
+		out.push(rule(frameColor));
 
-		// Aligned footer rows (same visual grammar & row count as main `pi-statusline`)
-		for (const fRow of this.buildAlignedFooterRows(innerWidth, alignedFooterRows)) {
-			out.push(frameLine(fRow));
-		}
+		// Single compact footer line using shared Design Tokens
+		out.push(frameLine(this.buildFooterLine(innerWidth)));
 
-		if (effective === "float") {
-			const color = this.focused ? "accent" : "borderMuted";
-			out.push(t.fg(color, `└${"─".repeat(Math.max(1, safeWidth - 2))}┘`));
+		if (!isFull) {
+			out.push(`${halo}${t.fg(frameColor, `╰${"─".repeat(Math.max(1, boxWidth - 2))}╯`)}${halo}`);
 		}
 
 		return out;

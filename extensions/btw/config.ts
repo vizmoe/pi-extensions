@@ -7,12 +7,10 @@ export const DEFAULT_READONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
 
 export const DEFAULT_BTW_CONFIG: BtwConfig = {
 	enabled: true,
-	defaultLayout: "split",
-	splitWidthPercent: 46,
-	minSplitTerminalWidth: 100,
+	defaultLayout: "center",
 	readonlyTools: [...DEFAULT_READONLY_TOOLS],
 	focusShortcuts: ["alt+/", "ctrl+alt+b", "ctrl+alt+w"],
-	layoutShortcuts: ["alt+w", "alt+shift+m"],
+	layoutShortcuts: ["alt+m", "alt+w", "alt+shift+m"],
 	defaultPromoteAgent: "worker",
 	autoWorktreeOnOverlap: true,
 	keepParentCacheWarm: true,
@@ -45,7 +43,10 @@ export function resolvePiAgentDir(): string {
 }
 
 function parseLayout(raw: unknown): BtwLayoutMode | undefined {
-	return raw === "split" || raw === "full" || raw === "float" ? raw : undefined;
+	if (raw === "center" || raw === "full") return raw;
+	// Gracefully migrate legacy side-split / float configs to the centered modal sheet
+	if (raw === "split" || raw === "float") return "center";
+	return undefined;
 }
 
 function parseDebateTransport(raw: unknown): BtwDebateTransport | undefined {
@@ -82,12 +83,6 @@ function applyRawConfig(base: BtwConfig, raw: Record<string, unknown> | undefine
 	if (typeof raw.enabled === "boolean") next.enabled = raw.enabled;
 	const layout = parseLayout(raw.defaultLayout);
 	if (layout) next.defaultLayout = layout;
-	if (typeof raw.splitWidthPercent === "number" && Number.isFinite(raw.splitWidthPercent)) {
-		next.splitWidthPercent = Math.max(28, Math.min(75, Math.round(raw.splitWidthPercent)));
-	}
-	if (typeof raw.minSplitTerminalWidth === "number" && Number.isFinite(raw.minSplitTerminalWidth)) {
-		next.minSplitTerminalWidth = Math.max(60, Math.min(240, Math.round(raw.minSplitTerminalWidth)));
-	}
 	const readonlyTools = parseStringList(raw.readonlyTools);
 	if (readonlyTools) next.readonlyTools = readonlyTools;
 	const focusShortcuts = parseStringList(raw.focusShortcuts);

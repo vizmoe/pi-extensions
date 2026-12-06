@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { SystemMessage } from "@earendil-works/pi-ai";
 
-export type BtwLayoutMode = "split" | "full" | "float";
+export type BtwLayoutMode = "center" | "full";
 export type BtwThreadMode = "readonly" | "promoted" | "debate";
 export type BtwThreadLifecycle = "ephemeral" | "saved" | "promoted";
 export type BtwAnchorState = "aligned" | "drifted" | "compacted" | "orphaned";
@@ -136,8 +136,6 @@ export interface BtwSearchResult {
 export interface BtwConfig {
 	enabled: boolean;
 	defaultLayout: BtwLayoutMode;
-	splitWidthPercent: number;
-	minSplitTerminalWidth: number;
 	readonlyTools: string[];
 	focusShortcuts: string[];
 	layoutShortcuts: string[];

@@ -6,12 +6,7 @@ import type {
 	Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import {
-	BTW_VIEWPORT_EVENT,
-	BTW_VIEWPORT_REQUEST_EVENT,
-	type BtwViewportPayload,
-	STATUSLINE_LAYOUT_EVENT,
-} from "../shared/btw-protocol.ts";
+import { BTW_OPEN_EVENT } from "../shared/btw-protocol.ts";
 import { loadStatuslineConfig } from "./config.ts";
 import {
 	formatCompactNumber,
@@ -120,9 +115,6 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let hoverClearTimer: ReturnType<typeof setTimeout> | undefined;
 	const activeFlashes = new Map<string, string>();
 	const flashTimers = new Map<string, ReturnType<typeof setTimeout>>();
-	let occludedRightCols = 0;
-	let lastBroadcastFooterRows = 0;
-	let unsubBtwViewport: (() => void) | undefined;
 
 	const clearHoverTimer = () => {
 		if (hoverClearTimer) {
@@ -523,10 +515,6 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		clearSubagentExpiryTimer();
 		clearCountdownTimer();
 		trackedScheduleNextAtMs = undefined;
-		unsubBtwViewport?.();
-		unsubBtwViewport = undefined;
-		occludedRightCols = 0;
-		lastBroadcastFooterRows = 0;
 		gitMonitor?.dispose();
 		gitMonitor = undefined;
 		quotaManager?.dispose();
@@ -757,6 +745,14 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					}
 					case "execution": {
 						liveCtx.ui.notify(formatTelemetrySummary(liveCtx), "info");
+						break;
+					}
+					case "btw": {
+						if (isRight) {
+							liveCtx.ui.notify(formatTelemetrySummary(liveCtx), "info");
+						} else {
+							pi.events.emit(BTW_OPEN_EVENT, { version: 1 });
+						}
 						break;
 					}
 					case "last_round":
@@ -1014,11 +1010,9 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					const fastSig = fm ? `${fm.enabled ? 1 : 0}:${fm.source}` : "";
 					const branchSig = footerData.getGitBranch() ?? "";
 					const hoverSig = isFullscreen ? (hoveredKey ?? "") : "";
-					const effectiveWidth =
-						occludedRightCols > 0 ? Math.max(32, width - occludedRightCols) : width;
-					const renderKey = `${stateVersion}|${leafId}|${entryCount}|${modelSig}|${thinkSig}|${fastSig}|${branchSig}|${extSig}|${hoverSig}|${flashSig}|occ:${occludedRightCols}`;
+					const renderKey = `${stateVersion}|${leafId}|${entryCount}|${modelSig}|${thinkSig}|${fastSig}|${branchSig}|${extSig}|${hoverSig}|${flashSig}`;
 
-					if (cachedWidth === effectiveWidth && cachedKey === renderKey && cachedLines.length > 0) {
+					if (cachedWidth === width && cachedKey === renderKey && cachedLines.length > 0) {
 						return cachedLines;
 					}
 
@@ -1031,15 +1025,11 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 							? { interactive: false, flash: flashRecord }
 							: undefined;
 
-					const layout = renderStatuslineWithLayout(theme, snap, config, effectiveWidth, interaction);
-					cachedWidth = effectiveWidth;
+					const layout = renderStatuslineWithLayout(theme, snap, config, width, interaction);
+					cachedWidth = width;
 					cachedKey = renderKey;
 					cachedLines = layout.lines;
 					cachedHitBoxes = layout.hitBoxes;
-					if (layout.lines.length !== lastBroadcastFooterRows) {
-						lastBroadcastFooterRows = layout.lines.length;
-						pi.events.emit(STATUSLINE_LAYOUT_EVENT, { version: 1, footerRows: lastBroadcastFooterRows });
-					}
 					return cachedLines;
 				},
 				handleMouse,
@@ -1060,26 +1050,6 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		subagents.attach(pi.events);
 		subagents.setCwd(effectiveCwd);
 		subagents.setSessionId(ctx.sessionManager.getSessionId());
-
-		// Subscribe to `pi-btw` Safe Area viewport insets so split panes never occlude right-aligned quota/spend
-		unsubBtwViewport?.();
-		unsubBtwViewport = pi.events.on(BTW_VIEWPORT_EVENT, (raw) => {
-			const payload = raw as Partial<BtwViewportPayload> | undefined;
-			if (!payload || payload.version !== 1) return;
-			const nextOcc =
-				payload.open === true &&
-				payload.mode === "split" &&
-				typeof payload.occludedRightCols === "number" &&
-				Number.isFinite(payload.occludedRightCols) &&
-				payload.occludedRightCols > 0
-					? Math.round(payload.occludedRightCols)
-					: 0;
-			if (nextOcc !== occludedRightCols) {
-				occludedRightCols = nextOcc;
-				bumpAndRender();
-			}
-		});
-		pi.events.emit(BTW_VIEWPORT_REQUEST_EVENT, { version: 1 });
 
 		if (config.git.enabled) {
 			gitMonitor = new GitStatusMonitor({

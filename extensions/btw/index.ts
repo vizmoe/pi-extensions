@@ -7,21 +7,18 @@ import {
 	type ExtensionCommandContext,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import type { OverlayOptions } from "@earendil-works/pi-tui";
+import type { OverlayOptions, TUI } from "@earendil-works/pi-tui";
 import {
 	BTW_LEDGER_CHANGED_EVENT,
 	BTW_LEDGER_READY_EVENT,
 	BTW_LEDGER_REPLY_PREFIX,
 	BTW_LEDGER_REQUEST_EVENT,
-	BTW_VIEWPORT_EVENT,
-	BTW_VIEWPORT_REQUEST_EVENT,
+	BTW_OPEN_EVENT,
 	type BtwLedgerReply,
 	type BtwLedgerRequest,
 	type BtwLedgerSnapshot,
 	type BtwLedgerThreadEntry,
-	type BtwViewportPayload,
-	STATUSLINE_LAYOUT_EVENT,
-	type StatuslineLayoutPayload,
+	type BtwOpenRequest,
 } from "../shared/btw-protocol.ts";
 import { FileOverlapTracker } from "./capability-gate.ts";
 import { loadBtwConfig } from "./config.ts";
@@ -65,7 +62,7 @@ import {
 } from "./workspace-ui.ts";
 
 const VALID_THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-const LAYOUT_ORDER: readonly BtwLayoutMode[] = ["split", "full", "float"];
+const LAYOUT_ORDER: readonly BtwLayoutMode[] = ["center", "full"];
 
 function parseFlagTokens(raw: string): { flags: Map<string, string | boolean>; rest: string } {
 	const flags = new Map<string, string | boolean>();
@@ -134,30 +131,24 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	let activeRuntime: BtwChildSessionRuntime | undefined;
 	let activeDebateAbort: AbortController | undefined;
 	let activePane: BtwWorkspacePane | undefined;
+	let activeTui: TUI | undefined;
 	let paneOverlayOptions: OverlayOptions | undefined;
 	let closeOverlayDone: (() => void) | undefined;
 	let layoutMode: BtwLayoutMode = config.defaultLayout;
-	let splitWidthPercent = config.splitWidthPercent;
 	let statusMessage: string | undefined;
 	let statusTimer: ReturnType<typeof setTimeout> | undefined;
 	let unsubTerminalInput: (() => void) | undefined;
 	let isDebating = false;
 	let debateStreamingText = "";
-	let syncedFooterRows = 2;
-	let lastViewportPayload: BtwViewportPayload = {
-		version: 1,
-		open: false,
-		mode: "closed",
-		occludedRightCols: 0,
-		terminalCols: 0,
-	};
+	const unreadThreadIds = new Set<string>();
 
-	const emitViewportPayload = (payload: BtwViewportPayload): void => {
-		lastViewportPayload = payload;
-		pi.events.emit(BTW_VIEWPORT_EVENT, payload);
+	const isPaneVisible = (): boolean => {
+		const handle = activePane?.getHandle();
+		return Boolean(activePane && handle && !handle.isHidden());
 	};
 
 	const buildLedgerSnapshot = (sessionId: string): BtwLedgerSnapshot => {
+		const visible = isPaneVisible();
 		const summaries = store.listThreads({ parentSessionId: sessionId, includeEphemeral: true });
 		const threads: BtwLedgerThreadEntry[] = [];
 		for (const summary of summaries) {
@@ -166,6 +157,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			const isActiveStreaming =
 				(activeRuntime?.thread.id === rec.id && activeRuntime.isStreaming()) ||
 				(isDebating && activeThread?.id === rec.id);
+			const isUnread = !visible && unreadThreadIds.has(rec.id);
+			const hasDraft = !visible && activeThread?.id === rec.id && Boolean(activePane?.hasDraft());
 			threads.push({
 				threadId: rec.id,
 				...(rec.title ? { title: rec.title } : {}),
@@ -173,6 +166,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				mode: rec.mode,
 				streaming: isActiveStreaming,
 				...(isActiveStreaming ? { streamingLabel: isDebating ? "debate" : "streaming" } : {}),
+				...(isUnread ? { unread: true } : {}),
+				...(hasDraft ? { hasDraft: true } : {}),
 				...(rec.promotedRunId ? { promotedRunId: rec.promotedRunId } : {}),
 				localUsage: cloneBtwUsage(rec.localUsage),
 				...(rec.lastCacheHitRatio !== undefined ? { lastCacheHitRatio: rec.lastCacheHitRatio } : {}),
@@ -181,6 +176,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		return {
 			version: 1,
 			sessionId,
+			...(!visible && activePane ? { minimized: true } : {}),
 			threads,
 		};
 	};
@@ -244,12 +240,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			streamingTools,
 			statusMessage,
 			layoutMode,
-			splitWidthPercent,
 			modelProvider: model?.provider ?? "",
 			modelId: model?.id ?? "no model",
 			availableProviderCount: ctx.modelRegistry.getAvailable().length > 0 ? new Set(ctx.modelRegistry.getAvailable().map((m) => m.provider)).size : 1,
 			sameModelCache,
-			syncedFooterRows,
 		};
 	};
 
@@ -265,21 +259,29 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		}
 	};
 
+	/**
+	 * Minimize the centered modal to background (`handle.setHidden(true)`), deterministically
+	 * clearing `overlayFocusRestore` and returning keyboard focus to the main editor while
+	 * preserving the thread, composer draft, scroll position, and any live LLM stream.
+	 */
+	const minimizePane = (): void => {
+		const handle = activePane?.getHandle();
+		if (handle && !handle.isHidden()) {
+			handle.setHidden(true);
+		}
+		emitLedgerChanged(activeCtx);
+	};
+
 	const closePane = (): void => {
 		if (closeOverlayDone) {
 			const done = closeOverlayDone;
 			closeOverlayDone = undefined;
 			activePane = undefined;
+			activeTui = undefined;
 			paneOverlayOptions = undefined;
 			done();
 		}
-		emitViewportPayload({
-			version: 1,
-			open: false,
-			mode: "closed",
-			occludedRightCols: 0,
-			terminalCols: lastViewportPayload.terminalCols,
-		});
+		emitLedgerChanged(activeCtx);
 	};
 
 	const ensureThread = (ctx: ExtensionContext, forceNew = false): BtwThreadRecord => {
@@ -347,6 +349,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				onToolActivity: () => refreshPane(),
 				onTurnComplete: (exchange) => {
 					store.appendExchange(thread.id, exchange);
+					if (!isPaneVisible()) {
+						unreadThreadIds.add(thread.id);
+					}
 					emitSessionUsage(ctx, thread);
 					refreshPane();
 				},
@@ -617,6 +622,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			});
 			addBtwUsage(thread.localUsage, result.usage);
 			store.persistThread(thread);
+			if (!isPaneVisible()) {
+				unreadThreadIds.add(thread.id);
+			}
 			emitSessionUsage(ctx, thread);
 			setTransientStatus(`Debate settled (${result.entries.length} turns).`, 4_000);
 		} finally {
@@ -658,22 +666,49 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		}
 		const formatted = formatSelectiveReintegration(thread, scope);
 		if (!formatted) {
-			ctx.ui.notify("BTW thread has no content to inject yet.", "warning");
+			setTransientStatus("No BTW output to inject yet.", 3_000);
 			return;
 		}
 		const existing = ctx.ui.getEditorText().trim();
 		const nextText = existing ? `${existing}\n\n${formatted}` : formatted;
 		ctx.ui.setEditorText(nextText);
-		setTransientStatus(`Injected BTW (${scope}) into main editor.`, 3_500);
-		if (activePane?.getHandle()?.isFocused()) {
-			activePane.getHandle()?.unfocus();
+		// Minimize the centered modal so the main editor is immediately unobstructed & focused!
+		minimizePane();
+		ctx.ui.notify(`Injected BTW (${scope}) into main editor.`, "info");
+	};
+
+	const copyLastReply = (ctx: ExtensionContext, scope: "last" | "summary" | "all" = "last"): void => {
+		const thread = activeThread;
+		if (!thread) {
+			setTransientStatus("No active BTW thread to copy.", 3_000);
+			return;
+		}
+		const formatted = formatSelectiveReintegration(thread, scope);
+		if (!formatted) {
+			setTransientStatus("No BTW output to copy yet.", 3_000);
+			return;
+		}
+		let copied = false;
+		if (activeTui) {
+			try {
+				const b64 = Buffer.from(formatted, "utf8").toString("base64");
+				activeTui.terminal.write(`\x1b]52;c;${b64}\x07`);
+				copied = true;
+			} catch {
+				copied = false;
+			}
+		}
+		if (copied) {
+			setTransientStatus(`Copied BTW (${scope}) to clipboard.`, 3_000);
+		} else {
+			ctx.ui.notify(`BTW (${scope}):\n${truncateAscii(formatted, 400)}`, "info");
 		}
 	};
 
 	const cycleLayout = (): void => {
 		const idx = LAYOUT_ORDER.indexOf(layoutMode);
 		layoutMode = LAYOUT_ORDER[(idx + 1) % LAYOUT_ORDER.length]!;
-		setTransientStatus(`Layout -> ${layoutMode}`, 2_000);
+		setTransientStatus(`View -> ${layoutMode}`, 2_000);
 		refreshPane();
 	};
 
@@ -683,6 +718,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	): Promise<void> => {
 		activeCtx = ctx;
 		const thread = ensureThread(ctx);
+		unreadThreadIds.delete(thread.id);
 
 		if (ctx.mode !== "tui" || !ctx.hasUI) return;
 
@@ -696,21 +732,23 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			if (options.focus !== false) {
 				handle?.focus();
 			}
+			emitLedgerChanged(ctx);
 			return;
 		}
 
-		const overlayOpts: OverlayOptions = { nonCapturing: true };
+		// Capturing centered modal sheet (no `nonCapturing`): owns keyboard exclusively while visible
+		const overlayOpts: OverlayOptions = {};
 		paneOverlayOptions = overlayOpts;
 
 		void ctx.ui.custom<void>(
 			(tui, theme, _keybindings, done) => {
+				activeTui = tui;
 				closeOverlayDone = done;
 				applyOverlayLayoutOptions(
 					overlayOpts,
 					layoutMode,
-					splitWidthPercent,
 					tui.terminal.columns || 120,
-					config.minSplitTerminalWidth,
+					tui.terminal.rows || 32,
 				);
 
 				const pane = new BtwWorkspacePane({
@@ -735,14 +773,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 								setTransientStatus("BTW stream aborted.", 3_000);
 							}
 						},
-						onClose: () => {
-							closePane();
-						},
-						onFocusToggle: () => {
-							const h = activePane?.getHandle();
-							if (!h) return;
-							if (h.isFocused()) h.unfocus();
-							else h.focus();
+						onMinimize: () => {
+							minimizePane();
 						},
 						onLayoutCycle: () => cycleLayout(),
 						onPromote: () => {
@@ -762,6 +794,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 							if (!activeCtx) return;
 							injectToMainEditor(activeCtx, "last");
 						},
+						onCopy: () => {
+							if (!activeCtx) return;
+							copyLastReply(activeCtx, "last");
+						},
 						onNewThread: () => {
 							if (!activeCtx) return;
 							ensureThread(activeCtx, true);
@@ -772,7 +808,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 							if (!loaded) return;
 							disposeRuntime();
 							activeThread = loaded;
+							unreadThreadIds.delete(loaded.id);
 							setTransientStatus(`Resumed ${loaded.title ?? loaded.id}`, 3_000);
+							emitLedgerChanged(activeCtx);
 							refreshPane();
 						},
 						onRenameThread: (threadId, newTitle) => {
@@ -785,6 +823,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 						},
 						onDeleteThread: (threadId) => {
 							const deletingActive = activeThread?.id === threadId;
+							unreadThreadIds.delete(threadId);
 							if (store.deleteThread(threadId)) {
 								if (deletingActive && activeCtx) {
 									disposeRuntime();
@@ -796,8 +835,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 								refreshPane();
 							}
 						},
-						onViewportChange: (vp) => {
-							emitViewportPayload(vp);
+						onDraftChange: () => {
+							emitLedgerChanged(activeCtx);
 						},
 						searchThreads: (query, allSessions) =>
 							store.searchThreads(query, {
@@ -821,6 +860,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 					if (options.focus !== false) {
 						handle.focus();
 					}
+					emitLedgerChanged(activeCtx);
 				},
 			},
 		);
@@ -868,9 +908,17 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				injectToMainEditor(ctx, scope);
 				return;
 			}
+			case "/btw:copy": {
+				const scope = args === "all" || args === "summary" || args === "last" ? args : "last";
+				copyLastReply(ctx, scope);
+				return;
+			}
 			case "/btw:layout":
-				if (args === "split" || args === "full" || args === "float") {
+				if (args === "center" || args === "full") {
 					layoutMode = args;
+					refreshPane();
+				} else if (args === "split" || args === "float") {
+					layoutMode = "center";
 					refreshPane();
 				} else {
 					cycleLayout();
@@ -923,12 +971,12 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	// --- Slash Commands ---
 
 	pi.registerCommand("btw", {
-		description: "Open dual-workspace read-only BTW sidechain (prefix-cache reusing fork). Usage: /btw [question]",
+		description: "Open centered read-only BTW sidechain sheet (prefix-cache reusing fork). Usage: /btw [question]",
 		handler: handleBtwEntry,
 	});
 
 	pi.registerCommand("side", {
-		description: "Alias for /btw sidechain workspace. Usage: /side [question]",
+		description: "Alias for /btw centered sidechain sheet. Usage: /side [question]",
 		handler: handleBtwEntry,
 	});
 
@@ -1086,11 +1134,20 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw:inject", {
-		description: "Selectively reintegrate BTW output into the main editor. Usage: /btw:inject [last|summary|all]",
+		description: "Selectively reintegrate BTW output into the main editor and minimize. Usage: /btw:inject [last|summary|all]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
 			const scope = args.trim() === "all" || args.trim() === "summary" ? (args.trim() as "all" | "summary") : "last";
 			injectToMainEditor(ctx, scope);
+		},
+	});
+
+	pi.registerCommand("btw:copy", {
+		description: "Copy BTW output to clipboard via OSC 52. Usage: /btw:copy [last|summary|all]",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const scope = args.trim() === "all" || args.trim() === "summary" ? (args.trim() as "all" | "summary") : "last";
+			copyLastReply(ctx, scope);
 		},
 	});
 
@@ -1152,17 +1209,19 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw:layout", {
-		description: "Switch BTW workspace layout. Usage: /btw:layout [split|full|float]",
+		description: "Switch BTW sheet layout. Usage: /btw:layout [center|full]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
 			const val = args.trim().toLowerCase();
-			if (val === "split" || val === "full" || val === "float") {
+			if (val === "center" || val === "full") {
 				layoutMode = val;
+			} else if (val === "split" || val === "float") {
+				layoutMode = "center";
 			} else {
 				cycleLayout();
 			}
 			if (activePane) {
-				setTransientStatus(`Layout -> ${layoutMode}`, 2_000);
+				setTransientStatus(`View -> ${layoutMode}`, 2_000);
 				refreshPane();
 			} else {
 				await openOrFocusPane(ctx, { focus: true });
@@ -1191,6 +1250,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				text: truncateAscii(outputText, 8_000),
 				viaSubagentRunId: activeThread.promotedRunId,
 			});
+			if (!isPaneVisible()) {
+				unreadThreadIds.add(activeThread.id);
+				emitLedgerChanged(activeCtx);
+			}
 			setTransientStatus(`Promoted run ${activeThread.promotedRunId.slice(0, 8)} settled.`, 4_000);
 			refreshPane();
 		} else if (ev.kind === "jobs-changed" || ev.kind === "child-status") {
@@ -1201,7 +1264,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	// --- Level-Triggered Ledger & Viewport Coordination Bus ---
+	// --- Level-Triggered Ledger & Statusline Ambient Re-Entry Bus ---
 
 	const unsubLedgerReq = pi.events.on(BTW_LEDGER_REQUEST_EVENT, (raw: unknown) => {
 		const req = raw as Partial<BtwLedgerRequest> | undefined;
@@ -1218,22 +1281,17 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		pi.events.emit(`${BTW_LEDGER_REPLY_PREFIX}${req.requestId}`, reply);
 	});
 
-	const unsubViewportReq = pi.events.on(BTW_VIEWPORT_REQUEST_EVENT, () => {
-		if (activePane) {
-			activePane.emitViewportState(true);
-		} else {
-			pi.events.emit(BTW_VIEWPORT_EVENT, lastViewportPayload);
+	const unsubBtwOpen = pi.events.on(BTW_OPEN_EVENT, (raw: unknown) => {
+		if (!activeCtx) return;
+		const req = raw as Partial<BtwOpenRequest> | undefined;
+		if (req?.threadId) {
+			const loaded = store.getThread(req.threadId);
+			if (loaded) {
+				if (activeThread?.id !== loaded.id) disposeRuntime();
+				activeThread = loaded;
+			}
 		}
-	});
-
-	const unsubStatuslineLayout = pi.events.on(STATUSLINE_LAYOUT_EVENT, (raw: unknown) => {
-		const payload = raw as Partial<StatuslineLayoutPayload> | undefined;
-		if (!payload || typeof payload.footerRows !== "number" || !Number.isFinite(payload.footerRows)) return;
-		const nextRows = Math.max(1, Math.min(4, Math.round(payload.footerRows)));
-		if (nextRows !== syncedFooterRows) {
-			syncedFooterRows = nextRows;
-			refreshPane();
-		}
+		void openOrFocusPane(activeCtx, { focus: true });
 	});
 
 	// --- Parent Lifecycle Hooks ---
@@ -1251,12 +1309,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			const handle = activePane.getHandle();
 			if (!handle) return undefined;
 			if (handle.isHidden()) {
+				if (activeThread) unreadThreadIds.delete(activeThread.id);
 				handle.setHidden(false);
 				handle.focus();
-			} else if (handle.isFocused()) {
-				handle.unfocus();
+				emitLedgerChanged(activeCtx);
 			} else {
-				handle.focus();
+				// Honest modal toggle: always minimize to background instead of leaving an unfocused floating overlay
+				minimizePane();
 			}
 			refreshPane();
 			return { consume: true };
@@ -1269,23 +1328,16 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		store = new BtwThreadStore({ rootDir: config.storageDir, persistEphemeral: config.persistEphemeral });
 		store.pruneEphemeral(config.ephemeralMaxAgeMs);
 		layoutMode = config.defaultLayout;
-		splitWidthPercent = config.splitWidthPercent;
 		parentCacheTracker.setTtlMs(config.parentCacheTtlMs);
 		parentCacheTracker.touchParent();
 		overlapTracker.reset();
 		parentPrefixSnapshot = undefined;
+		unreadThreadIds.clear();
 		disposeRuntime();
 		activeThread = undefined;
 		bindTerminalShortcut(ctx);
 		pi.events.emit(BTW_LEDGER_READY_EVENT, { version: 1, sessionId: ctx.sessionManager.getSessionId() });
 		emitLedgerChanged(ctx);
-		emitViewportPayload({
-			version: 1,
-			open: false,
-			mode: "closed",
-			occludedRightCols: 0,
-			terminalCols: lastViewportPayload.terminalCols,
-		});
 	});
 
 	pi.on("context_with_system", (event, ctx) => {
@@ -1337,8 +1389,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("cache_warming_decision", (event) => {
-		// Keep the parent prompt cache warm while the operator is actively working in an open BTW pane
-		if (config.keepParentCacheWarm && activePane && !activePane.getHandle()?.isHidden() && event.action === "stop") {
+		// Keep the parent prompt cache warm while the operator is active in BTW or a BTW stream runs in background
+		const btwBusy = isPaneVisible() || Boolean(activeRuntime?.isStreaming()) || isDebating;
+		if (config.keepParentCacheWarm && btwBusy && event.action === "stop") {
 			return { action: "warm" };
 		}
 		return undefined;
@@ -1349,12 +1402,12 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		activeDebateAbort = undefined;
 		disposeRuntime();
 		closePane();
+		unreadThreadIds.clear();
 		unsubTerminalInput?.();
 		unsubTerminalInput = undefined;
 		unsubRpcLifecycle();
 		unsubLedgerReq();
-		unsubViewportReq();
-		unsubStatuslineLayout();
+		unsubBtwOpen();
 		rpc.dispose();
 		if (statusTimer) {
 			clearTimeout(statusTimer);

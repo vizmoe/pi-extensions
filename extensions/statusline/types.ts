@@ -161,6 +161,8 @@ export interface SessionUsageSnapshot {
 	btwCost?: number;
 	btwThreads?: number;
 	btwStreaming?: number;
+	btwUnread?: number;
+	btwHasDraft?: boolean;
 	/** Cumulative user rounds along the active session branch. */
 	userRounds?: number;
 }
@@ -359,6 +361,7 @@ export type FooterHitTargetId =
 	| "rounds"
 	| "ttft"
 	| "tokens_per_second"
+	| "btw"
 	| "session_total"
 	| "cwd"
 	| "git"

@@ -636,6 +636,8 @@ export class SubagentTracker {
 				mode,
 				streaming: t.streaming === true,
 				...(asNonEmptyString(t.streamingLabel) ? { streamingLabel: asNonEmptyString(t.streamingLabel) } : {}),
+				...(t.unread === true ? { unread: true } : {}),
+				...(t.hasDraft === true ? { hasDraft: true } : {}),
 				...(asNonEmptyString(t.promotedRunId) ? { promotedRunId: asNonEmptyString(t.promotedRunId) } : {}),
 				localUsage: {
 					input: finiteNonNeg(usageRec.input),
@@ -649,7 +651,12 @@ export class SubagentTracker {
 			});
 		}
 
-		const next: BtwLedgerSnapshot = { version: 1, sessionId, threads };
+		const next: BtwLedgerSnapshot = {
+			version: 1,
+			sessionId,
+			...(rec.minimized === true ? { minimized: true } : {}),
+			threads,
+		};
 		if (JSON.stringify(this.btwLedger) !== JSON.stringify(next)) {
 			this.btwLedger = next;
 			this.onChange();

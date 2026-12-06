@@ -152,10 +152,10 @@ function subagentCostSignature(subagentCost: SubagentCostSnapshot | undefined): 
 		const tSig = bl.threads
 			.map(
 				(t) =>
-					`${t.threadId}@${t.anchorLeafId ?? "r"}:${t.localUsage.input}:${t.localUsage.output}:${t.localUsage.cacheRead}:${t.localUsage.cacheWrite}:${t.localUsage.cost.toFixed(6)}:${t.localUsage.turns}:${t.streaming ? 1 : 0}`,
+					`${t.threadId}@${t.anchorLeafId ?? "r"}:${t.localUsage.input}:${t.localUsage.output}:${t.localUsage.cacheRead}:${t.localUsage.cacheWrite}:${t.localUsage.cost.toFixed(6)}:${t.localUsage.turns}:${t.streaming ? 1 : 0}:${t.unread ? 1 : 0}:${t.hasDraft ? 1 : 0}`,
 			)
 			.join(",");
-		parts.push(`btw:${bl.sessionId}:${tSig}`);
+		parts.push(`btw:${bl.sessionId}:${bl.minimized ? 1 : 0}:${tSig}`);
 	}
 	return parts.join(";");
 }
@@ -366,10 +366,14 @@ export function applySubagentCostOverlay(
 			let btwTurns = 0;
 			let btwThreads = 0;
 			let btwStreaming = 0;
+			let btwUnread = 0;
+			let btwHasDraft = false;
 
 			for (const t of ledger.threads) {
 				if (t.anchorLeafId !== null && !branchEntryIds.has(t.anchorLeafId)) continue;
 				if (t.streaming) btwStreaming += 1;
+				if (t.unread) btwUnread += 1;
+				if (t.hasDraft) btwHasDraft = true;
 				const u = t.localUsage;
 				const tTok = u.input + u.output + u.cacheRead + u.cacheWrite;
 				if (tTok > 0 || u.cost > 0 || u.turns > 0) {
@@ -397,6 +401,12 @@ export function applySubagentCostOverlay(
 			}
 			if (btwStreaming > 0) {
 				out.btwStreaming = btwStreaming;
+			}
+			if (btwUnread > 0) {
+				out.btwUnread = btwUnread;
+			}
+			if (btwHasDraft) {
+				out.btwHasDraft = true;
 			}
 		}
 	}

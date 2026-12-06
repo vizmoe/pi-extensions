@@ -650,6 +650,41 @@ function buildRoundsSegment(
 	};
 }
 
+function buildBtwSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	zone: RowZone = "right",
+): RenderedSegment | undefined {
+	const s = snap.sessionTotal;
+	const streaming = s.btwStreaming ?? 0;
+	const unread = s.btwUnread ?? 0;
+	const hasDraft = s.btwHasDraft === true;
+	if (streaming <= 0 && unread <= 0 && !hasDraft) return undefined;
+
+	let full: string;
+	let compact: string;
+	if (streaming > 0) {
+		const label = streaming > 1 ? `btw x${streaming}` : "btw";
+		full = `${theme.fg("accent", ICONS.spinner)}${iconGap(ICONS.spinner)}${theme.fg("accent", label)}`;
+		compact = full;
+	} else if (unread > 0) {
+		const label = unread > 1 ? `btw (${unread})` : "btw ready";
+		full = `${theme.fg("success", ICONS.clean)}${iconGap(ICONS.clean)}${theme.fg("accent", label)}`;
+		compact = `${theme.fg("success", ICONS.clean)}${iconGap(ICONS.clean)}${theme.fg("accent", unread > 1 ? `btw:${unread}` : "btw")}`;
+	} else {
+		full = `${theme.fg("accent", ICONS.rounds)}${iconGap(ICONS.rounds)}${theme.fg("muted", "btw draft")}`;
+		compact = `${theme.fg("accent", ICONS.rounds)}${iconGap(ICONS.rounds)}${theme.fg("muted", "btw")}`;
+	}
+
+	return {
+		id: "btw",
+		priority: 3,
+		zone,
+		droppable: true,
+		variants: { full, compact, minimal: compact },
+	};
+}
+
 function buildSessionTotalSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
@@ -658,31 +693,16 @@ function buildSessionTotalSegment(
 ): RenderedSegment | undefined {
 	if (!cfg.enabled) return undefined;
 	const s = snap.sessionTotal;
-	const btwActive = (s.btwStreaming ?? 0) > 0;
-	if (s.totalTokens <= 0 && s.cost <= 0 && !btwActive) return undefined;
-
-	const btwTag = btwActive
-		? `${theme.fg("accent", ICONS.spinner)}${iconGap(ICONS.spinner)}${theme.fg("accent", s.btwStreaming! > 1 ? `btw x${s.btwStreaming}` : "btw")}`
-		: "";
-	if (s.totalTokens <= 0 && s.cost <= 0) {
-		return {
-			id: "session_total",
-			priority: 4,
-			zone,
-			droppable: true,
-			variants: { full: btwTag, compact: btwTag, minimal: btwTag },
-		};
-	}
+	if (s.totalTokens <= 0 && s.cost <= 0) return undefined;
 
 	const spendTone = costTone(s.cost, "session");
 	const icon = paintTone(theme, spendTone === "text" ? "syntaxString" : spendTone, ICONS.sessionTotal);
 	const gap = iconGap(ICONS.sessionTotal);
 	const costStr = paintTone(theme, spendTone, formatCost(s.cost));
-	const btwPrefix = btwTag ? `${btwTag}${renderSep(theme)}` : "";
 
 	const fullText = cfg.showTokens
-		? `${btwPrefix}${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}  ${costStr}`
-		: `${btwPrefix}${icon}${gap}${costStr}`;
+		? `${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}  ${costStr}`
+		: `${icon}${gap}${costStr}`;
 
 	return {
 		id: "session_total",
@@ -691,7 +711,7 @@ function buildSessionTotalSegment(
 		droppable: true,
 		variants: {
 			full: fullText,
-			compact: `${btwPrefix}${icon}${gap}${costStr}`,
+			compact: `${icon}${gap}${costStr}`,
 			minimal: `${icon}${gap}${costStr}`,
 		},
 	};
@@ -1755,6 +1775,7 @@ export function renderStatuslineWithLayout(
 		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
+		const btwBadge = buildBtwSegment(theme, snap, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		const subagentsInline = buildSubagentInlineSegment(theme, snap, config.subagents, "right");
@@ -1769,6 +1790,7 @@ export function renderStatuslineWithLayout(
 				rounds,
 				ttft,
 				tps,
+				btwBadge,
 				sessionTotal,
 				quota,
 				git,
@@ -1781,7 +1803,7 @@ export function renderStatuslineWithLayout(
 	} else if (effectiveMaxLines >= 3) {
 		// Stratified 3-line base mode (default `auto` & `detailed`) + Row 4+ dynamic subagent & schedule rows.
 		// Row 1 (Control & Capacity):    [Left] Model · Thinking · Context [· Fast]                    [Right] Quota
-		// Row 2 (Telemetry & Execution): [Left] Execution (R<N> · 1t ...) / Last Round (R<N> · ...) · TTFT · tps [Right] Session Total
+		// Row 2 (Telemetry & Execution): [Left] Execution (R<N> · 1t ...) / Last Round (R<N> · ...) · TTFT · tps [Right] BTW Badge · Session Total
 		//                                (auto-collapses cleanly when idle with zero telemetry!)
 		// Row 3 (Workspace):             [Left] Dir · Git                                              [Right] Extensions
 		// Row 4+ (Subagents & Schedules): active/retained task rows + dedicated schedule row
@@ -1791,25 +1813,27 @@ export function renderStatuslineWithLayout(
 		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "left");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "left");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
+		const btwBadge = buildBtwSegment(theme, snap, "right");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "right");
 
 		rows.push([model, thinking, context, fastMode, quota].filter((s): s is RenderedSegment => s !== undefined));
-		rows.push([execution, lastRound, rounds, ttft, tps, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([execution, lastRound, rounds, ttft, tps, btwBadge, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
 		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	} else {
 		// Balanced 2-line base mode (`layout: "balanced"` or explicit `maxLines: 2`) + Row 3+ dynamic subagent & schedule rows
-		// Line 1: [Left] Model · Thinking · Context [· Fast]   [Center] Execution / Last Round (R<N> · ...) · TTFT · tok/s · Session Total   [Right] Quota
+		// Line 1: [Left] Model · Thinking · Context [· Fast]   [Center] Execution / Last Round (R<N> · ...) · TTFT · tok/s · BTW · Session Total   [Right] Quota
 		// Line 2: [Left] Dir · Git                             [Right] Extensions
 		const execution = buildExecutionSegment(theme, snap, config.execution, config.sessionTotal.enabled, "center");
 		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "center");
 		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
+		const btwBadge = buildBtwSegment(theme, snap, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 
 		rows.push(
-			[model, thinking, context, fastMode, execution, lastRound, rounds, ttft, tps, sessionTotal, quota].filter(
+			[model, thinking, context, fastMode, execution, lastRound, rounds, ttft, tps, btwBadge, sessionTotal, quota].filter(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);

@@ -1236,7 +1236,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
 
 
 def _run_s14(ctx: RunContext) -> dict[str, Any]:
-    """Joint statusline + pi-btw fullscreen split-pane Safe Area退让, shared Design Tokens, and bottom-dock baseline alignment."""
+    """Real Pi 1.8.0 centered BTW modal sheet: Clear-and-Center framing, Esc minimize & deterministic focus return, draft preservation, and ambient statusline badge."""
     tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s14-"))
     srv = MockMagpieServer(make_codex_payload())
     try:
@@ -1249,82 +1249,93 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
             "r2": [],
             "r3": [],
             "lines": [],
-            "safe_area_ok": False,
-            "baseline_ok": False,
+            "centered_ok": False,
             "shared_tokens_ok": False,
-            "restore_ok": False,
+            "focus_return_ok": False,
+            "draft_restored_ok": False,
+            "ambient_badge_ok": False,
         }
 
         def driver(screen: TerminalScreen, send_and_drain: Any) -> None:
-            # 1) Baseline full-width statusline before opening BTW
-            captured["r1"] = screen.slice_rows(screen.rows - 6, screen.rows)
-
-            # 2) Open BTW right-docked split pane
+            # 1) Open centered BTW modal sheet (`/btw`)
             send_and_drain("/btw\r", 1.2)
-            captured["r2"] = screen.slice_rows(screen.rows - 6, screen.rows)
-            split_lines = [screen.row_text(r) for r in range(screen.rows - 6, screen.rows)]
-            captured["lines"] = split_lines
+            full_open_rows = screen.slice_rows(0, screen.rows)
+            captured["r1"] = full_open_rows
+            open_texts = [screen.row_text(r) for r in range(screen.rows)]
+            captured["lines"] = open_texts
 
-            # Verify Safe Area: left side of divider contains intact quota `12%` & reset `4d13h`
-            footer_row1 = split_lines[-2]
-            divider_idx = footer_row1.find("┃")
-            if divider_idx == -1:
-                divider_idx = footer_row1.find("│")
-            if divider_idx > 40:
-                left_part = footer_row1[:divider_idx]
-                right_part = footer_row1[divider_idx + 1:]
-                captured["safe_area_ok"] = ("12%" in left_part) and ("4d13h" in left_part)
-                # Shared design tokens on right BTW footer: no ASCII pipe `|`, no idle `$0.0000`, uses `read-only` + `·`
-                right_all = "\n".join(l[divider_idx + 1:] for l in split_lines[-2:])
-                captured["shared_tokens_ok"] = (
-                    "|" not in right_all
-                    and "$0.0000" not in right_all
-                    and "read-only" in right_all
-                    and "·" in right_all
+            # Find top rounded corner `╭` and bottom rounded corner `╰` to prove true centered framing with margins
+            top_row = next((r for r, t in enumerate(open_texts) if "╭" in t and "╮" in t), -1)
+            bot_row = next((r for r, t in enumerate(open_texts) if "╰" in t and "╯" in t), -1)
+            if top_row >= 1 and bot_row > top_row + 8 and bot_row < screen.rows - 2:
+                left_col = open_texts[top_row].find("╭")
+                right_col = open_texts[top_row].find("╮")
+                modal_w = right_col - left_col + 1
+                # Centered horizontally (margins on both sides) + full statusline visible below modal
+                bottom_status = open_texts[screen.rows - 2]
+                captured["centered_ok"] = (
+                    left_col >= 10
+                    and right_col <= screen.cols - 10
+                    and 60 <= modal_w <= 118
+                    and ("codex 7d" in bottom_status or "12%" in bottom_status)
                 )
-                # Baseline alignment: both left & right composer bottom border sit on row -3 (2 footer rows below)
-                border_row = split_lines[-3]
-                captured["baseline_ok"] = "─" in border_row[:divider_idx] and "─" in border_row[divider_idx + 1:]
+                modal_footer = open_texts[bot_row - 1][left_col:right_col + 1]
+                captured["shared_tokens_ok"] = (
+                    "|" not in modal_footer
+                    and "$0.0000" not in modal_footer
+                    and "read-only" in modal_footer
+                    and "·" in modal_footer
+                )
 
-            # 3) Toggle focus back to main editor via Alt+/ while split stays visible
-            send_and_drain("\x1b/", 0.6)
-            captured["r3"] = screen.slice_rows(screen.rows - 6, screen.rows)
-
-            # 4) Close BTW and verify full-width restoration
-            send_and_drain("\x1b/", 0.4)
+            # 2) Type draft in BTW, press Esc to minimize, then type directly into main editor (proves deterministic focus return!)
+            send_and_drain("keep-my-draft", 0.4)
             send_and_drain("\x1b", 0.6)
-            restored = screen.row_text(screen.rows - 2)
-            captured["restore_ok"] = ("┃" not in restored) and ("codex 7d" in restored) and ("2 (7d1h)" in restored)
+            send_and_drain("hello-main", 0.6)
+            captured["r2"] = screen.slice_rows(screen.rows - 7, screen.rows)
+            after_min_texts = [screen.row_text(r) for r in range(screen.rows)]
+            after_min_all = "\n".join(after_min_texts)
+            captured["focus_return_ok"] = (
+                "╭" not in after_min_all
+                and "hello-main" in after_min_all
+                and "keep-my-draft" not in after_min_all
+            )
+            # Ambient `btw draft` re-entry badge visible on statusline Row 2 while minimized
+            captured["ambient_badge_ok"] = "btw draft" in "\n".join(after_min_texts[-4:])
+
+            # 3) Press Alt+/ to summon modal back and confirm draft survived intact
+            send_and_drain("\x1b/", 0.7)
+            captured["r3"] = screen.slice_rows(0, screen.rows)
+            reopen_texts = [screen.row_text(r) for r in range(screen.rows)]
+            captured["draft_restored_ok"] = any("keep-my-draft" in t for t in reopen_texts) and any("╭" in t for t in reopen_texts)
+
+            # 4) Clean teardown: minimize modal + clear main editor text so Pi exits cleanly with code 0
+            send_and_drain("\x1b", 0.3)
+            send_and_drain("\x15", 0.2)
 
         screen, rc = run_pi_pty_session(
             str(ctx.repo_root),
             str(demo_repo),
             cols=160,
-            rows=26,
+            rows=28,
             extra_args=["--tui-mode", "fullscreen", "--no-session"],
             env_overrides=env,
             settle_sec=2.2,
             driver=driver,
         )
 
+        # Audit full modal + minimized footer rows for zero overflow, zero bold SGR, and wide-icon spacing
         batches = [
-            (160, captured["r1"][-2:]),
-            (160, captured["r2"][-2:]),
-            (160, captured["r3"][-2:]),
+            (160, captured["r1"]),
+            (160, captured["r2"][-3:]),
+            (160, captured["r3"][-4:]),
         ]
         checks = audit_footer_grids(batches, ctx.wide_icons, rc)
         checks.extend([
             {
-                "id": "btw_safe_area",
-                "label": "Safe Area shrinks statusline cleanly",
-                "ok": bool(captured["safe_area_ok"]),
-                "detail": "quota 12% & 4d13h visible left of divider" if captured["safe_area_ok"] else "Quota clipped or missing left of split divider",
-            },
-            {
-                "id": "btw_baseline_align",
-                "label": "Dual-pane bottom dock baseline aligned",
-                "ok": bool(captured["baseline_ok"]),
-                "detail": "left editor & right btw> borders aligned on row -3" if captured["baseline_ok"] else "Composer bottom rules misaligned",
+                "id": "btw_centered_frame",
+                "label": "Clear-and-Center modal framing + margins",
+                "ok": bool(captured["centered_ok"]),
+                "detail": "Centered ╭─╮ rounded frame with surrounding margins & intact statusline below" if captured["centered_ok"] else "Modal not centered or missing margins/statusline",
             },
             {
                 "id": "btw_shared_tokens",
@@ -1333,28 +1344,40 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
                 "detail": "Nerd Font icons + middle-dot sep + progressive disclosure" if captured["shared_tokens_ok"] else "Legacy ASCII pipes or idle noise detected",
             },
             {
-                "id": "btw_restore_width",
-                "label": "Full-width statusline restored on close",
-                "ok": bool(captured["restore_ok"]),
-                "detail": "restored full quota + banked resets after Esc" if captured["restore_ok"] else "Statusline did not restore full width after close",
+                "id": "btw_focus_return",
+                "label": "Esc minimizes & returns focus to main editor",
+                "ok": bool(captured["focus_return_ok"]),
+                "detail": "`hello-main` landed 100% in main editor after Esc with modal minimized" if captured["focus_return_ok"] else "Focus failed to return cleanly to main editor after Esc",
+            },
+            {
+                "id": "btw_ambient_badge",
+                "label": "Ambient `btw draft` statusline badge",
+                "ok": bool(captured["ambient_badge_ok"]),
+                "detail": "Row 2 shows clickable `btw draft` re-entry pill while minimized" if captured["ambient_badge_ok"] else "Missing `btw draft` badge on statusline while minimized",
+            },
+            {
+                "id": "btw_draft_preserved",
+                "label": "Alt+/ reopens modal with draft preserved",
+                "ok": bool(captured["draft_restored_ok"]),
+                "detail": "Preserved `keep-my-draft` restored inside centered modal on Alt+/" if captured["draft_restored_ok"] else "Modal failed to reopen or lost composer draft",
             },
         ])
 
         ctx.render_png(
-            "s14_btw_split_coordination.png",
-            title="S14 · pi-statusline + pi-btw Fullscreen Split Coordination",
-            subtitle="pi 1.8.0 --tui-mode fullscreen · 160 cols · Safe Area width shrink · Shared Design Tokens · Baseline alignment",
+            "s14_btw_centered_modal.png",
+            title="S14 · pi-btw Centered Modal Sheet, Focus Return & Ambient Statusline Re-Entry",
+            subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Clear-and-Center rounded frame · Esc minimize + focus return · Alt+/ restore draft",
             sections=[
-                {"label": "1) Before /btw (full 160 cols: quota + banked resets on far right)", "rows": captured["r1"]},
-                {"label": "2) /btw split focused (statusline shrinks left of ┃ divider, zero clipping, aligned composer dock & shared tokens)", "rows": captured["r2"]},
-                {"label": "3) Alt+/ unfocused (main editor focused, divider dims to │, right BTW footer stays aligned)", "rows": captured["r3"]},
+                {"label": "1) /btw centered modal open (╭─╮ rounded frame, margins for Pass-Through Scroll, intact statusline below)", "rows": captured["r1"]},
+                {"label": "2) After typing `keep-my-draft` -> Esc minimize -> typing `hello-main` (100% in main editor + `btw draft` badge on Row 2)", "rows": captured["r2"]},
+                {"label": "3) Alt+/ reopens centered modal with `keep-my-draft` intact inside btw>", "rows": captured["r3"]},
             ],
         )
         return {
             "footerLines": captured["lines"],
             "exitCode": rc,
             "checks": checks,
-            "notes": "Real Pi 1.8.0 joint statusline + pi-btw split coordination: Safe Area inset, shared tokens, and baseline alignment",
+            "notes": "Real Pi 1.8.0 centered BTW modal sheet: Clear-and-Center framing, deterministic Esc focus return, ambient statusline re-entry badge, and draft preservation",
         }
     finally:
         srv.close()
@@ -1379,7 +1402,7 @@ SCENARIOS: list[ScenarioSpec] = [
     ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Row 4+ schedule row + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
     ScenarioSpec("S12", "s12_ttft_fullscreen_interactive", "Live TTFT & Fullscreen Mouse", "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation", ("usage", "layout", "interactive"), 160, False, _run_s12),
     ScenarioSpec("S13", "s13_execution_lifecycle", "In-Flight Phase & Turns", "Live tool_exec phase, multi-turn settle, compaction & truncation badges", ("usage", "layout", "execution"), 160, False, _run_s13),
-    ScenarioSpec("S14", "s14_btw_split_coordination", "BTW Split Coordination", "Safe Area width shrink, shared Design Tokens & baseline alignment", ("btw", "layout", "interactive"), 160, False, _run_s14),
+    ScenarioSpec("S14", "s14_btw_centered_modal", "BTW Centered Modal & Focus", "Clear-and-Center modal, Esc minimize/focus return, ambient statusline badge & draft restore", ("btw", "layout", "interactive"), 160, False, _run_s14),
 ]
 
 SCENARIO_BY_ID: dict[str, ScenarioSpec] = {s.id: s for s in SCENARIOS}
