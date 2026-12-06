@@ -223,8 +223,9 @@ describe("responsive multi-line statusline layout", () => {
 		assert.match(line1, /\uF135  max/);
 		assert.match(line1, /\uF1C0  473k\/500k \(94\.7%\)/);
 		assert.doesNotMatch(line1, /\uF066/); // default auto-compact indicator removed
-		assert.match(line1, /\uF04E  fast/);
-		assert.ok(lines[0]!.includes(paintTone(DARK_THEME, "amber", "fast")), "Active Fast Mode uses amber tone");
+		assert.match(line1, /· \uF0E7   /); // icon-only thunder Fast Mode indicator (no text)
+		assert.doesNotMatch(line1, /\bfast\b/i);
+		assert.ok(lines[0]!.includes(paintTone(DARK_THEME, "amber", "\uF0E7")), "Active Fast Mode uses amber thunder icon");
 		assert.match(line1, /\uF0E4  codex 7d [▏▎▍▌▋▊▉█]░+ 12% \uF021  4d13h/);
 		assert.match(line1, /\uF0D6  39k\b/);
 		assert.doesNotMatch(line1, /credits/i);
@@ -963,22 +964,24 @@ describe("responsive multi-line statusline layout", () => {
 			renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, lastRound: { ...RICH_SNAPSHOT.lastRound!, outcome: "aborted" } }, DEFAULT_CONFIG, 180)[1]!,
 		);
 		assert.match(abortedPlain, /aborted/);
-		// 4) Fast Mode OFF (supported) renders calm dim `off`, while unsupported providers omit the segment completely
+		// 4) Fast Mode OFF (supported) renders calm dim thunder icon (no text), while unsupported providers omit the segment completely
 		const fastOffSnap: StatusSnapshot = {
 			...RICH_SNAPSHOT,
 			fastMode: { supported: true, enabled: false, source: "magpie" },
 		};
 		const fastOffRow0 = renderStatusline(DARK_THEME, fastOffSnap, DEFAULT_CONFIG, 160)[0]!;
 		const fastOffPlain = stripVTControlCharacters(fastOffRow0);
-		assert.match(fastOffPlain, /\uF04E  off\b/);
-		assert.equal(fastOffRow0.includes(paintTone(DARK_THEME, "amber", "off")), false);
+		assert.match(fastOffPlain, /· \uF0E7   /);
+		assert.doesNotMatch(fastOffPlain, /\b(?:fast|off)\b/i);
+		assert.equal(fastOffRow0.includes(paintTone(DARK_THEME, "amber", "\uF0E7")), false);
+		assert.equal(fastOffRow0.includes(DARK_THEME.fg("dim", "\uF0E7")), true);
 
 		const noFastSnap: StatusSnapshot = {
 			...RICH_SNAPSHOT,
 			fastMode: undefined,
 		};
 		const noFastLayout = renderStatuslineWithLayout(DARK_THEME, noFastSnap, DEFAULT_CONFIG, 160);
-		assert.doesNotMatch(stripVTControlCharacters(noFastLayout.lines[0]!), /\uF04E/);
+		assert.doesNotMatch(stripVTControlCharacters(noFastLayout.lines[0]!), /\uF0E7/);
 		assert.equal(
 			noFastLayout.hitBoxes.some((b) => b.id === "fast_mode"),
 			false,

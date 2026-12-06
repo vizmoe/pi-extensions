@@ -17,7 +17,7 @@ export const ICONS = {
 	thinkingMax: "\uF135", // nf-fa-rocket
 	context: "\uF1C0", // nf-fa-database
 	autoCompact: "\uF066", // nf-fa-compress (active compaction phase)
-	fastMode: "\uF04E", // nf-fa-fast_forward
+	fastMode: "\uF0E7", // nf-fa-bolt (thunder icon-only Fast Mode indicator)
 	quota: "\uF0E4", // nf-fa-tachometer
 	reset: "\uF021", // nf-fa-refresh
 	clock: "\uF017", // nf-fa-clock_o

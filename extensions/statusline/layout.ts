@@ -197,32 +197,17 @@ function buildFastModeSegment(
 	cfg: StatuslineConfig["fastMode"],
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.fastMode?.supported) return undefined;
-	const gap = iconGap(ICONS.fastMode);
-	if (snap.fastMode.enabled) {
-		const icon = paintTone(theme, "amber", ICONS.fastMode);
-		const label = paintTone(theme, "amber", "fast");
-		return {
-			id: "fast_mode",
-			priority: 4,
-			zone: "left",
-			droppable: true,
-			variants: {
-				full: `${icon}${gap}${label}`,
-				compact: `${icon}${gap}${label}`,
-				minimal: icon,
-			},
-		};
-	}
-	const icon = theme.fg("dim", ICONS.fastMode);
-	const label = theme.fg("dim", "off");
+	const icon = snap.fastMode.enabled
+		? paintTone(theme, "amber", ICONS.fastMode)
+		: theme.fg("dim", ICONS.fastMode);
 	return {
 		id: "fast_mode",
 		priority: 4,
 		zone: "left",
 		droppable: true,
 		variants: {
-			full: `${icon}${gap}${label}`,
-			compact: `${icon}${gap}${label}`,
+			full: icon,
+			compact: icon,
 			minimal: icon,
 		},
 	};

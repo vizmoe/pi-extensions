@@ -377,18 +377,23 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 		const fs = createHarness("fullscreen");
 		try {
 			const footer = fs.getFooter();
-			const row0Off = stripVTControlCharacters(footer.render(160)[0]!);
-			assert.match(row0Off, /\uF04E  off\b/, "Codex model with Fast Mode off renders dim fast-forward + off");
+			const row0OffRaw = footer.render(160)[0]!;
+			const row0Off = stripVTControlCharacters(row0OffRaw);
+			assert.match(row0Off, /· \uF0E7/, "Codex model with Fast Mode off renders dim icon-only thunderbolt");
+			assert.doesNotMatch(row0Off, /\b(?:fast|off)\b/i);
+			assert.equal(row0OffRaw.includes(DARK_THEME.fg("dim", "\uF0E7")), true);
 
 			// No override yet -> before_provider_request leaves payload untouched
 			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
 
 			// Left-click fast_mode -> toggles ON, flashes [fast], and injects service_tier: "priority"
-			const fastCol = row0Off.indexOf("\uF04E");
+			const fastCol = row0Off.indexOf("\uF0E7");
 			assert.ok(fastCol > 0);
 			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "left" }));
-			const row0On = stripVTControlCharacters(footer.render(160)[0]!);
-			assert.match(row0On, /\uF04E  fast \[fast\]/);
+			const row0OnRaw = footer.render(160)[0]!;
+			const row0On = stripVTControlCharacters(row0OnRaw);
+			assert.match(row0On, /\uF0E7  \[fast\]/);
+			assert.equal(row0OnRaw.includes(DARK_THEME.fg("dim", "\uF0E7")), false);
 			const priorityPayload = fs.emit("before_provider_request", {
 				type: "before_provider_request",
 				payload: { model: "codex/gpt-6.2-astra" },
@@ -397,8 +402,10 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 
 			// Right-click fast_mode -> resets back to auto (Magpie default = off)
 			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "right" }));
-			const row0Auto = stripVTControlCharacters(footer.render(160)[0]!);
-			assert.match(row0Auto, /\uF04E  off \[auto\]/);
+			const row0AutoRaw = footer.render(160)[0]!;
+			const row0Auto = stripVTControlCharacters(row0AutoRaw);
+			assert.match(row0Auto, /\uF0E7  \[auto\]/);
+			assert.equal(row0AutoRaw.includes(DARK_THEME.fg("dim", "\uF0E7")), true);
 			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
 
 			// Switching to unsupported provider hides Fast Mode completely
@@ -410,7 +417,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				contextWindow: 256_000,
 			});
 			const row0Grok = stripVTControlCharacters(footer.render(160)[0]!);
-			assert.doesNotMatch(row0Grok, /\uF04E/, "Unsupported providers must not show Fast Mode");
+			assert.doesNotMatch(row0Grok, /\uF0E7/, "Unsupported providers must not show Fast Mode");
 		} finally {
 			fs.cleanup();
 			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
