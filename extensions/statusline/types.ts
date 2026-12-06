@@ -31,6 +31,9 @@ export interface StatuslineConfig {
 	ttft: {
 		enabled: boolean;
 	};
+	execution: {
+		enabled: boolean;
+	};
 	lastRound: {
 		enabled: boolean;
 		showCache: boolean;
@@ -60,6 +63,51 @@ export interface ContextSnapshot {
 	contextWindow: number;
 	percent: number | null;
 	autoCompactEnabled?: boolean;
+	/** Number of context compactions along the active session branch. */
+	compactionCount?: number;
+}
+
+export type RoundOutcome = "completed" | "running" | "truncated" | "aborted" | "error";
+
+export type ExecutionPhase =
+	| "prefill"
+	| "thinking"
+	| "streaming"
+	| "tool_exec"
+	| "compacting"
+	| "retrying"
+	| "awaiting_input";
+
+export interface ActiveExecutionSnapshot {
+	phase: ExecutionPhase;
+	/** 1-based current agent-loop turn count (`turnIndex + 1`); 0 for standalone idle compaction. */
+	turnNumber: number;
+	/** Epoch ms when the active run (or standalone compaction) started. */
+	startedAtMs: number;
+	/** Top-level tool executions currently in flight. */
+	activeToolCount: number;
+	/** Name of the longest-running in-flight tool, if any. */
+	primaryToolName?: string;
+	/** Epoch ms when `primaryToolName` started (for >=30s amber hang cue). */
+	primaryToolStartedAtMs?: number;
+	/** Completed tool calls in this run so far. */
+	completedToolCalls: number;
+	/** Failed tool calls (`isError === true`) in this run so far. */
+	toolErrorCount: number;
+	/** Last provider HTTP error status when retrying (e.g. 429, 503). */
+	retryHttpStatus?: number;
+	/** Consecutive/total error HTTP retry attempts in this run. */
+	retryCount: number;
+	/** Epoch ms when HTTP Retry-After expires, if provided. */
+	retryAfterAtMs?: number;
+	/** Trigger reason when `phase === "compacting"`. */
+	compactionReason?: "manual" | "threshold" | "overflow";
+	/** Blocking UI prompt kind when `phase === "awaiting_input"`. */
+	promptKind?: string;
+	/** Queued mid-flight steer messages awaiting the next turn boundary. */
+	queuedSteerCount: number;
+	/** Queued follow-up messages awaiting settlement. */
+	queuedFollowUpCount: number;
 }
 
 export interface RoundUsageSnapshot {
@@ -69,11 +117,21 @@ export interface RoundUsageSnapshot {
 	cacheWrite: number;
 	cost: number;
 	responses: number;
-	partial: boolean;
+	outcome: RoundOutcome;
 	/** End-to-end wall-clock execution duration of the round (ms), excluding detached background subagents. */
 	durationMs?: number;
 	/** Summed active LLM inference duration across assistant responses in this round (ms). */
 	inferenceMs?: number;
+	/** Critical-path tool execution wall time (ms), computed as the union of overlapping tool intervals. */
+	toolWallMs?: number;
+	/** Non-work wait time (ms) spent in HTTP retry backoff or human-in-the-loop UI prompts. */
+	waitMs?: number;
+	/** Total tool calls observed in this round. */
+	toolCalls?: number;
+	/** Failed tool calls (`isError === true`) observed in this round. */
+	toolErrors?: number;
+	/** Provider HTTP retry attempts (429/5xx) observed in this round. */
+	retryCount?: number;
 }
 
 export interface SessionUsageSnapshot {
@@ -85,6 +143,8 @@ export interface SessionUsageSnapshot {
 	cost: number;
 	subagentRuns: number;
 	subagentCost: number;
+	/** Cumulative user rounds along the active session branch. */
+	userRounds?: number;
 }
 
 export interface OutputRateSnapshot {
@@ -238,6 +298,7 @@ export interface StatusSnapshot {
 	quota?: QuotaSnapshot;
 	outputRate?: OutputRateSnapshot;
 	ttft?: TtftSnapshot;
+	execution?: ActiveExecutionSnapshot;
 	lastRound?: RoundUsageSnapshot;
 	sessionTotal: SessionUsageSnapshot;
 	git: GitStatusSnapshot;
@@ -250,6 +311,7 @@ export type FooterHitTargetId =
 	| "thinking"
 	| "context"
 	| "quota"
+	| "execution"
 	| "last_round"
 	| "ttft"
 	| "tokens_per_second"

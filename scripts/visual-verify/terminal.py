@@ -771,9 +771,17 @@ class _ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 class MockMagpieServer:
     """Thread-safe ephemeral HTTP server serving `/v1/magpie/quotas` and optional deterministic SSE `/v1/chat/completions`."""
 
-    def __init__(self, payload: dict[str, Any], chat_ttft_sec: float | None = None) -> None:
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        chat_ttft_sec: float | None = None,
+        chat_turns: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.payload = payload
         self.chat_ttft_sec = chat_ttft_sec
+        self.chat_turns = list(chat_turns) if chat_turns else None
+        self._turn_idx = 0
+        self._lock = threading.Lock()
         parent = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -795,50 +803,118 @@ class MockMagpieServer:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
-                if parent.chat_ttft_sec is not None and self.path.startswith("/v1/chat/completions"):
+                if (parent.chat_ttft_sec is not None or parent.chat_turns is not None) and self.path.startswith("/v1/chat/completions"):
                     try:
                         req_body = json.loads(raw.decode("utf-8"))
                     except Exception:
                         req_body = {}
                     model_id = str(req_body.get("model") or "codex/gpt-6.2-astra")
+
+                    turn_spec: dict[str, Any] | None = None
+                    if parent.chat_turns is not None:
+                        with parent._lock:
+                            idx = min(parent._turn_idx, len(parent.chat_turns) - 1)
+                            parent._turn_idx += 1
+                            turn_spec = parent.chat_turns[idx]
+
+                    if turn_spec and turn_spec.get("kind") == "http_error":
+                        status = int(turn_spec.get("status", 429))
+                        body = json.dumps({"error": {"message": "Rate limited"}}).encode("utf-8")
+                        self.send_response(status)
+                        self.send_header("Content-Type", "application/json")
+                        if turn_spec.get("retry_after"):
+                            self.send_header("Retry-After", str(turn_spec["retry_after"]))
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
 
-                    time.sleep(max(0.05, parent.chat_ttft_sec))
-                    chunks = [
-                        {
-                            "id": "chatcmpl-vv-1",
-                            "object": "chat.completion.chunk",
-                            "created": 1796512000,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Pong! "}, "finish_reason": None}],
-                        },
-                        {
-                            "id": "chatcmpl-vv-1",
-                            "object": "chat.completion.chunk",
-                            "created": 1796512000,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {"content": "Statusline telemetry verified."}, "finish_reason": None}],
-                        },
-                        {
-                            "id": "chatcmpl-vv-1",
-                            "object": "chat.completion.chunk",
-                            "created": 1796512000,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                            "usage": {
-                                "prompt_tokens": 24800,
-                                "completion_tokens": 184,
-                                "total_tokens": 24984,
-                                "prompt_tokens_details": {"cached_tokens": 18200},
+                    ttft = float(turn_spec.get("ttft_sec", 0.15)) if turn_spec else max(0.05, parent.chat_ttft_sec or 0.15)
+                    time.sleep(max(0.02, ttft))
+
+                    if turn_spec and turn_spec.get("kind") == "tool_call":
+                        call_id = str(turn_spec.get("call_id", "call_vv_1"))
+                        tool_name = str(turn_spec.get("tool_name", "bash"))
+                        tool_args = json.dumps(turn_spec.get("arguments", {"command": "sleep 1.4 && echo ok"}))
+                        chunks = [
+                            {
+                                "id": f"chatcmpl-{call_id}",
+                                "object": "chat.completion.chunk",
+                                "created": 1796512000,
+                                "model": model_id,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": call_id,
+                                                    "type": "function",
+                                                    "function": {"name": tool_name, "arguments": tool_args},
+                                                }
+                                            ],
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
                             },
-                        },
-                    ]
+                            {
+                                "id": f"chatcmpl-{call_id}",
+                                "object": "chat.completion.chunk",
+                                "created": 1796512000,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                                "usage": {
+                                    "prompt_tokens": 22000,
+                                    "completion_tokens": 42,
+                                    "total_tokens": 22042,
+                                    "prompt_tokens_details": {"cached_tokens": 16000},
+                                },
+                            },
+                        ]
+                    else:
+                        text = str(turn_spec.get("text", "Pong! Statusline telemetry verified.")) if turn_spec else "Pong! Statusline telemetry verified."
+                        mid = max(1, len(text) // 2)
+                        chunks = [
+                            {
+                                "id": "chatcmpl-vv-1",
+                                "object": "chat.completion.chunk",
+                                "created": 1796512000,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {"role": "assistant", "content": text[:mid]}, "finish_reason": None}],
+                            },
+                            {
+                                "id": "chatcmpl-vv-1",
+                                "object": "chat.completion.chunk",
+                                "created": 1796512000,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {"content": text[mid:]}, "finish_reason": None}],
+                            },
+                            {
+                                "id": "chatcmpl-vv-1",
+                                "object": "chat.completion.chunk",
+                                "created": 1796512000,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                "usage": {
+                                    "prompt_tokens": 24800,
+                                    "completion_tokens": 184,
+                                    "total_tokens": 24984,
+                                    "prompt_tokens_details": {"cached_tokens": 18200},
+                                },
+                            },
+                        ]
+
                     for idx, ch in enumerate(chunks):
-                        if idx == 1:
+                        if idx == 1 and not (turn_spec and turn_spec.get("kind") == "tool_call"):
                             time.sleep(0.08)
                         frame = f"data: {json.dumps(ch)}\n\n".encode("utf-8")
                         self.wfile.write(frame)

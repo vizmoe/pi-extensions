@@ -1,6 +1,14 @@
 import type { AssistantMessage, AssistantMessageEvent, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { OutputRateSnapshot, RoundUsageSnapshot, SessionUsageSnapshot, TtftSnapshot } from "./types.ts";
+import type {
+	ActiveExecutionSnapshot,
+	ExecutionPhase,
+	OutputRateSnapshot,
+	RoundOutcome,
+	RoundUsageSnapshot,
+	SessionUsageSnapshot,
+	TtftSnapshot,
+} from "./types.ts";
 
 type SessionReader = ExtensionContext["sessionManager"];
 
@@ -80,7 +88,24 @@ interface RoundAccumulator extends RoundUsageSnapshot {
 	startTs?: number;
 	lastEndTs?: number;
 	inferenceSumMs: number;
+	toolCallCount: number;
+	toolErrorCount: number;
 	userEntryId: string;
+}
+
+function outcomeFromStopReason(stopReason: string): RoundOutcome {
+	switch (stopReason) {
+		case "length":
+			return "truncated";
+		case "aborted":
+			return "aborted";
+		case "error":
+			return "error";
+		case "toolUse":
+			return "running";
+		default:
+			return "completed";
+	}
 }
 
 function finalizeRoundAccumulator(acc: RoundAccumulator | undefined): RoundUsageSnapshot | undefined {
@@ -105,9 +130,11 @@ function finalizeRoundAccumulator(acc: RoundAccumulator | undefined): RoundUsage
 		cacheWrite: acc.cacheWrite,
 		cost: acc.cost,
 		responses: acc.responses,
-		partial: acc.partial,
+		outcome: acc.outcome,
 		...(durationMs !== undefined && durationMs > 0 ? { durationMs } : {}),
 		...(inferenceMs !== undefined && inferenceMs > 0 ? { inferenceMs } : {}),
+		...(acc.toolCallCount > 0 ? { toolCalls: acc.toolCallCount } : {}),
+		...(acc.toolErrorCount > 0 ? { toolErrors: acc.toolErrorCount } : {}),
 	};
 }
 
@@ -124,11 +151,19 @@ export function computeLastRoundUsage(branchEntries: readonly SessionEntry[]): R
 function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 	round: RoundUsageSnapshot | undefined;
 	userEntryId: string | undefined;
+	userRounds: number;
+	compactionCount: number;
 } {
 	let previous: RoundAccumulator | undefined;
 	let current: RoundAccumulator | undefined;
+	let userRounds = 0;
+	let compactionCount = 0;
 
 	for (const entry of branchEntries) {
+		if (entry.type === "compaction") {
+			compactionCount += 1;
+			continue;
+		}
 		if (entry.type === "usage") {
 			if (current) addUsage(current, entry.usage);
 			continue;
@@ -138,6 +173,7 @@ function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 		const msg = entry.message;
 		const entryTs = parseEntryTimestampMs(entry);
 		if (msg.role === "user") {
+			userRounds += 1;
 			if (current && current.responses > 0) previous = current;
 			current = {
 				input: 0,
@@ -146,10 +182,12 @@ function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 				cacheWrite: 0,
 				cost: 0,
 				responses: 0,
-				partial: false,
+				outcome: "completed",
 				startTs: entryTs,
 				lastEndTs: undefined,
 				inferenceSumMs: 0,
+				toolCallCount: 0,
+				toolErrorCount: 0,
 				userEntryId: entry.id,
 			};
 		} else if (msg.role === "assistant" && current) {
@@ -160,9 +198,10 @@ function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 			if (entryTs !== undefined) {
 				current.lastEndTs = entryTs;
 			}
-			current.partial =
-				msg.stopReason === "toolUse" || msg.stopReason === "error" || msg.stopReason === "aborted";
+			current.outcome = outcomeFromStopReason(msg.stopReason);
 		} else if (msg.role === "toolResult" && current) {
+			current.toolCallCount += 1;
+			if (msg.isError) current.toolErrorCount += 1;
 			if (msg.usage) addUsage(current, msg.usage);
 			if (entryTs !== undefined) current.lastEndTs = entryTs;
 		}
@@ -172,6 +211,8 @@ function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 	return {
 		round: finalizeRoundAccumulator(chosen),
 		userEntryId: chosen?.userEntryId,
+		userRounds,
+		compactionCount,
 	};
 }
 
@@ -231,6 +272,75 @@ export function computeLatestOutputRate(
  * Tracks monotonic response timing for live assistant messages as a fallback if a provider
  * does not attach `AssistantMessage.durationMs`, and caches computed session/round/rate stats.
  */
+interface ActiveToolState {
+	toolName: string;
+	startedAtEpochMs: number;
+	startedAtMonoMs: number;
+	isNested: boolean;
+}
+
+interface SettledRoundMeta {
+	durationMs: number;
+	toolWallMs: number;
+	waitMs: number;
+	toolCalls: number;
+	toolErrors: number;
+	retryCount: number;
+	aborted: boolean;
+}
+
+interface ActiveRunState {
+	phase: ExecutionPhase;
+	turnNumber: number;
+	startedAtEpochMs: number;
+	startedAtMonoMs: number;
+	activeTools: Map<string, ActiveToolState>;
+	toolBurstStartMonoMs?: number;
+	toolWallMs: number;
+	completedToolCalls: number;
+	toolErrorCount: number;
+	retryHttpStatus?: number;
+	retryCount: number;
+	retryAfterAtMs?: number;
+	retryWaitStartMonoMs?: number;
+	humanWaitStartMonoMs?: number;
+	waitMs: number;
+	phaseBeforeCompaction?: ExecutionPhase;
+	compactionReason?: "manual" | "threshold" | "overflow";
+	phaseBeforePrompt?: ExecutionPhase;
+	promptKind?: string;
+	queuedSteerCount: number;
+	queuedFollowUpCount: number;
+	standaloneCompaction?: boolean;
+}
+
+function parseRetryAfterMs(headers: Record<string, string> | undefined, nowEpochMs: number): number | undefined {
+	if (!headers) return undefined;
+	let raw: string | undefined;
+	for (const [k, v] of Object.entries(headers)) {
+		if (k.toLowerCase() === "retry-after") {
+			raw = v;
+			break;
+		}
+	}
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed) return undefined;
+	if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+		const sec = Number(trimmed);
+		if (Number.isFinite(sec) && sec > 0) return nowEpochMs + Math.round(sec * 1000);
+		return undefined;
+	}
+	const parsed = Date.parse(trimmed);
+	if (Number.isFinite(parsed) && parsed > nowEpochMs) return parsed;
+	return undefined;
+}
+
+/**
+ * Tracks monotonic response timing, live TTFT/stalls, streaming context tokens,
+ * and active agent-loop supervisory execution state (phases, turns, tool fan-out,
+ * HTTP retry backpressure, HITL prompts, compaction, and critical-path intervals).
+ */
 export class UsageTracker {
 	private activeStartMs: number | undefined;
 	private activeTurnStartMs: number | undefined;
@@ -242,9 +352,9 @@ export class UsageTracker {
 	private liveTtft: TtftSnapshot | undefined;
 	private liveStreamContextTokens: number | undefined;
 	private lastStreamContextEmitMs = 0;
-	private liveRoundStartMs: number | undefined;
+	private activeRun: ActiveRunState | undefined;
 	private liveRoundActiveUserId: string | undefined;
-	private readonly liveRoundDurations = new Map<string, number>();
+	private readonly settledRoundMeta = new Map<string, SettledRoundMeta>();
 	private liveRate: OutputRateSnapshot | undefined;
 	private cachedKey: string | undefined;
 	private cachedResult:
@@ -253,6 +363,8 @@ export class UsageTracker {
 				lastRound: RoundUsageSnapshot | undefined;
 				outputRate: OutputRateSnapshot | undefined;
 				ttft: TtftSnapshot | undefined;
+				execution: ActiveExecutionSnapshot | undefined;
+				compactionCount: number;
 				liveStreamContextTokens: number | undefined;
 		  }
 		| undefined;
@@ -262,9 +374,9 @@ export class UsageTracker {
 		this.activeTurnStartMs = undefined;
 		this.resetActiveStream();
 		this.liveTtft = undefined;
-		this.liveRoundStartMs = undefined;
+		this.activeRun = undefined;
 		this.liveRoundActiveUserId = undefined;
-		this.liveRoundDurations.clear();
+		this.settledRoundMeta.clear();
 		this.liveRate = undefined;
 		this.invalidate();
 	}
@@ -284,28 +396,296 @@ export class UsageTracker {
 		this.cachedResult = undefined;
 	}
 
-	onAgentStart(nowMs = performance.now()): void {
-		this.liveRoundStartMs = nowMs;
+	isRunning(): boolean {
+		return this.activeRun !== undefined;
+	}
+
+	onSessionTree(): void {
+		// Switching branches invalidates branch-scoped counts and clears any stale transient run overlay
+		if (this.activeRun?.standaloneCompaction) {
+			this.activeRun = undefined;
+		}
+		this.invalidate();
+	}
+
+	onAgentStart(nowMonoMs = performance.now(), nowEpochMs = Date.now()): void {
+		this.activeRun = {
+			phase: "prefill",
+			turnNumber: 1,
+			startedAtEpochMs: nowEpochMs,
+			startedAtMonoMs: nowMonoMs,
+			activeTools: new Map(),
+			toolWallMs: 0,
+			completedToolCalls: 0,
+			toolErrorCount: 0,
+			retryCount: 0,
+			waitMs: 0,
+			queuedSteerCount: 0,
+			queuedFollowUpCount: 0,
+		};
 		this.liveRoundActiveUserId = undefined;
 		this.invalidate();
 	}
 
-	onTurnStart(nowMs = performance.now()): void {
-		this.activeTurnStartMs = nowMs;
+	onTurnStart(turnIndex = 0, nowMonoMs = performance.now(), nowEpochMs = Date.now()): void {
+		this.activeTurnStartMs = nowMonoMs;
 		this.resetActiveStream();
+		if (!this.activeRun || this.activeRun.standaloneCompaction) {
+			this.onAgentStart(nowMonoMs, nowEpochMs);
+		}
+		if (this.activeRun) {
+			this.activeRun.turnNumber = Math.max(1, turnIndex + 1);
+			// Steer messages are delivered at the turn boundary
+			if (turnIndex > 0) {
+				this.activeRun.queuedSteerCount = 0;
+			}
+			this.closeRetryWait(this.activeRun, nowMonoMs);
+			if (this.activeRun.phase !== "compacting" && this.activeRun.phase !== "awaiting_input") {
+				this.activeRun.phase = "prefill";
+			}
+		}
+		this.invalidate();
 	}
 
-	onAgentSettled(branchEntries: readonly SessionEntry[], nowMs = performance.now()): void {
+	onTurnEnd(pendingMessageCount: number): void {
+		if (!this.activeRun) return;
+		if (pendingMessageCount <= 0) {
+			this.activeRun.queuedSteerCount = 0;
+			this.activeRun.queuedFollowUpCount = 0;
+		} else {
+			// Cap local counters against authoritative pendingMessages count
+			const totalLocal = this.activeRun.queuedSteerCount + this.activeRun.queuedFollowUpCount;
+			if (totalLocal > pendingMessageCount) {
+				const excess = totalLocal - pendingMessageCount;
+				const dropSteer = Math.min(this.activeRun.queuedSteerCount, excess);
+				this.activeRun.queuedSteerCount -= dropSteer;
+				this.activeRun.queuedFollowUpCount = Math.max(0, this.activeRun.queuedFollowUpCount - (excess - dropSteer));
+			} else if (totalLocal === 0) {
+				this.activeRun.queuedFollowUpCount = pendingMessageCount;
+			}
+		}
+		this.invalidate();
+	}
+
+	onQueuedInput(behavior: "steer" | "followUp"): boolean {
+		if (!this.activeRun || this.activeRun.standaloneCompaction) return false;
+		if (behavior === "steer") {
+			this.activeRun.queuedSteerCount += 1;
+		} else {
+			this.activeRun.queuedFollowUpCount += 1;
+		}
+		this.invalidate();
+		return true;
+	}
+
+	onToolStart(
+		toolCallId: string,
+		toolName: string,
+		parentToolCallId?: string,
+		nowMonoMs = performance.now(),
+		nowEpochMs = Date.now(),
+	): boolean {
+		if (!this.activeRun || this.activeRun.standaloneCompaction) return false;
+		const isNested = Boolean(parentToolCallId);
+		const hadTopLevel = this.countTopLevelTools(this.activeRun) > 0;
+		this.activeRun.activeTools.set(toolCallId, {
+			toolName,
+			startedAtEpochMs: nowEpochMs,
+			startedAtMonoMs: nowMonoMs,
+			isNested,
+		});
+		if (!isNested && !hadTopLevel) {
+			this.activeRun.toolBurstStartMonoMs = nowMonoMs;
+		}
+		if (this.activeRun.phase !== "compacting" && this.activeRun.phase !== "awaiting_input") {
+			this.activeRun.phase = "tool_exec";
+		}
+		this.invalidate();
+		return true;
+	}
+
+	onToolEnd(
+		toolCallId: string,
+		isError: boolean,
+		reportedDurationMs?: number,
+		nowMonoMs = performance.now(),
+	): boolean {
+		if (!this.activeRun || this.activeRun.standaloneCompaction) return false;
+		const state = this.activeRun.activeTools.get(toolCallId);
+		this.activeRun.activeTools.delete(toolCallId);
+
+		// Only count top-level tools in critical-path wall union & user-visible tool tally
+		if (!state?.isNested) {
+			this.activeRun.completedToolCalls += 1;
+			if (isError) this.activeRun.toolErrorCount += 1;
+
+			if (this.countTopLevelTools(this.activeRun) === 0 && this.activeRun.toolBurstStartMonoMs !== undefined) {
+				const burstWall = Math.max(0, Math.round(nowMonoMs - this.activeRun.toolBurstStartMonoMs));
+				const fallback = finiteNonNeg(reportedDurationMs);
+				this.activeRun.toolWallMs += burstWall > 0 ? burstWall : Math.round(fallback);
+				this.activeRun.toolBurstStartMonoMs = undefined;
+				if (this.activeRun.phase === "tool_exec") {
+					this.activeRun.phase = "prefill";
+				}
+			}
+		} else if (isError) {
+			this.activeRun.toolErrorCount += 1;
+		}
+
+		this.invalidate();
+		return true;
+	}
+
+	onProviderResponse(
+		status: number,
+		headers: Record<string, string> | undefined,
+		nowMonoMs = performance.now(),
+		nowEpochMs = Date.now(),
+	): boolean {
+		if (!this.activeRun || this.activeRun.standaloneCompaction) return false;
+		if (status === 429 || status >= 500) {
+			this.activeRun.retryCount += 1;
+			this.activeRun.retryHttpStatus = status;
+			this.activeRun.retryAfterAtMs = parseRetryAfterMs(headers, nowEpochMs);
+			if (this.activeRun.retryWaitStartMonoMs === undefined) {
+				this.activeRun.retryWaitStartMonoMs = nowMonoMs;
+			}
+			if (this.activeRun.phase !== "compacting" && this.activeRun.phase !== "awaiting_input") {
+				this.activeRun.phase = "retrying";
+			}
+			this.invalidate();
+			return true;
+		}
+		if (status >= 200 && status < 300) {
+			const wasRetrying =
+				this.activeRun.phase === "retrying" || this.activeRun.retryWaitStartMonoMs !== undefined;
+			this.closeRetryWait(this.activeRun, nowMonoMs);
+			this.activeRun.retryHttpStatus = undefined;
+			this.activeRun.retryAfterAtMs = undefined;
+			if (this.activeRun.phase === "retrying") {
+				this.activeRun.phase = "prefill";
+			}
+			if (wasRetrying) {
+				this.invalidate();
+				return true;
+			}
+		}
+		return false;
+	}
+
+	onCompactionStart(
+		reason: "manual" | "threshold" | "overflow",
+		nowMonoMs = performance.now(),
+		nowEpochMs = Date.now(),
+	): boolean {
+		if (this.activeRun && !this.activeRun.standaloneCompaction) {
+			if (this.activeRun.phase !== "compacting") {
+				this.activeRun.phaseBeforeCompaction = this.activeRun.phase;
+			}
+			this.activeRun.phase = "compacting";
+			this.activeRun.compactionReason = reason;
+		} else {
+			this.activeRun = {
+				phase: "compacting",
+				turnNumber: 0,
+				startedAtEpochMs: nowEpochMs,
+				startedAtMonoMs: nowMonoMs,
+				activeTools: new Map(),
+				toolWallMs: 0,
+				completedToolCalls: 0,
+				toolErrorCount: 0,
+				retryCount: 0,
+				waitMs: 0,
+				compactionReason: reason,
+				queuedSteerCount: 0,
+				queuedFollowUpCount: 0,
+				standaloneCompaction: true,
+			};
+		}
+		this.invalidate();
+		return true;
+	}
+
+	onCompactionEnd(): boolean {
+		if (!this.activeRun) {
+			this.invalidate();
+			return false;
+		}
+		if (this.activeRun.standaloneCompaction) {
+			this.activeRun = undefined;
+		} else if (this.activeRun.phase === "compacting") {
+			this.activeRun.phase = this.activeRun.phaseBeforeCompaction ?? "prefill";
+			this.activeRun.phaseBeforeCompaction = undefined;
+			this.activeRun.compactionReason = undefined;
+		}
+		this.invalidate();
+		return true;
+	}
+
+	onUiPromptStart(kind: string, nowMonoMs = performance.now()): boolean {
+		// Only surface awaiting_input during an active agent run (never for idle user dialogs like model picker)
+		if (!this.activeRun || this.activeRun.standaloneCompaction) return false;
+		if (this.activeRun.phase !== "awaiting_input") {
+			this.activeRun.phaseBeforePrompt = this.activeRun.phase;
+		}
+		this.activeRun.phase = "awaiting_input";
+		this.activeRun.promptKind = kind;
+		if (this.activeRun.humanWaitStartMonoMs === undefined) {
+			this.activeRun.humanWaitStartMonoMs = nowMonoMs;
+		}
+		this.invalidate();
+		return true;
+	}
+
+	onUiPromptEnd(nowMonoMs = performance.now()): boolean {
+		if (!this.activeRun || this.activeRun.standaloneCompaction) return false;
+		this.closeHumanWait(this.activeRun, nowMonoMs);
+		if (this.activeRun.phase === "awaiting_input") {
+			this.activeRun.phase =
+				this.activeRun.phaseBeforePrompt ??
+				(this.countTopLevelTools(this.activeRun) > 0 ? "tool_exec" : "prefill");
+			this.activeRun.phaseBeforePrompt = undefined;
+			this.activeRun.promptKind = undefined;
+		}
+		this.invalidate();
+		return true;
+	}
+
+	onAgentSettled(
+		branchEntries: readonly SessionEntry[],
+		aborted = false,
+		nowMonoMs = performance.now(),
+	): void {
 		this.activeTurnStartMs = undefined;
 		this.liveStreamContextTokens = undefined;
-		if (this.liveRoundStartMs === undefined) return;
-		const elapsedMs = Math.max(0, Math.round(nowMs - this.liveRoundStartMs));
-		this.liveRoundStartMs = undefined;
+		const run = this.activeRun;
+		this.activeRun = undefined;
+		if (!run || run.standaloneCompaction) {
+			this.invalidate();
+			return;
+		}
 
+		// Close any open intervals cleanly
+		if (run.toolBurstStartMonoMs !== undefined) {
+			run.toolWallMs += Math.max(0, Math.round(nowMonoMs - run.toolBurstStartMonoMs));
+			run.toolBurstStartMonoMs = undefined;
+		}
+		this.closeRetryWait(run, nowMonoMs);
+		this.closeHumanWait(run, nowMonoMs);
+
+		const elapsedMs = Math.max(0, Math.round(nowMonoMs - run.startedAtMonoMs));
 		const latestUserId = this.findLatestUserEntryId(branchEntries) ?? this.liveRoundActiveUserId;
 		this.liveRoundActiveUserId = undefined;
-		if (latestUserId && elapsedMs > 0) {
-			this.recordLiveRoundDuration(latestUserId, elapsedMs);
+		if (latestUserId) {
+			this.recordSettledRoundMeta(latestUserId, {
+				durationMs: elapsedMs,
+				toolWallMs: Math.round(run.toolWallMs),
+				waitMs: Math.round(run.waitMs),
+				toolCalls: run.completedToolCalls,
+				toolErrors: run.toolErrorCount,
+				retryCount: run.retryCount,
+				aborted,
+			});
 		}
 		this.invalidate();
 	}
@@ -317,11 +697,17 @@ export class UsageTracker {
 				this.activeTurnStartMs = nowMs;
 			}
 			this.resetActiveStream();
+			if (this.activeRun && !this.activeRun.standaloneCompaction) {
+				if (this.activeRun.phase !== "compacting" && this.activeRun.phase !== "awaiting_input") {
+					this.activeRun.phase = "prefill";
+				}
+			}
 		}
 	}
 
 	/**
 	 * Track live TTFT, first visible text latency, mid-stream stalls (>=1s gaps),
+	 * execution phase transitions (prefill -> thinking -> streaming),
 	 * and throttled streaming context token estimates during assistant streaming.
 	 * Returns `true` only when a statusline-visible metric changed.
 	 */
@@ -333,6 +719,21 @@ export class UsageTracker {
 			typeof event.delta === "string" &&
 			event.delta.length > 0
 		) {
+			if (this.activeRun && !this.activeRun.standaloneCompaction) {
+				this.closeRetryWait(this.activeRun, nowMs);
+				this.activeRun.retryHttpStatus = undefined;
+				this.activeRun.retryAfterAtMs = undefined;
+				const nextPhase: ExecutionPhase = event.type === "thinking_delta" ? "thinking" : "streaming";
+				if (
+					this.activeRun.phase !== "compacting" &&
+					this.activeRun.phase !== "awaiting_input" &&
+					this.activeRun.phase !== nextPhase
+				) {
+					this.activeRun.phase = nextPhase;
+					changed = true;
+				}
+			}
+
 			const startRef = this.activeTurnStartMs ?? this.activeStartMs;
 			if (this.firstAnyTokenMs === undefined && startRef !== undefined) {
 				this.firstAnyTokenMs = nowMs;
@@ -445,33 +846,51 @@ export class UsageTracker {
 		lastRound: RoundUsageSnapshot | undefined;
 		outputRate: OutputRateSnapshot | undefined;
 		ttft: TtftSnapshot | undefined;
+		execution: ActiveExecutionSnapshot | undefined;
+		compactionCount: number;
 		liveStreamContextTokens: number | undefined;
 	} {
 		const entries = sessionManager.getEntries();
 		const sessionId = sessionManager.getSessionId();
 		const leafId = sessionManager.getLeafId() ?? "";
-		const liveDurSig = this.liveRoundStartMs !== undefined ? `live` : `${this.liveRoundDurations.size}`;
+		const liveSig = this.activeRun
+			? `run:${this.activeRun.phase}:${this.activeRun.turnNumber}:${this.activeRun.activeTools.size}:${this.activeRun.retryCount}:${this.activeRun.queuedSteerCount}:${this.activeRun.queuedFollowUpCount}`
+			: `settled:${this.settledRoundMeta.size}`;
 		const ttftSig = this.liveTtft
 			? `${this.liveTtft.ttftMs}:${this.liveTtft.stallCount}:${this.liveTtft.stallDurationMs}`
 			: "";
 		const streamCtxSig = this.liveStreamContextTokens ?? 0;
-		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveDurSig}|${ttftSig}|${streamCtxSig}`;
+		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveSig}|${ttftSig}|${streamCtxSig}`;
 
-		if (this.cachedResult && this.cachedKey === key && this.liveRoundStartMs === undefined) {
+		if (this.cachedResult && this.cachedKey === key && this.activeRun === undefined) {
 			return this.cachedResult;
 		}
 
 		const branch = sessionManager.getBranch();
-		const { round: baseRound, userEntryId } = computeLastRoundWithId(branch);
+		const { round: baseRound, userEntryId, userRounds, compactionCount } = computeLastRoundWithId(branch);
 		let lastRound = baseRound;
 		if (lastRound && userEntryId) {
-			const settledMs = this.liveRoundDurations.get(userEntryId);
-			if (settledMs !== undefined) {
-				const dur = lastRound.inferenceMs !== undefined ? Math.max(settledMs, lastRound.inferenceMs) : settledMs;
-				lastRound = { ...lastRound, durationMs: dur };
-			} else if (this.liveRoundStartMs !== undefined && userEntryId === this.findLatestUserEntryId(branch)) {
+			const meta = this.settledRoundMeta.get(userEntryId);
+			if (meta) {
+				const dur =
+					meta.durationMs > 0
+						? lastRound.inferenceMs !== undefined
+							? Math.max(meta.durationMs, lastRound.inferenceMs)
+							: meta.durationMs
+						: lastRound.durationMs;
+				lastRound = {
+					...lastRound,
+					...(dur !== undefined && dur > 0 ? { durationMs: dur } : {}),
+					...(meta.toolWallMs > 0 ? { toolWallMs: meta.toolWallMs } : {}),
+					...(meta.waitMs > 0 ? { waitMs: meta.waitMs } : {}),
+					...(meta.toolCalls > 0 ? { toolCalls: Math.max(meta.toolCalls, lastRound.toolCalls ?? 0) } : {}),
+					...(meta.toolErrors > 0 ? { toolErrors: Math.max(meta.toolErrors, lastRound.toolErrors ?? 0) } : {}),
+					...(meta.retryCount > 0 ? { retryCount: meta.retryCount } : {}),
+					...(meta.aborted ? { outcome: "aborted" } : {}),
+				};
+			} else if (this.activeRun && !this.activeRun.standaloneCompaction && userEntryId === this.findLatestUserEntryId(branch)) {
 				this.liveRoundActiveUserId = userEntryId;
-				const liveElapsed = Math.max(0, Math.round(performance.now() - this.liveRoundStartMs));
+				const liveElapsed = Math.max(0, Math.round(performance.now() - this.activeRun.startedAtMonoMs));
 				if (liveElapsed > 0) {
 					const dur = lastRound.inferenceMs !== undefined ? Math.max(liveElapsed, lastRound.inferenceMs) : liveElapsed;
 					lastRound = { ...lastRound, durationMs: dur };
@@ -479,16 +898,88 @@ export class UsageTracker {
 			}
 		}
 
+		const sessionTotal: SessionUsageSnapshot = {
+			...computeSessionUsage(entries),
+			userRounds,
+		};
+
 		const result = {
-			sessionTotal: computeSessionUsage(entries),
+			sessionTotal,
 			lastRound,
 			outputRate: computeLatestOutputRate(branch, this.liveRate),
 			ttft: this.liveTtft,
+			execution: this.buildExecutionSnapshot(),
+			compactionCount,
 			liveStreamContextTokens: this.liveStreamContextTokens,
 		};
 		this.cachedKey = key;
 		this.cachedResult = result;
 		return result;
+	}
+
+	private buildExecutionSnapshot(): ActiveExecutionSnapshot | undefined {
+		const run = this.activeRun;
+		if (!run) return undefined;
+
+		let topCount = 0;
+		let primaryTool: ActiveToolState | undefined;
+		for (const t of run.activeTools.values()) {
+			if (t.isNested) continue;
+			topCount += 1;
+			if (!primaryTool || t.startedAtEpochMs < primaryTool.startedAtEpochMs) {
+				primaryTool = t;
+			}
+		}
+		// Fallback to any active nested tool if a nested call outlived its parent
+		if (!primaryTool && run.activeTools.size > 0) {
+			for (const t of run.activeTools.values()) {
+				if (!primaryTool || t.startedAtEpochMs < primaryTool.startedAtEpochMs) {
+					primaryTool = t;
+				}
+			}
+			topCount = run.activeTools.size;
+		}
+
+		return {
+			phase: run.phase,
+			turnNumber: run.turnNumber,
+			startedAtMs: run.startedAtEpochMs,
+			activeToolCount: topCount,
+			...(primaryTool
+				? { primaryToolName: primaryTool.toolName, primaryToolStartedAtMs: primaryTool.startedAtEpochMs }
+				: {}),
+			completedToolCalls: run.completedToolCalls,
+			toolErrorCount: run.toolErrorCount,
+			...(run.retryHttpStatus !== undefined ? { retryHttpStatus: run.retryHttpStatus } : {}),
+			retryCount: run.retryCount,
+			...(run.retryAfterAtMs !== undefined ? { retryAfterAtMs: run.retryAfterAtMs } : {}),
+			...(run.compactionReason !== undefined ? { compactionReason: run.compactionReason } : {}),
+			...(run.promptKind !== undefined ? { promptKind: run.promptKind } : {}),
+			queuedSteerCount: run.queuedSteerCount,
+			queuedFollowUpCount: run.queuedFollowUpCount,
+		};
+	}
+
+	private countTopLevelTools(run: ActiveRunState): number {
+		let count = 0;
+		for (const t of run.activeTools.values()) {
+			if (!t.isNested) count += 1;
+		}
+		return count;
+	}
+
+	private closeRetryWait(run: ActiveRunState, nowMonoMs: number): void {
+		if (run.retryWaitStartMonoMs !== undefined) {
+			run.waitMs += Math.max(0, Math.round(nowMonoMs - run.retryWaitStartMonoMs));
+			run.retryWaitStartMonoMs = undefined;
+		}
+	}
+
+	private closeHumanWait(run: ActiveRunState, nowMonoMs: number): void {
+		if (run.humanWaitStartMonoMs !== undefined) {
+			run.waitMs += Math.max(0, Math.round(nowMonoMs - run.humanWaitStartMonoMs));
+			run.humanWaitStartMonoMs = undefined;
+		}
 	}
 
 	private findLatestUserEntryId(branchEntries: readonly SessionEntry[]): string | undefined {
@@ -499,11 +990,11 @@ export class UsageTracker {
 		return undefined;
 	}
 
-	private recordLiveRoundDuration(userEntryId: string, durationMs: number): void {
-		this.liveRoundDurations.set(userEntryId, durationMs);
-		if (this.liveRoundDurations.size > 32) {
-			const oldest = this.liveRoundDurations.keys().next().value;
-			if (oldest !== undefined) this.liveRoundDurations.delete(oldest);
+	private recordSettledRoundMeta(userEntryId: string, meta: SettledRoundMeta): void {
+		this.settledRoundMeta.set(userEntryId, meta);
+		if (this.settledRoundMeta.size > 32) {
+			const oldest = this.settledRoundMeta.keys().next().value;
+			if (oldest !== undefined) this.settledRoundMeta.delete(oldest);
 		}
 	}
 }

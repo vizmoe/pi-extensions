@@ -114,7 +114,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		cacheWrite: 0,
 		cost: 0.287,
 		responses: 3,
-		partial: false,
+		outcome: "completed",
 	},
 	sessionTotal: {
 		input: 124_000,
@@ -125,6 +125,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		cost: 3.42,
 		subagentRuns: 2,
 		subagentCost: 0.14,
+		userRounds: 4,
 	},
 	git: {
 		isRepo: true,
@@ -222,11 +223,11 @@ describe("responsive multi-line statusline layout", () => {
 		assert.doesNotMatch(line1, /credits/i);
 		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Row 2 (Dedicated Telemetry & Spend): lastRound · ttft · tok/s on Left, sessionTotal on Right
-		assert.match(line2, /\uF1DA  \uF431  18k \uF433  451 \uF1B2  21k \$0\.287/);
+		// Row 2 (Dedicated Telemetry & Spend): lastRound (with 3t turns) · ttft · tok/s on Left, sessionTotal (with 4r rounds) on Right
+		assert.match(line2, /\uF1DA  \uF431  18k \uF433  451 \uF1B2  21k \$0\.287 3t/);
 		assert.match(line2, /\uF251  420ms ttft/);
 		assert.match(line2, /\uF0E7  68\.4 tok\/s/);
-		assert.match(line2, /\uF155 \uE26B  1\.4M \$3\.42$/);
+		assert.match(line2, /\uF155 \uE26B  1\.4M \$3\.42 4r$/);
 		const idxLast = line2.indexOf("$0.287");
 		const idxTtft = line2.indexOf("420ms ttft");
 		const idxTps = line2.indexOf("68.4 tok/s");
@@ -411,7 +412,7 @@ describe("responsive multi-line statusline layout", () => {
 	it("pads trailing wide icons before module separators so glyphs never touch the dot", () => {
 		const streamingSnap: StatusSnapshot = {
 			...RICH_SNAPSHOT,
-			lastRound: { ...RICH_SNAPSHOT.lastRound!, partial: true },
+			lastRound: { ...RICH_SNAPSHOT.lastRound!, outcome: "running" },
 		};
 		// Row 2 has lastRound (ending with wide spinner) · ttft · tok/s
 		const line2 = stripVTControlCharacters(renderStatusline(DARK_THEME, streamingSnap, DEFAULT_CONFIG, 184)[1]!);
@@ -853,5 +854,88 @@ describe("responsive multi-line statusline layout", () => {
 		});
 		assert.equal(/\x1b\[4m/.test(subHoverLayout.lines[3]!), true);
 		assert.equal(/\x1b\[1m/.test(subHoverLayout.lines[3]!), false);
+	});
+
+	it("renders all 7 in-flight ExecutionPhase states (replacing lastRound in-place), compaction badge, and abnormal stop outcomes cleanly", () => {
+		// 1) Active tool_exec with fan-out, >=30s amber hang, tool error tally, and queued steer mailbox
+		const toolExecSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			context: { ...RICH_SNAPSHOT.context!, compactionCount: 2 },
+			execution: {
+				phase: "tool_exec",
+				turnNumber: 4,
+				startedAtMs: NOW - 48_000,
+				activeToolCount: 2,
+				primaryToolName: "bash",
+				primaryToolStartedAtMs: NOW - 34_000,
+				completedToolCalls: 5,
+				toolErrorCount: 1,
+				retryCount: 0,
+				queuedSteerCount: 1,
+				queuedFollowUpCount: 0,
+			},
+		};
+		const execLayout = renderStatuslineWithLayout(DARK_THEME, toolExecSnap, DEFAULT_CONFIG, 160);
+		const row0 = stripVTControlCharacters(execLayout.lines[0]!);
+		const row1 = stripVTControlCharacters(execLayout.lines[1]!);
+		assert.match(row0, /\uF066  c2\b/, "Compaction count appears with 2-space gap after wide autoCompact icon");
+		assert.match(row1, /\uF0AD  T4 bash x2 \(34s\) 48s \uF071  1 err \uF252 steer 1/);
+		assert.doesNotMatch(row1, /\$0\.287/, "In-flight execution replaces lastRound in-place to prevent jank");
+		assert.ok(execLayout.lines[1]!.includes(paintTone(DARK_THEME, "amber", "bash x2 (34s)")));
+		assert.ok(execLayout.hitBoxes.some((b) => b.id === "execution" && b.row === 1));
+
+		// 2) HTTP 429 retry backoff with Retry-After countdown
+		const retrySnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			execution: {
+				phase: "retrying",
+				turnNumber: 2,
+				startedAtMs: NOW - 10_000,
+				activeToolCount: 0,
+				completedToolCalls: 0,
+				toolErrorCount: 0,
+				retryHttpStatus: 429,
+				retryCount: 2,
+				retryAfterAtMs: NOW + 12_000,
+				queuedSteerCount: 0,
+				queuedFollowUpCount: 2,
+			},
+		};
+		const retryLine = stripVTControlCharacters(renderStatusline(DARK_THEME, retrySnap, DEFAULT_CONFIG, 160)[1]!);
+		assert.match(retryLine, /\uF021  T2 429 retry #2 \(12s\) 10s \uF252 queued 2/);
+
+		// 3) Remaining phases (prefill, thinking, streaming, compacting, awaiting_input) across all widths with zero overflow & zero bold
+		const otherPhases: Array<NonNullable<StatusSnapshot["execution"]>> = [
+			{ phase: "prefill", turnNumber: 1, startedAtMs: NOW - 2_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, queuedSteerCount: 0, queuedFollowUpCount: 0 },
+			{ phase: "thinking", turnNumber: 2, startedAtMs: NOW - 5_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, queuedSteerCount: 0, queuedFollowUpCount: 0 },
+			{ phase: "streaming", turnNumber: 2, startedAtMs: NOW - 7_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, queuedSteerCount: 0, queuedFollowUpCount: 0 },
+			{ phase: "compacting", turnNumber: 0, startedAtMs: NOW - 3_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, compactionReason: "overflow", queuedSteerCount: 0, queuedFollowUpCount: 0 },
+			{ phase: "awaiting_input", turnNumber: 3, startedAtMs: NOW - 9_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, promptKind: "confirm", queuedSteerCount: 0, queuedFollowUpCount: 0 },
+		];
+		for (const exec of otherPhases) {
+			const snap: StatusSnapshot = { ...RICH_SNAPSHOT, execution: exec };
+			for (const w of [160, 88, 64, 52, 40]) {
+				const rendered = renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, w);
+				for (const line of rendered) {
+					assert.ok(visibleWidth(line) <= w, `Overflow at phase=${exec.phase} width=${w}`);
+					assert.equal(/\x1b\[1m/.test(line), false, "Zero bold SGR");
+				}
+			}
+		}
+
+		// 4) Settled abnormal outcomes (`truncated`, `aborted`, `error`) + tool errors
+		const truncSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			lastRound: { ...RICH_SNAPSHOT.lastRound!, responses: 4, durationMs: 22_000, toolErrors: 2, outcome: "truncated" },
+		};
+		const truncLine = renderStatusline(DARK_THEME, truncSnap, DEFAULT_CONFIG, 180)[1]!;
+		const truncPlain = stripVTControlCharacters(truncLine);
+		assert.match(truncPlain, /\$0\.287 22s 4t \uF071  2 err trunc/);
+		assert.ok(truncLine.includes(DARK_THEME.fg("error", "trunc")));
+
+		const abortedPlain = stripVTControlCharacters(
+			renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, lastRound: { ...RICH_SNAPSHOT.lastRound!, outcome: "aborted" } }, DEFAULT_CONFIG, 180)[1]!,
+		);
+		assert.match(abortedPlain, /aborted/);
 	});
 });

@@ -1030,6 +1030,183 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _run_s13(ctx: RunContext) -> dict[str, Any]:
+    """Live Pi 1.8.0 E2E: in-flight ExecutionPhase (tool_exec T1 bash), multi-turn settlement (2t / 1r), and compacted/truncated branch (c2 / 3t / 1 err / trunc)."""
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s13-"))
+    srv = MockMagpieServer(
+        make_codex_payload(),
+        chat_turns=[
+            {
+                "kind": "tool_call",
+                "ttft_sec": 0.12,
+                "call_id": "call_s13_bash",
+                "tool_name": "bash",
+                "arguments": {"command": "sleep 1.6 && echo ok"},
+            },
+            {
+                "kind": "text",
+                "ttft_sec": 0.32,
+                "text": "Completed bash verification cleanly.",
+            },
+        ],
+    )
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        models_file = adir / "models.json"
+        if models_file.is_symlink() or models_file.exists():
+            models_file.unlink()
+        models_file.write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "magpie": {
+                            "api": "openai-completions",
+                            "apiKey": "mock-key",
+                            "baseUrl": f"{srv.url}/v1",
+                            "models": [
+                                {
+                                    "id": "codex/gpt-6.2-astra",
+                                    "name": "GPT-6.2 Astra (Mock Multi-Turn)",
+                                    "reasoning": True,
+                                    "contextWindow": 500000,
+                                    "maxTokens": 32768,
+                                    "input": ["text"],
+                                    "cost": {"input": 2.0, "output": 8.0, "cacheRead": 0.2, "cacheWrite": 0},
+                                }
+                            ],
+                        }
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        captured: dict[str, Any] = {
+            "r1": [],
+            "r2": [],
+            "r3": [],
+            "lines": [],
+            "live_tool_ok": False,
+            "settled_turns_ok": False,
+            "branch_badges_ok": False,
+        }
+
+        def driver(screen: Any, send_and_drain: Any) -> None:
+            # 1) Trigger a live multi-turn run; snapshot mid-flight while `bash` is running
+            send_and_drain("run check\r", 0.95)
+            f0, f1 = find_footer_bounds(screen)
+            captured["r1"] = screen.slice_rows(f0, f1)
+            row_texts_1 = [screen.row_text(r) for r in range(f0, f1)]
+            captured["lines"].extend([f"[in-flight] {t}" for t in row_texts_1])
+            joined_1 = "\n".join(row_texts_1)
+            captured["live_tool_ok"] = ("T1" in joined_1) and ("bash" in joined_1)
+
+            # 2) Wait for bash + Turn 2 streaming reply to settle
+            send_and_drain("", 2.8)
+            f0, f1 = find_footer_bounds(screen)
+            captured["r2"] = screen.slice_rows(f0, f1)
+            row_texts_2 = [screen.row_text(r) for r in range(f0, f1)]
+            captured["lines"].extend([f"[settled] {t}" for t in row_texts_2])
+            joined_2 = "\n".join(row_texts_2)
+            captured["settled_turns_ok"] = ("2t" in joined_2) and ("ttft" in joined_2) and ("1r" in joined_2)
+
+        _, rc1 = run_pi_pty_session(
+            str(ctx.repo_root),
+            str(demo_repo),
+            160,
+            24,
+            extra_args=["--tui-mode", "fullscreen", "--no-session", "--no-extensions", "--agent-dir", str(adir)],
+            env_overrides=env,
+            settle_sec=2.4,
+            driver=driver,
+        )
+
+        # 3) Resumed branch with 2 compactions (c2), 3-turn round (3t), 1 tool error (1 err), and truncated stopReason (`trunc`)
+        trunc_sess = tmp / "compacted_trunc.jsonl"
+        ts = "2026-12-06T03:00:00.000Z"
+        t0 = 1796526000000
+        entries = [
+            {"type": "session", "version": 3, "id": "test-s13-compacted", "timestamp": ts, "cwd": str(demo_repo)},
+            {"type": "model_change", "id": "m1", "parentId": None, "timestamp": ts, "provider": "magpie", "modelId": "codex/gpt-6.2-astra"},
+            {"type": "thinking_level_change", "id": "th1", "parentId": "m1", "timestamp": ts, "thinkingLevel": "high"},
+            {"type": "message", "id": "u1", "parentId": "th1", "timestamp": ts, "message": {"role": "user", "content": [{"type": "text", "text": "Audit module"}], "timestamp": t0}},
+            {"type": "message", "id": "a1", "parentId": "u1", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Done"}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "stop", "timestamp": t0 + 3000, "durationMs": 2800, "usage": {"input": 40000, "output": 300, "cacheRead": 80000, "cacheWrite": 0, "totalTokens": 120300, "cost": {"input": 0.4, "output": 0.04, "cacheRead": 0.06, "cacheWrite": 0, "total": 0.5}}}},
+            {"type": "compaction", "id": "c1", "parentId": "a1", "timestamp": ts, "summary": "First summary", "firstKeptEntryId": "a1", "tokensBefore": 120300},
+            {"type": "compaction", "id": "c2", "parentId": "c1", "timestamp": ts, "summary": "Second summary", "firstKeptEntryId": "c1", "tokensBefore": 180000},
+            {"type": "message", "id": "u2", "parentId": "c2", "timestamp": ts, "message": {"role": "user", "content": [{"type": "text", "text": "Implement migration"}], "timestamp": t0 + 10000}},
+            {"type": "message", "id": "a2", "parentId": "u2", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 1"}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "toolUse", "timestamp": t0 + 14000, "durationMs": 3200, "usage": {"input": 12000, "output": 180, "cacheRead": 140000, "cacheWrite": 0, "totalTokens": 152180, "cost": {"input": 0.1, "output": 0.02, "cacheRead": 0.04, "cacheWrite": 0, "total": 0.16}}}},
+            {"type": "message", "id": "tr1", "parentId": "a2", "timestamp": ts, "message": {"role": "toolResult", "toolCallId": "tc1", "toolName": "bash", "content": [{"type": "text", "text": "exit 1"}], "isError": True, "timestamp": t0 + 16000}},
+            {"type": "message", "id": "a3", "parentId": "tr1", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 2"}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "toolUse", "timestamp": t0 + 21000, "durationMs": 4100, "usage": {"input": 14000, "output": 240, "cacheRead": 150000, "cacheWrite": 0, "totalTokens": 164240, "cost": {"input": 0.12, "output": 0.03, "cacheRead": 0.05, "cacheWrite": 0, "total": 0.20}}}},
+            {"type": "message", "id": "a4", "parentId": "a3", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Cut off..."}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "length", "timestamp": t0 + 28000, "durationMs": 5500, "usage": {"input": 16000, "output": 420, "cacheRead": 162000, "cacheWrite": 0, "totalTokens": 178420, "cost": {"input": 0.14, "output": 0.05, "cacheRead": 0.05, "cacheWrite": 0, "total": 0.24}}}},
+        ]
+        trunc_sess.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+        sc3, rc2 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            160,
+            20,
+            extra_args=["--no-extensions", "--agent-dir", str(adir), "--session", str(trunc_sess)],
+            env_overrides=env,
+            settle_sec=2.5,
+        )
+        f0, f1 = find_footer_bounds(sc3)
+        captured["r3"] = sc3.slice_rows(f0, f1)
+        row_texts_3 = [sc3.row_text(r) for r in range(f0, f1)]
+        captured["lines"].extend([f"[branch] {t}" for t in row_texts_3])
+        joined_3 = "\n".join(row_texts_3)
+        captured["branch_badges_ok"] = (
+            ("c2" in joined_3) and ("3t" in joined_3) and ("1 err" in joined_3) and ("trunc" in joined_3) and ("2r" in joined_3)
+        )
+
+        rc = max(rc1, rc2)
+        batches = [(160, captured["r1"]), (160, captured["r2"]), (160, captured["r3"])]
+        checks = audit_footer_grids(batches, ctx.wide_icons, rc)
+        checks.extend([
+            {
+                "id": "live_tool_exec",
+                "label": "In-flight T1 bash phase",
+                "ok": bool(captured["live_tool_ok"]),
+                "detail": "Live T1 bash phase rendered in-place on Row 2" if captured["live_tool_ok"] else "Missing live T1 bash phase",
+            },
+            {
+                "id": "settled_multi_turn",
+                "label": "Settled 2t + TTFT + 1r",
+                "ok": bool(captured["settled_turns_ok"]),
+                "detail": "Settled Row 2 shows 2t turns, live TTFT, and 1r round" if captured["settled_turns_ok"] else "Missing 2t/ttft/1r after settle",
+            },
+            {
+                "id": "branch_anomaly_badges",
+                "label": "Branch c2 / 3t / 1 err / trunc",
+                "ok": bool(captured["branch_badges_ok"]),
+                "detail": "Compaction c2, 3t turns, amber 1 err, red trunc, and 2r rendered" if captured["branch_badges_ok"] else "Missing expected branch/outcome badges",
+            },
+        ])
+
+        ctx.render_png(
+            "s13_execution_lifecycle.png",
+            title="S13 · In-Flight Execution Phase, Multi-Turn Settlement & Anomaly Badges",
+            subtitle="pi 1.8.0 · 160 cols · Live tool_exec (`T1 bash`) → settled (`2t` + `ttft` + `1r`) → compacted/truncated (`c2`, `3t`, `1 err`, `trunc`)",
+            sections=[
+                {"label": "1) Live in-flight tool execution (`T1 bash` replaces `lastRound` in-place on Row 2 with 1s live clock)", "rows": captured["r1"]},
+                {"label": "2) After multi-turn run settles (Row 2 reverts to settled `2t` turns + live `ttft` + `tok/s` + `1r`)", "rows": captured["r2"]},
+                {"label": "3) Resumed compacted & truncated branch (`c2` on Row 1 Context · `3t`, amber `1 err`, red `trunc`, `2r` on Row 2)", "rows": captured["r3"]},
+            ],
+        )
+        return {
+            "footerLines": captured["lines"],
+            "exitCode": rc,
+            "checks": checks,
+            "notes": "Real Pi 1.8.0 multi-turn tool execution phase, post-settle turn/round badges, and branch compaction/truncation anomalies",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Scenario Registry & Smart File-Change Selection
 # ---------------------------------------------------------------------------
@@ -1047,6 +1224,7 @@ SCENARIOS: list[ScenarioSpec] = [
     ScenarioSpec("S10", "s10_subagent_task_rows", "Dynamic Subagent Task Rows", "Cap 3 + +2 overflow + urgency sort + 30s retention", ("subagents",), 156, False, _run_s10),
     ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Line 2 schedules + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
     ScenarioSpec("S12", "s12_ttft_fullscreen_interactive", "Live TTFT & Fullscreen Mouse", "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation", ("usage", "layout", "interactive"), 160, False, _run_s12),
+    ScenarioSpec("S13", "s13_execution_lifecycle", "In-Flight Phase & Turns", "Live tool_exec phase, multi-turn settle, compaction & truncation badges", ("usage", "layout", "execution"), 160, False, _run_s13),
 ]
 
 SCENARIO_BY_ID: dict[str, ScenarioSpec] = {s.id: s for s in SCENARIOS}
@@ -1055,7 +1233,7 @@ FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
     ("extensions/statusline/git.ts", ("S04", "S05", "S09")),
     ("extensions/statusline/subagents.ts", ("S02", "S10", "S11")),
     ("extensions/statusline/quota/", ("S01", "S03", "S07")),
-    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12")),
+    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12", "S13")),
     # Core layout / icons / format / config / types / index affect the entire matrix (None = ALL)
     ("extensions/statusline/layout.ts", None),
     ("extensions/statusline/icons.ts", None),

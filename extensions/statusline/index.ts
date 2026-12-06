@@ -10,6 +10,7 @@ import { loadStatuslineConfig, readAutoCompactEnabled } from "./config.ts";
 import {
 	formatCost,
 	formatDurationCompact,
+	formatElapsed,
 	formatResetCountdown,
 	formatTokensPerSecond,
 	formatTtft,
@@ -57,6 +58,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	const usageTracker = new UsageTracker();
 	let gitMonitor: GitStatusMonitor | undefined;
 	let quotaManager: QuotaManager | undefined;
+	let executionTimer: ReturnType<typeof setInterval> | undefined;
 	let subagentTimer: ReturnType<typeof setInterval> | undefined;
 	let subagentExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	let countdownTimer: ReturnType<typeof setTimeout> | undefined;
@@ -126,15 +128,70 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	const formatTelemetrySummary = (ctx: ExtensionContext): string => {
 		const u = usageTracker.read(ctx.sessionManager);
 		const parts: string[] = [];
+		if (u.execution) {
+			const e = u.execution;
+			const eParts: string[] = [
+				e.turnNumber > 0 ? `T${e.turnNumber} ${e.phase}` : e.phase,
+				formatElapsed(e.startedAtMs, Date.now()),
+			];
+			if (e.primaryToolName) {
+				eParts.push(
+					`tool=${e.primaryToolName}${e.activeToolCount > 1 ? ` x${e.activeToolCount}` : ""}`,
+				);
+			}
+			if (e.completedToolCalls > 0 || e.toolErrorCount > 0) {
+				eParts.push(
+					`${e.completedToolCalls} tools${e.toolErrorCount > 0 ? ` (${e.toolErrorCount} err)` : ""}`,
+				);
+			}
+			if (e.retryCount > 0) {
+				eParts.push(`${e.retryCount} retr${e.retryCount === 1 ? "y" : "ies"}`);
+			}
+			if (e.queuedSteerCount > 0 || e.queuedFollowUpCount > 0) {
+				eParts.push(`queued=${e.queuedSteerCount}s/${e.queuedFollowUpCount}f`);
+			}
+			parts.push(`Run: ${eParts.join(" · ")}`);
+		}
 		if (u.lastRound) {
-			const dur = u.lastRound.durationMs
-				? ` ${formatDurationCompact(u.lastRound.durationMs)}${
-						u.lastRound.inferenceMs && Math.abs(u.lastRound.durationMs - u.lastRound.inferenceMs) >= 500
-							? ` (${formatDurationCompact(u.lastRound.inferenceMs)} llm)`
-							: ""
-					}`
+			const r = u.lastRound;
+			const breakdown: string[] = [];
+			if (r.inferenceMs && r.inferenceMs > 0) {
+				breakdown.push(`${formatDurationCompact(r.inferenceMs)} llm`);
+			}
+			if (r.toolWallMs && r.toolWallMs > 0) {
+				breakdown.push(`${formatDurationCompact(r.toolWallMs)} tool`);
+			}
+			if (r.waitMs && r.waitMs >= 500) {
+				breakdown.push(`${formatDurationCompact(r.waitMs)} wait`);
+			}
+			const showBreakdown =
+				breakdown.length > 1 ||
+				(r.durationMs !== undefined &&
+					r.inferenceMs !== undefined &&
+					Math.abs(r.durationMs - r.inferenceMs) >= 500);
+			const dur = r.durationMs
+				? ` ${formatDurationCompact(r.durationMs)}${showBreakdown && breakdown.length > 0 ? ` (${breakdown.join(", ")})` : ""}`
 				: "";
-			parts.push(`Last: ${formatCost(u.lastRound.cost)}${dur}`);
+			const turns = r.responses > 1 ? ` ${r.responses}t` : "";
+			const promptTotal = r.input + r.cacheRead + r.cacheWrite;
+			const cacheHit =
+				promptTotal > 0 && r.cacheRead > 0
+					? ` · cache ${Math.round((r.cacheRead / promptTotal) * 100)}%`
+					: "";
+			const extras: string[] = [];
+			if (r.toolCalls && r.toolCalls > 0) {
+				extras.push(`${r.toolCalls} tool${r.toolCalls === 1 ? "" : "s"}${r.toolErrors ? ` (${r.toolErrors} err)` : ""}`);
+			} else if (r.toolErrors && r.toolErrors > 0) {
+				extras.push(`${r.toolErrors} tool err`);
+			}
+			if (r.retryCount && r.retryCount > 0) {
+				extras.push(`${r.retryCount} retr${r.retryCount === 1 ? "y" : "ies"}`);
+			}
+			if (r.outcome !== "completed" && r.outcome !== "running") {
+				extras.push(r.outcome);
+			}
+			const extraSuffix = extras.length > 0 ? ` [${extras.join(", ")}]` : "";
+			parts.push(`Last: ${formatCost(r.cost)}${dur}${turns}${cacheHit}${extraSuffix}`);
 		}
 		if (u.ttft) {
 			const tParts = [formatTtft(u.ttft.ttftMs)];
@@ -150,7 +207,14 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		}
 		const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
 		parts.push(`Rate: ${tps}`);
-		parts.push(`Total: ${formatCost(u.sessionTotal.cost)}`);
+		const sessMeta: string[] = [];
+		if (u.sessionTotal.userRounds && u.sessionTotal.userRounds > 0) {
+			sessMeta.push(`${u.sessionTotal.userRounds} round${u.sessionTotal.userRounds === 1 ? "" : "s"}`);
+		}
+		if (u.compactionCount > 0) {
+			sessMeta.push(`${u.compactionCount} compaction${u.compactionCount === 1 ? "" : "s"}`);
+		}
+		parts.push(`Total: ${formatCost(u.sessionTotal.cost)}${sessMeta.length > 0 ? ` (${sessMeta.join(", ")})` : ""}`);
 		return parts.join(" | ");
 	};
 
@@ -287,6 +351,30 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	function clearExecutionTicker(): void {
+		if (executionTimer) {
+			clearInterval(executionTimer);
+			executionTimer = undefined;
+		}
+	}
+
+	function syncExecutionTicker(): void {
+		if (!enabled || activeCtx?.mode !== "tui" || !usageTracker.isRunning()) {
+			clearExecutionTicker();
+			return;
+		}
+		if (!executionTimer) {
+			executionTimer = setInterval(() => {
+				if (!usageTracker.isRunning()) {
+					clearExecutionTicker();
+					return;
+				}
+				bumpAndRender();
+			}, 1_000);
+			executionTimer.unref?.();
+		}
+	}
+
 	function clearSubagentTicker(): void {
 		if (subagentTimer) {
 			clearInterval(subagentTimer);
@@ -344,6 +432,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	function teardownRuntime(): void {
 		disableFocusReporting();
 		clearInteractionTimers();
+		clearExecutionTicker();
 		clearSubagentTicker();
 		clearSubagentExpiryTimer();
 		clearCountdownTimer();
@@ -499,11 +588,13 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 									contextWindow,
 									percent: effectivePercent,
 									autoCompactEnabled,
+									compactionCount: usage.compactionCount,
 								}
 							: undefined,
 					quota: quotaManager?.getSnapshot(),
 					outputRate: usage.outputRate,
 					ttft: usage.ttft,
+					execution: usage.execution,
 					lastRound: usage.lastRound,
 					sessionTotal: usage.sessionTotal,
 					git: effectiveGit,
@@ -554,6 +645,10 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 						} else if (effectiveCwd) {
 							liveCtx.ui.notify(effectiveCwd, "info");
 						}
+						break;
+					}
+					case "execution": {
+						liveCtx.ui.notify(formatTelemetrySummary(liveCtx), "info");
 						break;
 					}
 					case "last_round":
@@ -892,13 +987,16 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	pi.on("agent_start", (_event, ctx) => {
 		activeCtx = ctx;
 		usageTracker.onAgentStart();
+		syncExecutionTicker();
 		subagents.clearAttention();
 		bumpAndRender();
 	});
 
-	pi.on("turn_start", (_event, ctx) => {
+	pi.on("turn_start", (event, ctx) => {
 		activeCtx = ctx;
-		usageTracker.onTurnStart();
+		usageTracker.onTurnStart(event.turnIndex);
+		syncExecutionTicker();
+		bumpAndRender();
 	});
 
 	pi.on("message_start", (event) => {
@@ -927,15 +1025,23 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("turn_end", (_event, ctx) => {
+	pi.on("after_provider_response", (event, ctx) => {
 		activeCtx = ctx;
-		usageTracker.invalidate();
+		if (usageTracker.onProviderResponse(event.status, event.headers)) {
+			bumpAndRender();
+		}
+	});
+
+	pi.on("turn_end", (event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.onTurnEnd(event.context?.pendingMessages?.length ?? 0);
 		bumpAndRender();
 	});
 
-	pi.on("agent_settled", (_event, ctx) => {
+	pi.on("agent_settled", (event, ctx) => {
 		activeCtx = ctx;
-		usageTracker.onAgentSettled(ctx.sessionManager.getBranch());
+		usageTracker.onAgentSettled(ctx.sessionManager.getBranch(), event.aborted);
+		syncExecutionTicker();
 		quotaManager?.notifyTurnSettled();
 		const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		gitMonitor?.setCwd(effectiveCwd);
@@ -944,17 +1050,57 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		bumpAndRender();
 	});
 
+	pi.on("ui_prompt_start", (event, ctx) => {
+		activeCtx = ctx;
+		if (usageTracker.onUiPromptStart(event.kind)) {
+			bumpAndRender();
+		}
+	});
+
+	pi.on("ui_prompt_end", (_event, ctx) => {
+		activeCtx = ctx;
+		if (usageTracker.onUiPromptEnd()) {
+			bumpAndRender();
+		}
+	});
+
+	pi.on("input", (event, ctx) => {
+		activeCtx = ctx;
+		if (event.streamingBehavior === "steer" || event.streamingBehavior === "followUp") {
+			if (usageTracker.onQueuedInput(event.streamingBehavior)) {
+				bumpAndRender();
+			}
+		}
+	});
+
 	pi.on("session_tree", (_event, ctx) => {
 		activeCtx = ctx;
 		latestResponseId = extractLatestResponseId(ctx);
-		usageTracker.invalidate();
+		usageTracker.onSessionTree();
+		syncExecutionTicker();
 		quotaManager?.reprojectMagpieRoute();
 		bumpAndRender();
 	});
 
+	pi.on("session_before_compact", (event, ctx) => {
+		activeCtx = ctx;
+		if (usageTracker.onCompactionStart(event.reason)) {
+			syncExecutionTicker();
+			bumpAndRender();
+		}
+	});
+
 	pi.on("session_compact", (_event, ctx) => {
 		activeCtx = ctx;
-		usageTracker.invalidate();
+		usageTracker.onCompactionEnd();
+		syncExecutionTicker();
+		bumpAndRender();
+	});
+
+	pi.on("session_compact_failed", (_event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.onCompactionEnd();
+		syncExecutionTicker();
 		bumpAndRender();
 	});
 
@@ -965,6 +1111,9 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("tool_execution_start", (event) => {
 		subagents.onToolStart(event.toolCallId, event.toolName, event.args);
+		if (usageTracker.onToolStart(event.toolCallId, event.toolName, event.parentToolCallId)) {
+			bumpAndRender();
+		}
 	});
 
 	pi.on("tool_execution_update", (event) => {
@@ -973,6 +1122,9 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("tool_execution_end", (event) => {
 		subagents.onToolEnd(event.toolCallId, event.toolName, event.result, event.isError);
+		if (usageTracker.onToolEnd(event.toolCallId, event.isError, event.durationMs)) {
+			bumpAndRender();
+		}
 		if (FILE_MUTATING_TOOLS.has(event.toolName)) {
 			gitMonitor?.scheduleRefresh(350);
 		}
@@ -987,6 +1139,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		if (enabled) {
 			if (!gitMonitor && !quotaManager) startMonitors(ctx);
 			mountFooter(ctx);
+			syncExecutionTicker();
 			bumpAndRender();
 			ctx.ui.notify("Statusline enabled", "info");
 		} else {

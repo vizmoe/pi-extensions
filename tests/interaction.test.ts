@@ -246,7 +246,8 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 		const fs = createHarness("fullscreen");
 		try {
 			const footer = fs.getFooter();
-			// Simulate live turn_start + message_update so Row 2 includes TTFT
+			// Simulate live turn_start + message_update so Row 2 shows in-flight execution + TTFT
+			fs.emit("agent_start", {});
 			fs.emit("turn_start", { type: "turn_start", turnIndex: 0, timestamp: Date.now() });
 			fs.emit("message_start", { message: { role: "assistant" } });
 			fs.emit("message_update", {
@@ -263,15 +264,25 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				},
 			});
 
+			const liveLines = footer.render(160);
+			assert.equal(liveLines.length, 3, "Active run renders 3 stratified rows");
+			const liveRow0 = stripVTControlCharacters(liveLines[0]!);
+			const liveRow1 = stripVTControlCharacters(liveLines[1]!);
+			// Live streaming context update bumped 120k -> 150k, Row 2 shows live execution T1 streaming + TTFT
+			assert.match(liveRow0, /150k\/500k/);
+			assert.match(liveRow1, /T1 streaming/);
+			assert.match(liveRow1, /\uF251  \d+(?:ms|s) ttft/);
+
+			// Settle run -> Row 2 transitions cleanly back to settled Last Round + TTFT + tok/s
+			fs.emit("agent_settled", { type: "agent_settled", aborted: false });
+
 			const initialLines = footer.render(160);
-			assert.equal(initialLines.length, 3, "Active session with telemetry renders 3 stratified rows");
+			assert.equal(initialLines.length, 3, "Settled session with telemetry renders 3 stratified rows");
 			const row0 = stripVTControlCharacters(initialLines[0]!);
 			const row1 = stripVTControlCharacters(initialLines[1]!);
 			const row2 = stripVTControlCharacters(initialLines[2]!);
-
-			// Live streaming context update bumped 120k -> 150k
-			assert.match(row0, /150k\/500k/);
 			assert.match(row1, /\uF251  \d+(?:ms|s) ttft/);
+			assert.match(row1, /1r$/);
 
 			// Find `high` thinking badge position on row 0
 			const thinkCol = row0.indexOf("high");

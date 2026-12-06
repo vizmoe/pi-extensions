@@ -31,6 +31,9 @@ export const DEFAULT_CONFIG: StatuslineConfig = {
 	ttft: {
 		enabled: true,
 	},
+	execution: {
+		enabled: true,
+	},
 	lastRound: {
 		enabled: true,
 		showCache: true,
@@ -93,6 +96,7 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 	const quotaObj = { ...asRecord(g.quota), ...asRecord(p.quota) };
 	const tpsObj = { ...asRecord(g.tokensPerSecond), ...asRecord(p.tokensPerSecond) };
 	const ttftObj = { ...asRecord(g.ttft), ...asRecord(p.ttft) };
+	const execObj = { ...asRecord(g.execution), ...asRecord(p.execution) };
 	const lastObj = { ...asRecord(g.lastRound), ...asRecord(p.lastRound) };
 	const sessObj = { ...asRecord(g.sessionTotal), ...asRecord(p.sessionTotal) };
 	const gitObj = { ...asRecord(g.git), ...asRecord(p.git) };
@@ -128,6 +132,9 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 		},
 		ttft: {
 			enabled: asBool(ttftObj.enabled, DEFAULT_CONFIG.ttft.enabled),
+		},
+		execution: {
+			enabled: asBool(execObj.enabled, DEFAULT_CONFIG.execution.enabled),
 		},
 		lastRound: {
 			enabled: asBool(lastObj.enabled, DEFAULT_CONFIG.lastRound.enabled),

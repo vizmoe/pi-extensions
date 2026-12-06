@@ -5,13 +5,14 @@ Minimalist, zero-subprocess, responsive multi-line statusline extension for [Pi 
 ## Features
 
 - **Model & Thinking Effort**: Active model (smart Magpie `vendor/model` display) with Pi native `thinking*` themed effort badge (`off` → `max`).
-- **Context Window**: Dynamic severity color (`<60%` / `60–79%` / `≥80%`), micro progress bar, percentage, `used/window` token readout, and live streaming context updates during active assistant generation.
+- **Context Window**: Dynamic severity color (`<60%` / `60–79%` / `≥80%`), micro progress bar, percentage, `used/window` token readout, branch compaction cycle count (`c2`, shown only when `≥1`), and live streaming context updates during active assistant generation.
 - **Native Quota & Reset Countdown**:
   - **Magpie native support**: Reads live quotas over Magpie's local gateway `GET /v1/magpie/quotas` with automatic `~/.config/magpie/quotas.json` + `served.json` fallback, `fs.watch` instant updates, multi-pool filtering (`agy-cli` / `antigravity`), and `group/*` last-served routing attribution.
   - **Pi built-in providers**: Direct in-process HTTP fetch using Pi's `ModelRegistry` auth for `openai-codex`, `anthropic` (OAuth), `github-copilot`, `opencode-go`, `kimi-coding`, `zai`, `zai-coding-cn`, `minimax`, `minimax-cn`, `xai` (OAuth), `deepseek`, `openrouter`, `moonshotai`, `moonshotai-cn`, `mistral`, `vercel-ai-gateway`, `command-code`, and `baseten`, backed by a cross-process shared cache + singleflight fetch lease and focus-in revalidation (`stale-while-revalidate`).
   - Live auto-ticking reset countdown (`4d13h`, `3h15m`, `42m`) that triggers an automatic refresh when a window expires.
-- **Dedicated Telemetry & Spend Row (Auto-Collapsing)**:
-  - **Last Round & Session Total**: Branch-aware last-round tokens (input/output/cache), cost, and critical-path execution duration on Row 2 Left, paired with cumulative session spend on Row 2 Right matching Pi 1.8's full session accounting (`assistant`, `toolResult`, `usage`, `compaction`, `branch_summary`). Row 2 auto-collapses on fresh idle sessions so new sessions stay 2 lines until the first turn runs.
+- **Dedicated Telemetry, Execution Supervision & Spend Row (Auto-Collapsing)**:
+  - **In-Flight Supervisory Execution (`execution`)**: While a run is active, replaces the stale `lastRound` slot in-place (zero horizontal jank) with a mutually exclusive high-level phase (`prefill`, `thinking`, `streaming`, `tool_exec`, `compacting`, `retrying`, `awaiting_input`), live 1-based agent-loop turn (`T1`, `T2`…), 1s live elapsed clock, parallel tool fan-out (`bash x2`) & `≥30s` amber hang timers, HTTP `429/5xx` retry backoff with `Retry-After` countdown, pending `steer`/`followUp` input mailbox counts, and in-flight tool error tallies.
+  - **Last Round, Turns & Session Total**: Branch-aware last-round tokens (input/output/cache), cost, critical-path duration, multi-turn step count (`4t`), exception-only tool errors (`2 err`) and abnormal stop-reason badges (`trunc`, `aborted`, `err`), paired with cumulative session spend and branch user-round count (`2r`) on Row 2 Right. `/statusline info` and fullscreen right-click disclose critical-path attribution (`llm`, parallel-union `tool`, `wait`) and exact Prompt Cache Hit Ratio. Row 2 auto-collapses on fresh idle sessions.
   - **TTFT & Stall Detection**: Measures monotonic Time-to-First-Token (`turn_start` → first non-empty thinking/text/toolcall delta), tracks first visible text latency (`firstTextMs`), detects mid-stream silent stalls (`≥1s`, shown only on exception), and colors TTFT semantically (`<1.5s` green, `1.5–4s` neutral, `4–10s` amber, `≥10s` red).
   - **Output Rate (`tokens_per_second`)**: Average output tokens/sec of the latest completed assistant response using Pi 1.8's monotonic `AssistantMessage.durationMs` (with live `performance.now()` fallback).
 - **Fullscreen Direct Manipulation (`tui.mode === "fullscreen"`)**: Non-focus-stealing hover underline (zero bold SGR), wheel scrolling (`thinking` effort, `quota` `%` toggle), left/right clicks with transient in-place feedback (`[copied]`, `[sync]`, `[used%]`), OSC 52 path copy (zero subprocesses), quick model/context pickers, and subagent/telemetry detail inspection.
@@ -63,6 +64,7 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
     },
     "tokensPerSecond": { "enabled": true },
     "ttft": { "enabled": true },
+    "execution": { "enabled": true },
     "lastRound": { "enabled": true, "showCache": true, "showDuration": true },
     "sessionTotal": { "enabled": true, "showTokens": true },
     "git": { "enabled": true, "showAheadBehind": true, "showUntracked": true, "showWorktree": true, "refreshSec": 15 },
@@ -77,7 +79,7 @@ Run real Pi 1.8.0 PTY visual regression checks rendered at 2x Retina via macOS C
 
 ```bash
 npm run verify:visual            # Run affected scenarios based on git diff
-npm run verify:visual:all        # Run the full S01–S12 matrix in parallel
+npm run verify:visual:all        # Run the full S01–S13 matrix in parallel
 npm run verify:visual:baseline   # Refresh saved baseline images after intentional visual changes
 ```
 
