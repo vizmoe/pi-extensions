@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
@@ -115,6 +116,7 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 		model: {
 			provider: "magpie",
 			id: "codex/gpt-6.2-astra",
+			api: "openai-responses",
 			reasoning: true,
 			contextWindow: 500_000,
 		},
@@ -194,9 +196,12 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 	statuslineExtension(fakePi as never);
 
 	const emit = (name: string, event: unknown) => {
+		let result: unknown;
 		for (const fn of handlers.get(name) ?? []) {
-			fn(event, fakeCtx);
+			const r = fn(event, fakeCtx);
+			if (r !== undefined) result = r;
 		}
+		return result;
 	};
 
 	emit("session_start", {});
@@ -205,6 +210,10 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 		emit,
 		events: fakeEvents,
 		getFooter: () => mountedFooter!,
+		setModel: (next: typeof fakeCtx.model) => {
+			fakeCtx.model = next;
+			emit("model_select", {});
+		},
 		terminalWrites,
 		notifications,
 		getThinking: () => currentThinking,
@@ -299,7 +308,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const row0 = stripVTControlCharacters(initialLines[0]!);
 			const row1 = stripVTControlCharacters(initialLines[1]!);
 			const row2 = stripVTControlCharacters(initialLines[2]!);
-			assert.match(row1, /\uF1DA  R1 · \uF431/);
+			assert.match(row1, /\uF1DA  R1 · \uF062 12k \uF063 320/);
 			assert.match(row1, /\uF251  \d+(?:ms|s) ttft/);
 			assert.match(row1, /\uF51E  32k  \$0\.160$/);
 
@@ -355,6 +364,58 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			assert.equal(footer.render(160).length, 2, "Cycling auto -> balanced collapses to 2 base lines");
 		} finally {
 			fs.cleanup();
+		}
+	});
+
+	it("toggles Fast Mode on click, injects service_tier in before_provider_request, and hides Fast Mode on unsupported providers", () => {
+		const prevXdg = process.env.XDG_CONFIG_HOME;
+		const tmpXdg = mkdtempSync(join(tmpdir(), "pi-sl-xdg-"));
+		mkdirSync(join(tmpXdg, "magpie"), { recursive: true });
+		writeFileSync(join(tmpXdg, "magpie", "settings.json"), JSON.stringify({ fastPicks: { pi: [] } }));
+		process.env.XDG_CONFIG_HOME = tmpXdg;
+
+		const fs = createHarness("fullscreen");
+		try {
+			const footer = fs.getFooter();
+			const row0Off = stripVTControlCharacters(footer.render(160)[0]!);
+			assert.match(row0Off, /\uF04E  off\b/, "Codex model with Fast Mode off renders dim fast-forward + off");
+
+			// No override yet -> before_provider_request leaves payload untouched
+			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
+
+			// Left-click fast_mode -> toggles ON, flashes [fast], and injects service_tier: "priority"
+			const fastCol = row0Off.indexOf("\uF04E");
+			assert.ok(fastCol > 0);
+			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "left" }));
+			const row0On = stripVTControlCharacters(footer.render(160)[0]!);
+			assert.match(row0On, /\uF04E  fast \[fast\]/);
+			const priorityPayload = fs.emit("before_provider_request", {
+				type: "before_provider_request",
+				payload: { model: "codex/gpt-6.2-astra" },
+			}) as { service_tier?: string };
+			assert.equal(priorityPayload.service_tier, "priority");
+
+			// Right-click fast_mode -> resets back to auto (Magpie default = off)
+			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "right" }));
+			const row0Auto = stripVTControlCharacters(footer.render(160)[0]!);
+			assert.match(row0Auto, /\uF04E  off \[auto\]/);
+			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
+
+			// Switching to unsupported provider hides Fast Mode completely
+			fs.setModel({
+				provider: "magpie",
+				id: "grok/grok-4.7",
+				api: "openai-responses",
+				reasoning: true,
+				contextWindow: 256_000,
+			});
+			const row0Grok = stripVTControlCharacters(footer.render(160)[0]!);
+			assert.doesNotMatch(row0Grok, /\uF04E/, "Unsupported providers must not show Fast Mode");
+		} finally {
+			fs.cleanup();
+			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = prevXdg;
+			rmSync(tmpXdg, { recursive: true, force: true });
 		}
 	});
 

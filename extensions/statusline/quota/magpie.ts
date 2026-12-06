@@ -185,6 +185,131 @@ export function isMagpieModel(provider: string | undefined, baseUrl: string | un
 	}
 }
 
+export function resolveMagpieModelsEndpoint(modelBaseUrl?: string, configuredUrl?: string | null): string {
+	const quotasUrl = resolveMagpieQuotasEndpoint(modelBaseUrl, configuredUrl);
+	return quotasUrl.replace(/\/magpie\/quotas$/u, "/models");
+}
+
+export async function fetchMagpieFastCapableModelsHttp(
+	endpoint: string,
+	apiKey: string | undefined,
+	signal: AbortSignal,
+	timeoutMs = 3_000,
+): Promise<ReadonlySet<string>> {
+	const headers: Record<string, string> = { accept: "application/json" };
+	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+	const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+	const res = await fetch(endpoint, { method: "GET", headers, signal: combined, redirect: "error" });
+	if (!res.ok) {
+		throw new Error(`magpie models HTTP ${res.status}`);
+	}
+	const body = (await res.json()) as { data?: unknown } | unknown[];
+	const list = Array.isArray(body)
+		? body
+		: body && typeof body === "object" && Array.isArray((body as { data?: unknown }).data)
+			? (body as { data: unknown[] }).data
+			: [];
+	const supported = new Set<string>();
+	for (const raw of list) {
+		if (!raw || typeof raw !== "object") continue;
+		const rec = raw as { id?: unknown; service_tiers?: unknown };
+		if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+		if (!Array.isArray(rec.service_tiers)) continue;
+		const hasFast = rec.service_tiers.some((tier) => {
+			if (!tier || typeof tier !== "object") return false;
+			const id = (tier as { id?: unknown }).id;
+			if (typeof id !== "string") return false;
+			const lower = id.trim().toLowerCase();
+			return lower === "priority" || lower === "fast";
+		});
+		if (hasFast) {
+			supported.add(rec.id.trim().toLowerCase());
+		}
+	}
+	return supported;
+}
+
+/**
+ * Read Magpie's per-agent Fast Mode (`service_tier: "priority"`) model picks from
+ * `<configDir>/settings.json` (`fastPicks.<agent>`). Pure fs read, fail-open.
+ */
+export function readMagpieFastPicks(configDir = getMagpieConfigDir(), agent = "pi"): ReadonlySet<string> {
+	const settingsPath = join(configDir, "settings.json");
+	if (!existsSync(settingsPath)) return new Set();
+	try {
+		const raw = JSON.parse(readFileSync(settingsPath, "utf8")) as { fastPicks?: unknown };
+		const picksObj = raw?.fastPicks;
+		if (!picksObj || typeof picksObj !== "object" || Array.isArray(picksObj)) return new Set();
+		const list = (picksObj as Record<string, unknown>)[agent];
+		if (!Array.isArray(list)) return new Set();
+		const out = new Set<string>();
+		for (const item of list) {
+			if (typeof item === "string" && item.trim().length > 0) {
+				out.add(item.trim().toLowerCase());
+			}
+		}
+		return out;
+	} catch {
+		return new Set();
+	}
+}
+
+export interface FastModeModelInput {
+	provider: string;
+	id: string;
+	api?: string;
+	baseUrl?: string;
+	samplingParams?: Record<string, unknown>;
+}
+
+export interface ResolvedModelFastMode {
+	supported: boolean;
+	enabled: boolean;
+	source: "magpie" | "model" | "default";
+}
+
+/**
+ * Determine whether the active Pi model supports Fast Mode (`service_tier: "priority"`)
+ * and whether it is currently active via Magpie `fastPicks` or model `samplingParams`.
+ */
+export function resolveModelFastModeCapability(
+	model: FastModeModelInput | undefined,
+	magpieFastCapableModels: ReadonlySet<string> | undefined,
+	magpieFastPicks: ReadonlySet<string>,
+): ResolvedModelFastMode {
+	if (!model) {
+		return { supported: false, enabled: false, source: "default" };
+	}
+	const rawTier =
+		typeof model.samplingParams?.service_tier === "string"
+			? model.samplingParams.service_tier.trim().toLowerCase()
+			: undefined;
+	const modelHasFastParam = rawTier === "priority" || rawTier === "fast";
+
+	if (isMagpieModel(model.provider, model.baseUrl)) {
+		const normId = model.id.trim().toLowerCase();
+		const inFastPicks = magpieFastPicks.has(normId);
+		const supported =
+			magpieFastCapableModels !== undefined
+				? magpieFastCapableModels.has(normId) || inFastPicks || modelHasFastParam
+				: normId.startsWith("codex/") || inFastPicks || modelHasFastParam;
+		return {
+			supported,
+			enabled: supported && (inFastPicks || modelHasFastParam),
+			source: inFastPicks ? "magpie" : modelHasFastParam ? "model" : "magpie",
+		};
+	}
+
+	const isCodexDirect = model.provider === "openai-codex" || model.api === "openai-codex-responses";
+	const supported = isCodexDirect || modelHasFastParam;
+	return {
+		supported,
+		enabled: modelHasFastParam,
+		source: modelHasFastParam ? "model" : "default",
+	};
+}
+
 export async function fetchMagpieQuotasHttp(
 	endpoint: string,
 	apiKey: string | undefined,

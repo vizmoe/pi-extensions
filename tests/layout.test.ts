@@ -74,7 +74,11 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		tokens: 473_000,
 		contextWindow: 500_000,
 		percent: 94.7,
-		autoCompactEnabled: true,
+	},
+	fastMode: {
+		supported: true,
+		enabled: true,
+		source: "magpie",
 	},
 	quota: {
 		source: "magpie",
@@ -214,18 +218,20 @@ describe("responsive multi-line statusline layout", () => {
 		const line4 = stripVTControlCharacters(lines[3]!);
 		const line5 = stripVTControlCharacters(lines[4]!);
 
-		// Row 1 (Control & Capacity): model · thinking · context on Left, full quota on Right
+		// Row 1 (Control & Capacity): model · thinking · context · fastMode on Left, full quota on Right
 		assert.match(line1, /\uF2DB  codex\/gpt-6\.2-astra/);
 		assert.match(line1, /\uF135  max/);
 		assert.match(line1, /\uF1C0  473k\/500k \(94\.7%\)/);
-		assert.match(line1, /\uF066   /); // trailing wide auto-compact icon gets >=3 spaces before right zone
+		assert.doesNotMatch(line1, /\uF066/); // default auto-compact indicator removed
+		assert.match(line1, /\uF04E  fast/);
+		assert.ok(lines[0]!.includes(paintTone(DARK_THEME, "amber", "fast")), "Active Fast Mode uses amber tone");
 		assert.match(line1, /\uF0E4  codex 7d [▏▎▍▌▋▊▉█]░+ 12% \uF021  4d13h/);
 		assert.match(line1, /\uF0D6  39k\b/);
 		assert.doesNotMatch(line1, /credits/i);
 		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Row 2 (Dedicated Telemetry & Spend): lastRound (with inline R4 · right of history icon + 3t turns) · ttft · tok/s on Left, sessionTotal on Right
-		assert.match(line2, /\uF1DA  R4 · \uF431  18k \uF433  451 \uF1B2  21k \$0\.287 3t/);
+		// Row 2 (Dedicated Telemetry & Spend): lastRound (with inline R4 · right of history icon + narrow FA arrows + 3t turns) · ttft · tok/s on Left, sessionTotal on Right
+		assert.match(line2, /\uF1DA  R4 · \uF062 18k \uF063 451 \uF1B2  21k \$0\.287 3t/);
 		assert.match(line2, /\uF251  420ms ttft/);
 		assert.match(line2, /\uF0E7  68\.4 tok\/s/);
 		assert.match(line2, /\uF51E  1\.4M  \$3\.42$/);
@@ -816,6 +822,7 @@ describe("responsive multi-line statusline layout", () => {
 			"model",
 			"thinking",
 			"context",
+			"fast_mode",
 			"quota",
 			"last_round",
 			"ttft",
@@ -896,7 +903,8 @@ describe("responsive multi-line statusline layout", () => {
 		const execLayout = renderStatuslineWithLayout(DARK_THEME, toolExecSnap, DEFAULT_CONFIG, 160);
 		const row0 = stripVTControlCharacters(execLayout.lines[0]!);
 		const row1 = stripVTControlCharacters(execLayout.lines[1]!);
-		assert.match(row0, /\uF066  c2\b/, "Compaction count appears with 2-space gap after wide autoCompact icon");
+		assert.match(row0, /\(94\.7%\) c2\b/, "Compaction count appears cleanly after context without autoCompact icon");
+		assert.doesNotMatch(row0, /\uF066/);
 		assert.match(row1, /\uF0AD  R4 · 4t bash x2 \(34s\) 48s \uF071  1 err \uF252 steer 1/);
 		assert.doesNotMatch(row1, /\$0\.287/, "In-flight execution replaces lastRound in-place to prevent jank");
 		assert.ok(execLayout.lines[1]!.includes(paintTone(DARK_THEME, "amber", "bash x2 (34s)")));
@@ -955,5 +963,25 @@ describe("responsive multi-line statusline layout", () => {
 			renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, lastRound: { ...RICH_SNAPSHOT.lastRound!, outcome: "aborted" } }, DEFAULT_CONFIG, 180)[1]!,
 		);
 		assert.match(abortedPlain, /aborted/);
+		// 4) Fast Mode OFF (supported) renders calm dim `off`, while unsupported providers omit the segment completely
+		const fastOffSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			fastMode: { supported: true, enabled: false, source: "magpie" },
+		};
+		const fastOffRow0 = renderStatusline(DARK_THEME, fastOffSnap, DEFAULT_CONFIG, 160)[0]!;
+		const fastOffPlain = stripVTControlCharacters(fastOffRow0);
+		assert.match(fastOffPlain, /\uF04E  off\b/);
+		assert.equal(fastOffRow0.includes(paintTone(DARK_THEME, "amber", "off")), false);
+
+		const noFastSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			fastMode: undefined,
+		};
+		const noFastLayout = renderStatuslineWithLayout(DARK_THEME, noFastSnap, DEFAULT_CONFIG, 160);
+		assert.doesNotMatch(stripVTControlCharacters(noFastLayout.lines[0]!), /\uF04E/);
+		assert.equal(
+			noFastLayout.hitBoxes.some((b) => b.id === "fast_mode"),
+			false,
+		);
 	});
 });

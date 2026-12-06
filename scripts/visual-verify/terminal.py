@@ -432,6 +432,10 @@ def run_pi_pty(
     env["COLORTERM"] = "truecolor"
     if env_overrides:
         env.update(env_overrides)
+        if "PI_CODING_AGENT_DIR" in env_overrides and "XDG_CONFIG_HOME" not in env_overrides:
+            isolated_xdg = Path(env_overrides["PI_CODING_AGENT_DIR"]) / "xdg"
+            if isolated_xdg.exists():
+                env["XDG_CONFIG_HOME"] = str(isolated_xdg)
 
     pid, fd = pty.fork()
     if pid == 0:
@@ -522,6 +526,10 @@ def run_pi_pty_session(
     env["COLORTERM"] = "truecolor"
     if env_overrides:
         env.update(env_overrides)
+        if "PI_CODING_AGENT_DIR" in env_overrides and "XDG_CONFIG_HOME" not in env_overrides:
+            isolated_xdg = Path(env_overrides["PI_CODING_AGENT_DIR"]) / "xdg"
+            if isolated_xdg.exists():
+                env["XDG_CONFIG_HOME"] = str(isolated_xdg)
 
     pid, fd = pty.fork()
     if pid == 0:
@@ -797,6 +805,31 @@ class MockMagpieServer:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+                elif self.path.startswith("/v1/models"):
+                    models_payload = {
+                        "data": [
+                            {
+                                "id": "codex/gpt-6.2-astra",
+                                "service_tiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}],
+                            },
+                            {
+                                "id": "codex/gpt-6.2-sol",
+                                "service_tiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}],
+                            },
+                            {
+                                "id": "codex/gpt-6-luna",
+                                "service_tiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed"}],
+                            },
+                            {"id": "grok/grok-4.7", "service_tiers": []},
+                            {"id": "group/auto-deepseek-flash", "service_tiers": []},
+                        ]
+                    }
+                    body = json.dumps(models_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                 else:
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
@@ -946,9 +979,20 @@ class MockMagpieServer:
         self.httpd.server_close()
 
 
-def make_temp_agent_dir(base: Path, magpie_url: str, extra_statusline: dict[str, Any] | None = None) -> Path:
+def make_temp_agent_dir(
+    base: Path,
+    magpie_url: str,
+    extra_statusline: dict[str, Any] | None = None,
+    fast_picks: list[str] | None = None,
+) -> Path:
     agent_dir = base / f"agent-{uuid.uuid4().hex[:10]}"
     agent_dir.mkdir(parents=True, exist_ok=True)
+    xdg_magpie = agent_dir / "xdg" / "magpie"
+    xdg_magpie.mkdir(parents=True, exist_ok=True)
+    (xdg_magpie / "settings.json").write_text(
+        json.dumps({"fastPicks": {"pi": list(fast_picks or [])}}, indent=2),
+        encoding="utf-8",
+    )
     real_agent = Path.home() / ".pi" / "agent"
     for fname in ("models.json", "auth.json", "models-store.json"):
         src = real_agent / fname

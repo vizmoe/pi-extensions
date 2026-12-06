@@ -282,7 +282,7 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
     srv = MockMagpieServer(make_codex_payload())
     try:
         demo_repo = build_clean_demo_repo(tmp)
-        adir = make_temp_agent_dir(tmp, srv.url)
+        adir = make_temp_agent_dir(tmp, srv.url, fast_picks=["codex/gpt-6.2-astra"])
         rich_sess = tmp / "rich.jsonl"
         write_rich_session(rich_sess, str(demo_repo), session_name="refactor-auth")
         sub_ext = tmp / "sub_s02.mjs"
@@ -314,11 +314,19 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
             subtitle="pi 1.8.0 · 180×22 · Row 1 Control · Row 2 Dedicated Telemetry · Row 3 Workspace · Rows 4-5 Subagents",
             rows=sc.slice_rows(t0, t1),
         )
+        checks = audit_footer_grids([(180, footer_rows)], ctx.wide_icons, rc)
+        row0_text = sc.row_text(f0) if f1 > f0 else ""
+        checks.append({
+            "id": "fast_mode_on",
+            "label": "Fast Mode active on Codex",
+            "ok": ("\uF04E  fast" in row0_text) and ("\uF066" not in row0_text),
+            "detail": "Row 1 shows Fast Mode active and omits autoCompact" if ("\uF04E  fast" in row0_text and "\uF066" not in row0_text) else f"row0={row0_text!r}",
+        })
         return {
             "footerLines": [sc.row_text(r) for r in range(f0, f1)],
             "exitCode": rc,
-            "checks": audit_footer_grids([(180, footer_rows)], ctx.wide_icons, rc),
-            "notes": "Stratified 3-row base (Control / dedicated Telemetry / Workspace) + high context 86.2% + 2 subagent rows",
+            "checks": checks,
+            "notes": "Stratified 3-row base (Control + Codex Fast Mode / dedicated Telemetry / Workspace) + high context 86.2% + 2 subagent rows",
         }
     finally:
         srv.close()
@@ -339,11 +347,19 @@ def _run_s03(ctx: RunContext) -> dict[str, Any]:
         subtitle="pi 1.8.0 · 160×22 · Dynamic Route Attribution + Group Peers + narrow high bulb",
         rows=sc.slice_rows(t0, t1),
     )
+    checks = audit_footer_grids([(160, footer_rows)], ctx.wide_icons, rc)
+    row0_text = sc.row_text(f0) if f1 > f0 else ""
+    checks.append({
+        "id": "fast_mode_hidden",
+        "label": "Fast Mode hidden on unsupported",
+        "ok": "\uF04E" not in row0_text,
+        "detail": "group/auto-deepseek-flash omits Fast Mode" if "\uF04E" not in row0_text else f"unexpected fast icon in {row0_text!r}",
+    })
     return {
         "footerLines": [sc.row_text(r) for r in range(f0, f1)],
         "exitCode": rc,
-        "checks": audit_footer_grids([(160, footer_rows)], ctx.wide_icons, rc),
-        "notes": "Live Magpie providers.json + route attribution + groupPeers + narrow thinking:high icon",
+        "checks": checks,
+        "notes": "Live Magpie providers.json + route attribution + groupPeers + narrow thinking:high icon (Fast Mode omitted)",
     }
 
 
@@ -956,6 +972,11 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
                 send_and_drain(sgr_left_click(*think_pos), 0.3)
 
             f0, f1 = find_footer_bounds(screen)
+            fast_pos = find_token_cell(screen, f0, f1, "\uF04E")
+            if fast_pos:
+                send_and_drain(sgr_left_click(*fast_pos), 0.25)
+
+            f0, f1 = find_footer_bounds(screen)
             quota_pos = find_token_cell(screen, f0, f1, "12%")
             if quota_pos:
                 send_and_drain(sgr_left_click(*quota_pos), 0.25)
@@ -971,7 +992,14 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
             captured["lines"].extend([f"[click] {t}" for t in row_texts_3])
             joined_3 = "\n".join(row_texts_3)
             after_think_changed = before_think_label is not None and (f" {before_think_label} " not in row_texts_3[0])
-            captured["click_effects_ok"] = after_think_changed and ("88%" in joined_3) and ("[used%]" in joined_3) and ("[copied]" in joined_3)
+            captured["click_effects_ok"] = (
+                after_think_changed
+                and ("\uF04E  fast" in row_texts_3[0])
+                and ("[fast]" in row_texts_3[0])
+                and ("88%" in joined_3)
+                and ("[used%]" in joined_3)
+                and ("[copied]" in joined_3)
+            )
             expected_b64 = base64.b64encode(str(demo_repo.resolve()).encode("utf-8")).decode("ascii")
             captured["osc52_ok"] = any(f"52;c;{expected_b64}" in ev for ev in screen.osc_events)
 
@@ -1005,7 +1033,7 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
                 "id": "fullscreen_clicks",
                 "label": "Fullscreen clicks + OSC 52",
                 "ok": bool(captured["click_effects_ok"] and captured["osc52_ok"]),
-                "detail": "thinking cycled, quota used%, cwd [copied] + OSC 52" if (captured["click_effects_ok"] and captured["osc52_ok"]) else f"clicks={captured['click_effects_ok']} osc52={captured['osc52_ok']}",
+                "detail": "thinking cycled, fast toggled [fast], quota used%, cwd [copied] + OSC 52" if (captured["click_effects_ok"] and captured["osc52_ok"]) else f"clicks={captured['click_effects_ok']} osc52={captured['osc52_ok']}",
             },
         ])
 
@@ -1016,7 +1044,7 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
             sections=[
                 {"label": "1) After live streaming turn (Row 2 auto-expands: Last Round · live TTFT · tok/s · Session Total)", "rows": captured["r1"]},
                 {"label": "2) Fullscreen mouse hover over thinking badge (subtle underline SGR 4, zero bold)", "rows": captured["r2"]},
-                {"label": "3) After clicks: thinking cycled, quota `12%→88% [used%]`, cwd `[copied]` + OSC 52 clipboard", "rows": captured["r3"]},
+                {"label": "3) After clicks: thinking cycled, fast `off→fast [fast]`, quota `12%→88% [used%]`, cwd `[copied]` + OSC 52", "rows": captured["r3"]},
             ],
         )
         return {

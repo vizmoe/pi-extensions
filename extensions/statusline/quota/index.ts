@@ -4,11 +4,13 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { QuotaSnapshot, StatuslineConfig } from "../types.ts";
 import { fetchBuiltinProviderQuota, supportsBuiltinQuota } from "./builtin.ts";
 import {
+	fetchMagpieFastCapableModelsHttp,
 	fetchMagpieQuotasHttp,
 	getMagpieConfigDir,
 	isMagpieModel,
 	type MagpieQuotaEntryRaw,
 	readMagpieQuotasFromDisk,
+	resolveMagpieModelsEndpoint,
 	resolveMagpieQuotasEndpoint,
 	selectMagpieQuota,
 } from "./magpie.ts";
@@ -47,6 +49,8 @@ function builtinCacheKey(model: Model<any>): string {
 export class QuotaManager {
 	private snapshot: QuotaSnapshot | undefined;
 	private magpieEntries: MagpieQuotaEntryRaw[] | undefined;
+	private magpieFastCapableModels: ReadonlySet<string> | undefined;
+	private magpieModelsEndpoint = "";
 	private activeTargetKey = "";
 	private lastFetchAtMs = 0;
 	private lastFocusRevalidateAtMs = 0;
@@ -56,6 +60,7 @@ export class QuotaManager {
 	private magpieWatcher: FSWatcher | undefined;
 	private watcherDebounce: ReturnType<typeof setTimeout> | undefined;
 	private usageWatcherDebounce: ReturnType<typeof setTimeout> | undefined;
+	private settingsWatcherDebounce: ReturnType<typeof setTimeout> | undefined;
 	private sharedCacheWatcher: FSWatcher | undefined;
 	private sharedCacheDebounce: ReturnType<typeof setTimeout> | undefined;
 	private contextProvider: (() => QuotaContextInput) | undefined;
@@ -64,19 +69,26 @@ export class QuotaManager {
 	private readonly sharedCache: SharedQuotaCache;
 	private readonly getConfig: () => StatuslineConfig["quota"];
 	private readonly onChange: (snapshot: QuotaSnapshot | undefined) => void;
+	private readonly onMagpieMetaChange: (() => void) | undefined;
 
 	constructor(options: {
 		getConfig: () => StatuslineConfig["quota"];
 		onChange: (snapshot: QuotaSnapshot | undefined) => void;
+		onMagpieMetaChange?: () => void;
 		sharedCacheDir?: string;
 	}) {
 		this.getConfig = options.getConfig;
 		this.onChange = options.onChange;
+		this.onMagpieMetaChange = options.onMagpieMetaChange;
 		this.sharedCache = new SharedQuotaCache(options.sharedCacheDir);
 	}
 
 	getSnapshot(): QuotaSnapshot | undefined {
 		return this.snapshot;
+	}
+
+	getMagpieFastCapableModels(): ReadonlySet<string> | undefined {
+		return this.magpieFastCapableModels;
 	}
 
 	isFocused(): boolean {
@@ -259,7 +271,7 @@ export class QuotaManager {
 		}
 
 		if (magpieActive) {
-			return this.refreshMagpie(model, modelRegistry, latestResponseId, cfg, nowMs);
+			return this.refreshMagpie(model, modelRegistry, latestResponseId, cfg, nowMs, bypassLease);
 		}
 
 		if (!supportsBuiltinQuota(model.provider)) {
@@ -287,6 +299,7 @@ export class QuotaManager {
 		latestResponseId: string | undefined,
 		cfg: StatuslineConfig["quota"],
 		nowMs: number,
+		forceModelsRefresh = false,
 	): Promise<QuotaSnapshot | undefined> {
 		this.abortInFlight();
 		const controller = new AbortController();
@@ -296,6 +309,7 @@ export class QuotaManager {
 
 		try {
 			const endpoint = resolveMagpieQuotasEndpoint(model.baseUrl, cfg.magpieUrl);
+			const modelsEndpoint = resolveMagpieModelsEndpoint(model.baseUrl, cfg.magpieUrl);
 			let apiKey: string | undefined = "magpie";
 			try {
 				const auth = await modelRegistry.getApiKeyAndHeaders(model);
@@ -303,6 +317,12 @@ export class QuotaManager {
 			} catch {
 				// Keep default local magpie key
 			}
+
+			const needModels =
+				forceModelsRefresh || this.magpieFastCapableModels === undefined || this.magpieModelsEndpoint !== modelsEndpoint;
+			const modelsPromise = needModels
+				? fetchMagpieFastCapableModelsHttp(modelsEndpoint, apiKey, controller.signal).catch(() => undefined)
+				: Promise.resolve(undefined);
 
 			let entries: MagpieQuotaEntryRaw[];
 			try {
@@ -312,8 +332,20 @@ export class QuotaManager {
 				entries = readMagpieQuotasFromDisk();
 			}
 
+			const fetchedFastModels = await modelsPromise;
 			if (controller.signal.aborted || this.disposed || this.activeTargetKey !== fetchTargetKey) {
 				return this.snapshot;
+			}
+			if (fetchedFastModels !== undefined) {
+				const prevSig = this.magpieFastCapableModels
+					? Array.from(this.magpieFastCapableModels).sort().join(",")
+					: undefined;
+				const nextSig = Array.from(fetchedFastModels).sort().join(",");
+				this.magpieFastCapableModels = fetchedFastModels;
+				this.magpieModelsEndpoint = modelsEndpoint;
+				if (prevSig !== nextSig) {
+					this.onMagpieMetaChange?.();
+				}
 			}
 			this.magpieEntries = entries;
 			const next = selectMagpieQuota(entries, model.id, { nowMs: Date.now(), latestResponseId });
@@ -435,6 +467,16 @@ export class QuotaManager {
 					this.usageWatcherDebounce.unref?.();
 					return;
 				}
+				if (name === "settings.json") {
+					// Magpie fastPicks toggle updated on disk -> notify immediately
+					if (this.settingsWatcherDebounce) clearTimeout(this.settingsWatcherDebounce);
+					this.settingsWatcherDebounce = setTimeout(() => {
+						this.settingsWatcherDebounce = undefined;
+						if (!this.disposed) this.onMagpieMetaChange?.();
+					}, 200);
+					this.settingsWatcherDebounce.unref?.();
+					return;
+				}
 				if (
 					name &&
 					name !== "quotas.json" &&
@@ -490,6 +532,10 @@ export class QuotaManager {
 		if (this.usageWatcherDebounce) {
 			clearTimeout(this.usageWatcherDebounce);
 			this.usageWatcherDebounce = undefined;
+		}
+		if (this.settingsWatcherDebounce) {
+			clearTimeout(this.settingsWatcherDebounce);
+			this.settingsWatcherDebounce = undefined;
 		}
 		if (this.magpieWatcher) {
 			try {

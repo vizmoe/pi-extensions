@@ -16,7 +16,8 @@ export const ICONS = {
 	thinkingXhigh: "\uF06D", // nf-fa-fire
 	thinkingMax: "\uF135", // nf-fa-rocket
 	context: "\uF1C0", // nf-fa-database
-	autoCompact: "\uF066", // nf-fa-compress
+	autoCompact: "\uF066", // nf-fa-compress (active compaction phase)
+	fastMode: "\uF04E", // nf-fa-fast_forward
 	quota: "\uF0E4", // nf-fa-tachometer
 	reset: "\uF021", // nf-fa-refresh
 	clock: "\uF017", // nf-fa-clock_o
@@ -26,8 +27,8 @@ export const ICONS = {
 	speed: "\uF0E7", // nf-fa-bolt
 	ttft: "\uF251", // nf-fa-hourglass_start
 	lastRound: "\uF1DA", // nf-fa-history
-	tokenIn: "\uF431", // nf-oct-arrow_up
-	tokenOut: "\uF433", // nf-oct-arrow_down
+	tokenIn: "\uF062", // nf-fa-arrow_up (narrow: 1 space, uniform with ahead/behind)
+	tokenOut: "\uF063", // nf-fa-arrow_down (narrow: 1 space, uniform with ahead/behind)
 	cacheRead: "\uF1B2", // nf-fa-cube
 	cacheWrite: "\uF0C7", // nf-fa-save
 	spinner: "\uF110", // nf-fa-spinner
@@ -75,6 +76,7 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.thinkingMax,
 	ICONS.context,
 	ICONS.autoCompact,
+	ICONS.fastMode,
 	ICONS.quota,
 	ICONS.reset,
 	ICONS.clock,
@@ -84,8 +86,6 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.speed,
 	ICONS.ttft,
 	ICONS.lastRound,
-	ICONS.tokenIn,
-	ICONS.tokenOut,
 	ICONS.cacheRead,
 	ICONS.cacheWrite,
 	ICONS.spinner,

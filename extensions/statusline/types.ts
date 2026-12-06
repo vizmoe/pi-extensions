@@ -14,7 +14,9 @@ export interface StatuslineConfig {
 		enabled: boolean;
 		showBar: boolean;
 		barWidth: number;
-		showAutoCompact: boolean;
+	};
+	fastMode: {
+		enabled: boolean;
 	};
 	quota: {
 		enabled: boolean;
@@ -63,9 +65,17 @@ export interface ContextSnapshot {
 	tokens: number | null;
 	contextWindow: number;
 	percent: number | null;
-	autoCompactEnabled?: boolean;
 	/** Number of context compactions along the active session branch. */
 	compactionCount?: number;
+}
+
+export interface FastModeSnapshot {
+	/** True when the active model/provider exposes a Fast Mode / priority tier option. */
+	supported: boolean;
+	/** True when Fast Mode (`service_tier: "priority"`) is currently active. */
+	enabled: boolean;
+	/** Authoritative source of the current Fast Mode state. */
+	source: "magpie" | "override" | "model" | "observed" | "default";
 }
 
 export type RoundOutcome = "completed" | "running" | "truncated" | "aborted" | "error";
@@ -326,6 +336,7 @@ export interface StatusSnapshot {
 	sessionName?: string;
 	model?: ModelSnapshot;
 	context?: ContextSnapshot;
+	fastMode?: FastModeSnapshot;
 	quota?: QuotaSnapshot;
 	outputRate?: OutputRateSnapshot;
 	ttft?: TtftSnapshot;
@@ -341,6 +352,7 @@ export type FooterHitTargetId =
 	| "model"
 	| "thinking"
 	| "context"
+	| "fast_mode"
 	| "quota"
 	| "execution"
 	| "last_round"
