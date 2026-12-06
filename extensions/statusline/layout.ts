@@ -637,16 +637,31 @@ function buildSessionTotalSegment(
 ): RenderedSegment | undefined {
 	if (!cfg.enabled) return undefined;
 	const s = snap.sessionTotal;
-	if (s.totalTokens <= 0 && s.cost <= 0) return undefined;
+	const btwActive = (s.btwStreaming ?? 0) > 0;
+	if (s.totalTokens <= 0 && s.cost <= 0 && !btwActive) return undefined;
+
+	const btwTag = btwActive
+		? `${theme.fg("accent", ICONS.spinner)}${iconGap(ICONS.spinner)}${theme.fg("accent", s.btwStreaming! > 1 ? `btw x${s.btwStreaming}` : "btw")}`
+		: "";
+	if (s.totalTokens <= 0 && s.cost <= 0) {
+		return {
+			id: "session_total",
+			priority: 4,
+			zone,
+			droppable: true,
+			variants: { full: btwTag, compact: btwTag, minimal: btwTag },
+		};
+	}
 
 	const spendTone = costTone(s.cost, "session");
 	const icon = paintTone(theme, spendTone === "text" ? "syntaxString" : spendTone, ICONS.sessionTotal);
 	const gap = iconGap(ICONS.sessionTotal);
 	const costStr = paintTone(theme, spendTone, formatCost(s.cost));
+	const btwPrefix = btwTag ? `${btwTag}${renderSep(theme)}` : "";
 
 	const fullText = cfg.showTokens
-		? `${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}  ${costStr}`
-		: `${icon}${gap}${costStr}`;
+		? `${btwPrefix}${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}  ${costStr}`
+		: `${btwPrefix}${icon}${gap}${costStr}`;
 
 	return {
 		id: "session_total",
@@ -655,7 +670,7 @@ function buildSessionTotalSegment(
 		droppable: true,
 		variants: {
 			full: fullText,
-			compact: `${icon}${gap}${costStr}`,
+			compact: `${btwPrefix}${icon}${gap}${costStr}`,
 			minimal: `${icon}${gap}${costStr}`,
 		},
 	};

@@ -1207,6 +1207,132 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _run_s14(ctx: RunContext) -> dict[str, Any]:
+    """Joint statusline + pi-btw fullscreen split-pane Safe Area退让, shared Design Tokens, and bottom-dock baseline alignment."""
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s14-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        captured: dict[str, Any] = {
+            "r1": [],
+            "r2": [],
+            "r3": [],
+            "lines": [],
+            "safe_area_ok": False,
+            "baseline_ok": False,
+            "shared_tokens_ok": False,
+            "restore_ok": False,
+        }
+
+        def driver(screen: TerminalScreen, send_and_drain: Any) -> None:
+            # 1) Baseline full-width statusline before opening BTW
+            captured["r1"] = screen.slice_rows(screen.rows - 6, screen.rows)
+
+            # 2) Open BTW right-docked split pane
+            send_and_drain("/btw\r", 1.2)
+            captured["r2"] = screen.slice_rows(screen.rows - 6, screen.rows)
+            split_lines = [screen.row_text(r) for r in range(screen.rows - 6, screen.rows)]
+            captured["lines"] = split_lines
+
+            # Verify Safe Area: left side of divider contains intact quota `12%` & reset `4d13h`
+            footer_row1 = split_lines[-2]
+            divider_idx = footer_row1.find("┃")
+            if divider_idx == -1:
+                divider_idx = footer_row1.find("│")
+            if divider_idx > 40:
+                left_part = footer_row1[:divider_idx]
+                right_part = footer_row1[divider_idx + 1:]
+                captured["safe_area_ok"] = ("12%" in left_part) and ("4d13h" in left_part)
+                # Shared design tokens on right BTW footer: no ASCII pipe `|`, no idle `$0.0000`, uses `read-only` + `·`
+                right_all = "\n".join(l[divider_idx + 1:] for l in split_lines[-2:])
+                captured["shared_tokens_ok"] = (
+                    "|" not in right_all
+                    and "$0.0000" not in right_all
+                    and "read-only" in right_all
+                    and "·" in right_all
+                )
+                # Baseline alignment: both left & right composer bottom border sit on row -3 (2 footer rows below)
+                border_row = split_lines[-3]
+                captured["baseline_ok"] = "─" in border_row[:divider_idx] and "─" in border_row[divider_idx + 1:]
+
+            # 3) Toggle focus back to main editor via Alt+/ while split stays visible
+            send_and_drain("\x1b/", 0.6)
+            captured["r3"] = screen.slice_rows(screen.rows - 6, screen.rows)
+
+            # 4) Close BTW and verify full-width restoration
+            send_and_drain("\x1b/", 0.4)
+            send_and_drain("\x1b", 0.6)
+            restored = screen.row_text(screen.rows - 2)
+            captured["restore_ok"] = ("┃" not in restored) and ("codex 7d" in restored) and ("2 (7d1h)" in restored)
+
+        screen, rc = run_pi_pty_session(
+            str(ctx.repo_root),
+            str(demo_repo),
+            cols=160,
+            rows=26,
+            extra_args=["--tui-mode", "fullscreen", "--no-session"],
+            env_overrides=env,
+            settle_sec=2.2,
+            driver=driver,
+        )
+
+        batches = [
+            (160, captured["r1"][-2:]),
+            (160, captured["r2"][-2:]),
+            (160, captured["r3"][-2:]),
+        ]
+        checks = audit_footer_grids(batches, ctx.wide_icons, rc)
+        checks.extend([
+            {
+                "id": "btw_safe_area",
+                "label": "Safe Area shrinks statusline cleanly",
+                "ok": bool(captured["safe_area_ok"]),
+                "detail": "quota 12% & 4d13h visible left of divider" if captured["safe_area_ok"] else "Quota clipped or missing left of split divider",
+            },
+            {
+                "id": "btw_baseline_align",
+                "label": "Dual-pane bottom dock baseline aligned",
+                "ok": bool(captured["baseline_ok"]),
+                "detail": "left editor & right btw> borders aligned on row -3" if captured["baseline_ok"] else "Composer bottom rules misaligned",
+            },
+            {
+                "id": "btw_shared_tokens",
+                "label": "Shared Design Tokens (no | or $0.0000)",
+                "ok": bool(captured["shared_tokens_ok"]),
+                "detail": "Nerd Font icons + middle-dot sep + progressive disclosure" if captured["shared_tokens_ok"] else "Legacy ASCII pipes or idle noise detected",
+            },
+            {
+                "id": "btw_restore_width",
+                "label": "Full-width statusline restored on close",
+                "ok": bool(captured["restore_ok"]),
+                "detail": "restored full quota + banked resets after Esc" if captured["restore_ok"] else "Statusline did not restore full width after close",
+            },
+        ])
+
+        ctx.render_png(
+            "s14_btw_split_coordination.png",
+            title="S14 · pi-statusline + pi-btw Fullscreen Split Coordination",
+            subtitle="pi 1.8.0 --tui-mode fullscreen · 160 cols · Safe Area width shrink · Shared Design Tokens · Baseline alignment",
+            sections=[
+                {"label": "1) Before /btw (full 160 cols: quota + banked resets on far right)", "rows": captured["r1"]},
+                {"label": "2) /btw split focused (statusline shrinks left of ┃ divider, zero clipping, aligned composer dock & shared tokens)", "rows": captured["r2"]},
+                {"label": "3) Alt+/ unfocused (main editor focused, divider dims to │, right BTW footer stays aligned)", "rows": captured["r3"]},
+            ],
+        )
+        return {
+            "footerLines": captured["lines"],
+            "exitCode": rc,
+            "checks": checks,
+            "notes": "Real Pi 1.8.0 joint statusline + pi-btw split coordination: Safe Area inset, shared tokens, and baseline alignment",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Scenario Registry & Smart File-Change Selection
 # ---------------------------------------------------------------------------
@@ -1225,15 +1351,18 @@ SCENARIOS: list[ScenarioSpec] = [
     ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Row 4+ schedule row + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
     ScenarioSpec("S12", "s12_ttft_fullscreen_interactive", "Live TTFT & Fullscreen Mouse", "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation", ("usage", "layout", "interactive"), 160, False, _run_s12),
     ScenarioSpec("S13", "s13_execution_lifecycle", "In-Flight Phase & Turns", "Live tool_exec phase, multi-turn settle, compaction & truncation badges", ("usage", "layout", "execution"), 160, False, _run_s13),
+    ScenarioSpec("S14", "s14_btw_split_coordination", "BTW Split Coordination", "Safe Area width shrink, shared Design Tokens & baseline alignment", ("btw", "layout", "interactive"), 160, False, _run_s14),
 ]
 
 SCENARIO_BY_ID: dict[str, ScenarioSpec] = {s.id: s for s in SCENARIOS}
 
 FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
     ("extensions/statusline/git.ts", ("S04", "S05", "S09")),
-    ("extensions/statusline/subagents.ts", ("S02", "S10", "S11")),
+    ("extensions/statusline/subagents.ts", ("S02", "S10", "S11", "S14")),
     ("extensions/statusline/quota/", ("S01", "S03", "S07")),
-    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12", "S13")),
+    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12", "S13", "S14")),
+    ("extensions/btw/", ("S14",)),
+    ("extensions/shared/", None),
     # Core layout / icons / format / config / types / index affect the entire matrix (None = ALL)
     ("extensions/statusline/layout.ts", None),
     ("extensions/statusline/icons.ts", None),

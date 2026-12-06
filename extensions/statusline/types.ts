@@ -1,4 +1,5 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { BtwLedgerSnapshot } from "../shared/btw-protocol.ts";
 
 export type LayoutMode = "auto" | "compact" | "balanced" | "detailed";
 export type QuotaDisplayMode = "remaining" | "used";
@@ -144,6 +145,12 @@ export interface SessionUsageSnapshot {
 	subagentRuns: number;
 	subagentTokens: number;
 	subagentCost: number;
+	/** Cumulative BTW-local sidechain attribution along the active branch (separate from subagents). */
+	btwTurns?: number;
+	btwTokens?: number;
+	btwCost?: number;
+	btwThreads?: number;
+	btwStreaming?: number;
 	/** Cumulative user rounds along the active session branch. */
 	userRounds?: number;
 }
@@ -167,8 +174,8 @@ export interface SubagentCostSnapshot {
 	inFlightForeground?: SubagentUsageLedger;
 	/** Live usage from active (or briefly handing-off) async runs, keyed by `runId` for exact dedup against branch/RPC. */
 	inFlightAsync?: ReadonlyArray<{ runId: string; usage: SubagentUsageLedger }>;
-	/** Cumulative BTW-local sidechain usage (pre-promotion and direct debates; never double-counts promoted pi-subagents runs). */
-	btwLocal?: SubagentUsageLedger;
+	/** Authoritative level-triggered branch-scoped BTW ledger snapshot (for exact 3-way attribution). */
+	btwLedger?: BtwLedgerSnapshot;
 }
 
 export interface OutputRateSnapshot {

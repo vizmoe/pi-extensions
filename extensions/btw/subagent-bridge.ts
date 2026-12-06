@@ -16,7 +16,6 @@ import {
 export const SUBAGENT_RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
 export const SUBAGENT_RPC_REPLY_PREFIX = "subagents:rpc:v1:reply:";
-export const BTW_USAGE_EVENT = "btw:usage:v1";
 
 export interface SubagentRpcReply<T = Record<string, unknown>> {
 	version: number;

@@ -6,7 +6,14 @@ import { describe, it } from "node:test";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { EventBus, SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
-	BTW_USAGE_EVENT,
+	BTW_LEDGER_CHANGED_EVENT,
+	BTW_LEDGER_REPLY_PREFIX,
+	BTW_LEDGER_REQUEST_EVENT,
+	type BtwLedgerRequest,
+	type BtwLedgerSnapshot,
+} from "../extensions/shared/btw-protocol.ts";
+import { totalUsageTokens } from "../extensions/shared/format.ts";
+import {
 	buildMultiModelDebateScript,
 	formatSelectiveReintegration,
 	promoteBtwToSubagent,
@@ -354,34 +361,70 @@ describe("pi-subagents RPC promotion, multi-model debate, and unified statusline
 		assert.match(seenPrompts[3]!.prompt, /Position from model-a/);
 	});
 
-	it("formats selective reintegration and rolls btw:usage:v1 into statusline sessionTotal without double counting", () => {
+	it("reconciles level-triggered branch-scoped BTW ledger with 3-way attribution, session isolation, cacheWrite parity, and reload recovery", () => {
 		const bus = createEventBus();
+		const activeSnapshot: BtwLedgerSnapshot = {
+			version: 1,
+			sessionId: "sess-1",
+			threads: [
+				{
+					threadId: "btw-active-branch",
+					title: "auth-audit",
+					anchorLeafId: "a1",
+					mode: "readonly",
+					streaming: true,
+					localUsage: { input: 1_000, output: 250, cacheRead: 8_000, cacheWrite: 500, cost: 0.032, turns: 2 },
+					lastCacheHitRatio: 0.84,
+				},
+				{
+					threadId: "btw-other-branch",
+					title: "abandoned-branch-note",
+					anchorLeafId: "abandoned-leaf",
+					mode: "readonly",
+					streaming: false,
+					localUsage: { input: 9_000, output: 1_000, cacheRead: 0, cacheWrite: 0, cost: 0.5, turns: 4 },
+				},
+			],
+		};
+
+		// Respond to pull-on-ready reconciliation requests (simulates /reload or late statusline load)
+		bus.on(BTW_LEDGER_REQUEST_EVENT, (raw) => {
+			const req = raw as BtwLedgerRequest;
+			bus.emit(`${BTW_LEDGER_REPLY_PREFIX}${req.requestId}`, {
+				version: 1,
+				requestId: req.requestId,
+				snapshot: activeSnapshot,
+			});
+		});
+
 		let changes = 0;
 		const tracker = new SubagentTracker(() => {
 			changes += 1;
 		});
+		tracker.setSessionId("sess-1");
 		tracker.attach(bus);
 
-		bus.emit(BTW_USAGE_EVENT, {
-			version: 1,
-			sessionId: "sess-1",
-			threadId: "btw-1",
-			sessionLocalUsage: {
-				input: 1_000,
-				output: 250,
-				cacheRead: 8_000,
-				cacheWrite: 0,
-				cost: 0.032,
-				turns: 2,
-			},
-			activeThreadCount: 1,
-		});
-
-		assert.equal(changes, 1);
+		// Pull-on-ready hydrated the ledger immediately without needing a new push turn
+		assert.ok(changes >= 1);
 		const snap = tracker.getCostSnapshot();
-		assert.ok(snap.btwLocal);
-		assert.equal(snap.btwLocal.cacheRead, 8_000);
-		assert.equal(snap.btwLocal.cost, 0.032);
+		assert.ok(snap.btwLedger);
+		assert.equal(snap.btwLedger.threads.length, 2);
+
+		// Cross-session push event must be ignored (session isolation)
+		bus.emit(BTW_LEDGER_CHANGED_EVENT, {
+			version: 1,
+			sessionId: "sess-other",
+			threads: [
+				{
+					threadId: "btw-foreign",
+					anchorLeafId: "a1",
+					mode: "readonly",
+					streaming: false,
+					localUsage: { input: 50_000, output: 5_000, cacheRead: 0, cacheWrite: 0, cost: 9.99, turns: 1 },
+				},
+			],
+		});
+		assert.equal(tracker.getCostSnapshot().btwLedger?.sessionId, "sess-1");
 
 		const parentEntries: SessionEntry[] = [
 			{
@@ -410,10 +453,26 @@ describe("pi-subagents RPC promotion, multi-model debate, and unified statusline
 		];
 
 		const base = computeSessionUsage(parentEntries);
-		const combined = applySubagentCostOverlay(base, parentEntries, snap);
+		const combined = applySubagentCostOverlay(base, parentEntries, snap, "sess-1");
+
+		// Only `btw-active-branch` (anchored at a1) counts; `btw-other-branch` (abandoned-leaf) is excluded!
+		const expectedBtwTokens = totalUsageTokens(activeSnapshot.threads[0]!.localUsage);
+		assert.equal(expectedBtwTokens, 9_750); // includes cacheWrite=500!
 		assert.ok(Math.abs(combined.cost - 0.112) < 1e-9);
-		assert.ok(Math.abs(combined.subagentCost - 0.032) < 1e-9);
-		assert.equal(combined.totalTokens, 12_500 + 9_250);
+		assert.equal(combined.totalTokens, 12_500 + expectedBtwTokens);
+		// Dedicated 3-way BTW attribution; subagent counters stay 0!
+		assert.ok(Math.abs((combined.btwCost ?? 0) - 0.032) < 1e-9);
+		assert.equal(combined.btwTokens, expectedBtwTokens);
+		assert.equal(combined.btwTurns, 2);
+		assert.equal(combined.btwStreaming, 1);
+		assert.equal(combined.subagentCost, 0);
+		assert.equal(combined.subagentRuns, 0);
+
+		// Deletion reconciliation immediately clears BTW spend
+		bus.emit(BTW_LEDGER_CHANGED_EVENT, { version: 1, sessionId: "sess-1", threads: [] });
+		const afterDelete = applySubagentCostOverlay(base, parentEntries, tracker.getCostSnapshot(), "sess-1");
+		assert.ok(Math.abs(afterDelete.cost - 0.08) < 1e-9);
+		assert.equal(afterDelete.btwCost, undefined);
 
 		// Verify Selective Reintegration formatting
 		const store = new BtwThreadStore({ rootDir: mkdtempSync(join(tmpdir(), "pi-btw-reint-")) });

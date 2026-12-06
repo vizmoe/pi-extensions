@@ -10,7 +10,14 @@ import { DEFAULT_BTW_CONFIG } from "../extensions/btw/config.ts";
 import btwExtension from "../extensions/btw/index.ts";
 import { SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_EVENT } from "../extensions/btw/subagent-bridge.ts";
 import { BtwThreadStore } from "../extensions/btw/store.ts";
-import { applyOverlayLayoutOptions, BtwWorkspacePane, resolveEffectiveLayout } from "../extensions/btw/workspace-ui.ts";
+import {
+	applyOverlayLayoutOptions,
+	BtwWorkspacePane,
+	computeSplitOccludedCols,
+	resolveEffectiveLayout,
+} from "../extensions/btw/workspace-ui.ts";
+import { BTW_VIEWPORT_EVENT, type BtwViewportPayload } from "../extensions/shared/btw-protocol.ts";
+import statuslineExtension from "../extensions/statusline/index.ts";
 
 function loadDarkTheme(): Theme {
 	const raw = JSON.parse(
@@ -97,8 +104,11 @@ describe("BtwWorkspacePane fullscreen dual-workspace rendering & interaction", (
 					streamingTools: [],
 					layoutMode: "split",
 					splitWidthPercent: 46,
-					modelLabel: "anthropic/claude-sonnet-4-6",
+					modelProvider: "anthropic",
+					modelId: "claude-sonnet-4-6",
+					availableProviderCount: 2,
 					sameModelCache: true,
+					syncedFooterRows: 2,
 				},
 				callbacks: {
 					onSubmit: (t) => eventsFired.push(`submit:${t}`),
@@ -153,10 +163,28 @@ describe("BtwWorkspacePane fullscreen dual-workspace rendering & interaction", (
 			// Narrow terminal automatically falls back split -> float
 			assert.equal(resolveEffectiveLayout("split", 84, 100), "float");
 			assert.equal(resolveEffectiveLayout("split", 120, 100), "split");
+			assert.equal(computeSplitOccludedCols("split", 46, 140, 100), 64);
+			assert.equal(computeSplitOccludedCols("full", 46, 140, 100), 0);
+			assert.equal(computeSplitOccludedCols("float", 46, 140, 100), 0);
 			applyOverlayLayoutOptions(overlayOptions, "split", 46, 140, 100);
 			assert.equal(overlayOptions.anchor, "top-right");
 			assert.equal(overlayOptions.width, "46%");
 			assert.equal(overlayOptions.nonCapturing, true);
+
+			// Shared Design Tokens & Progressive Disclosure: zero ASCII `|`, zero `$0.0000` on idle footer
+			pane.setState({ ...pane.getState(), layoutMode: "split" });
+			const idleLines = pane.render(64);
+			const footerPlain = idleLines.slice(-2).map((l) => stripVTControlCharacters(l)).join("\n");
+			assert.equal(footerPlain.includes("|"), false, "BTW footer must use · separators instead of ASCII |");
+			assert.equal(footerPlain.includes("$0.0000"), false, "Idle BTW footer must hide $0.0000 noise");
+
+			// Non-zero localUsage includes cacheWrite and uses compact format + adaptive cost
+			thread.localUsage = { input: 1_500, output: 300, cacheRead: 12_000, cacheWrite: 200, cost: 0.045, turns: 3 };
+			const activeLines = pane.render(64);
+			const activeFooterPlain = activeLines.slice(-2).map((l) => stripVTControlCharacters(l)).join("\n");
+			assert.match(activeFooterPlain, /14k/);
+			assert.match(activeFooterPlain, /3t/);
+			assert.match(activeFooterPlain, /\$0\.045/);
 
 			// Wheel event scrolls BTW without stealing keyboard focus (no `focus: true`)
 			pane.setState({ ...pane.getState(), layoutMode: "split" });
@@ -408,5 +436,207 @@ describe("btwExtension end-to-end command and hook wiring", () => {
 		// Cleanup created test thread
 		await commands.get("btw:delete")!.handler("investigate-bug", fakeCtx);
 		for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, fakeCtx);
+	});
+
+	it("coordinates Safe Area viewport insets between pi-btw and pi-statusline so statusline never overflows behind split pane", async () => {
+		const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
+		const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+		const busMap = new Map<string, Set<(data: unknown) => void>>();
+		const events = {
+			on(ch: string, fn: (data: unknown) => void) {
+				let s = busMap.get(ch);
+				if (!s) {
+					s = new Set();
+					busMap.set(ch, s);
+				}
+				s.add(fn);
+				return () => s?.delete(fn);
+			},
+			emit(ch: string, data: unknown) {
+				for (const fn of [...(busMap.get(ch) ?? [])]) fn(data);
+			},
+		};
+
+		const viewportEvents: BtwViewportPayload[] = [];
+		events.on(BTW_VIEWPORT_EVENT, (p) => viewportEvents.push(p as BtwViewportPayload));
+
+		const fakePi = {
+			events,
+			on(ev: string, fn: (...args: unknown[]) => unknown) {
+				const arr = hooks.get(ev) ?? [];
+				arr.push(fn);
+				hooks.set(ev, arr);
+				return () => {};
+			},
+			registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+				commands.set(name, def);
+			},
+			getThinkingLevel: () => "max",
+			setThinkingLevel: () => {},
+			sendMessage: () => {},
+		};
+
+		statuslineExtension(fakePi as never);
+		btwExtension(fakePi as never);
+
+		let mountedFooter: { render(w: number): string[]; dispose?(): void } | undefined;
+		let overlayDone: (() => void) | undefined;
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 160, rows: 28, write() {} },
+			addInputListener: () => () => {},
+			requestRender() {},
+		} as unknown as TUI;
+
+		const fakeCtx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: "/tmp/demo",
+			isProjectTrusted: () => false,
+			isIdle: () => true,
+			thinkingLevel: "max",
+			getContextUsage: () => ({ tokens: 0, contextWindow: 272_000, percent: 0 }),
+			model: { provider: "magpie", id: "codex/gpt-6.2-astra", api: "openai-responses", reasoning: true, contextWindow: 272_000 },
+			modelRegistry: { getAvailable: () => [], find: () => undefined },
+			sessionManager: {
+				getSessionId: () => "sess-coord-1",
+				getSessionFile: () => null,
+				getSessionName: () => undefined,
+				getCwd: () => "/tmp/demo",
+				getLeafId: () => "leaf-1",
+				getBranch: () => [],
+				getEntries: () => [],
+				getEntry: () => undefined,
+			},
+			ui: {
+				notify: () => {},
+				onTerminalInput: () => () => {},
+				getEditorText: () => "",
+				setEditorText: () => {},
+				setFooter: (factory: ((tui: TUI, theme: Theme, fd: unknown) => { render(w: number): string[]; dispose?(): void }) | undefined) => {
+					mountedFooter = factory?.(fakeTui, DARK_THEME, {
+						getGitBranch: () => "feat/pi-btw",
+						getExtensionStatuses: () => new Map(),
+						getAvailableProviderCount: () => 2,
+						onBranchChange: () => () => {},
+					});
+				},
+				custom: (
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: () => void) => { render(w: number): string[] },
+					opts?: { onHandle?: (h: OverlayHandle) => void },
+				) => {
+					const comp = factory(fakeTui, DARK_THEME, {}, () => {});
+					overlayDone = () => {};
+					opts?.onHandle?.({
+						hide: () => {},
+						setHidden: () => {},
+						isHidden: () => false,
+						focus: () => {},
+						unfocus: () => {},
+						isFocused: () => true,
+						getBounds: () => ({ row: 0, col: 87, width: 73, height: 28 }),
+					});
+					comp.render(73);
+					return new Promise<void>(() => {});
+				},
+			},
+		};
+
+		for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+		assert.ok(mountedFooter);
+
+		// Before /btw: full 160-col footer
+		const fullLines = mountedFooter.render(160);
+		assert.ok(fullLines.length >= 2);
+		assert.ok(fullLines.every((l) => visibleWidth(l) <= 160));
+
+		// Open /btw split pane (46% of 160 = 73 cols occluded -> effective statusline width = 87 cols!)
+		await commands.get("btw")!.handler("", fakeCtx);
+		const lastVp = viewportEvents[viewportEvents.length - 1];
+		assert.ok(lastVp);
+		assert.equal(lastVp.open, true);
+		assert.equal(lastVp.mode, "split");
+		assert.equal(lastVp.occludedRightCols, 73);
+
+		const shrunkLines = mountedFooter.render(160);
+		assert.ok(shrunkLines.every((l) => visibleWidth(l) <= 87), `Expected statusline <= 87 cols under split, got ${Math.max(...shrunkLines.map(visibleWidth))}`);
+
+		// Cleanup
+		void overlayDone;
+		for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, fakeCtx);
+	});
+
+	it("aligns BTW composer bottom rule across 1-line, 2-line, 3-line, and 5-line syncedFooterRows", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-align-"));
+		try {
+			const store = new BtwThreadStore({ rootDir: dir });
+			const thread = store.createThread({
+				cwd: "/tmp",
+				anchor: {
+					parentSessionId: "sess-align",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-align",
+					forkedAtMs: 1_000,
+					parentMessageCount: 2,
+				},
+			});
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 160, rows: 30, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			for (const footerRows of [1, 2, 3, 5]) {
+				const pane = new BtwWorkspacePane({
+					tui: fakeTui,
+					theme: DARK_THEME,
+					config: DEFAULT_BTW_CONFIG,
+					overlayOptions: {},
+					initialState: {
+						thread,
+						layoutMode: "split",
+						splitWidthPercent: 46,
+						modelProvider: "magpie",
+						modelId: "codex/gpt-6.2-astra",
+						availableProviderCount: 1,
+						sameModelCache: true,
+						drift: { state: "aligned", driftTurns: 0, currentLeafId: "leaf-align", compactedAfterAnchor: false, parentTouchedFiles: [] },
+						parentCache: { state: "warm", label: "main 5m", remainingMs: 300_000 },
+						streaming: false,
+						streamingText: "",
+						streamingTools: [],
+						syncedFooterRows: footerRows,
+					},
+					callbacks: {
+						onSubmit: () => {},
+						onAbort: () => {},
+						onClose: () => {},
+						onFocusToggle: () => {},
+						onLayoutCycle: () => {},
+						onPromote: () => {},
+						onDebatePrompt: () => {},
+						onSyncDrift: () => {},
+						onInject: () => {},
+						onNewThread: () => {},
+						onSelectThread: () => {},
+						onRenameThread: () => {},
+						onDeleteThread: () => {},
+						searchThreads: () => [],
+					},
+				});
+				pane.focused = true;
+				const lines = pane.render(73);
+				assert.equal(lines.length, 30);
+				// Bottom dock: last `footerRows` lines are footer, immediately above them are bottom rule, btw> input, top rule
+				const bottomRuleIdx = 30 - footerRows - 1;
+				const inputIdx = 30 - footerRows - 2;
+				const topRuleIdx = 30 - footerRows - 3;
+				assert.ok(stripVTControlCharacters(lines[topRuleIdx]!).includes("───"), `footerRows=${footerRows} top rule`);
+				assert.ok(stripVTControlCharacters(lines[inputIdx]!).includes("btw> "), `footerRows=${footerRows} prompt row`);
+				assert.ok(stripVTControlCharacters(lines[bottomRuleIdx]!).includes("───"), `footerRows=${footerRows} bottom rule`);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

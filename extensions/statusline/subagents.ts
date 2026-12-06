@@ -3,6 +3,15 @@ import { existsSync, type FSWatcher, readdirSync, readFileSync, watch } from "no
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { EventBus } from "@earendil-works/pi-coding-agent";
+import {
+	BTW_LEDGER_CHANGED_EVENT,
+	BTW_LEDGER_READY_EVENT,
+	BTW_LEDGER_REPLY_PREFIX,
+	BTW_LEDGER_REQUEST_EVENT,
+	type BtwLedgerReply,
+	type BtwLedgerSnapshot,
+	type BtwLedgerThreadEntry,
+} from "../shared/btw-protocol.ts";
 import type {
 	ScheduleSummary,
 	SubagentBudgetAlert,
@@ -548,7 +557,8 @@ export class SubagentTracker {
 	private rpcCostInFlight = false;
 	private rpcCostResyncNeeded = false;
 	private rpcCost: (SubagentUsageLedger & { settledRunIds: Set<string> }) | undefined;
-	private btwLocalUsage: SubagentUsageLedger | undefined;
+	private btwLedger: BtwLedgerSnapshot | undefined;
+	private activeSessionId: string | undefined;
 
 	private readonly onChange: () => void;
 	private readonly getRetainMs: () => number;
@@ -556,6 +566,94 @@ export class SubagentTracker {
 	constructor(onChange: () => void, getRetainMs: () => number = () => 30_000) {
 		this.onChange = onChange;
 		this.getRetainMs = getRetainMs;
+	}
+
+	/** Bind active session ID so BTW ledger pull-on-ready & filtering stay session-scoped. */
+	setSessionId(sessionId: string | undefined): void {
+		const norm = sessionId?.trim() || undefined;
+		if (norm === this.activeSessionId) return;
+		this.activeSessionId = norm;
+		if (this.btwLedger && norm && this.btwLedger.sessionId !== norm) {
+			this.btwLedger = undefined;
+		}
+		if (norm) {
+			this.requestBtwLedgerSync(norm);
+		}
+	}
+
+	/** Level-triggered pull reconciliation against `pi-btw` (recovers cleanly after `/reload` or session switch). */
+	requestBtwLedgerSync(sessionId = this.activeSessionId): void {
+		if (!this.events) return;
+		const requestId = randomUUID();
+		const replyChannel = `${BTW_LEDGER_REPLY_PREFIX}${requestId}`;
+		let settled = false;
+		let unsub: (() => void) | undefined;
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			unsub?.();
+		}, 600);
+		timer.unref?.();
+
+		unsub = this.events.on(replyChannel, (raw) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			unsub?.();
+			const reply = raw as Partial<BtwLedgerReply> | undefined;
+			if (reply?.snapshot) {
+				this.ingestBtwLedger(reply.snapshot);
+			}
+		});
+
+		this.events.emit(BTW_LEDGER_REQUEST_EVENT, {
+			version: 1,
+			requestId,
+			...(sessionId ? { sessionId } : {}),
+		});
+	}
+
+	private ingestBtwLedger(raw: unknown): void {
+		const rec = asRecord(raw);
+		if (!rec || rec.version !== 1) return;
+		const sessionId = asNonEmptyString(rec.sessionId);
+		if (!sessionId) return;
+		if (this.activeSessionId && sessionId !== this.activeSessionId) return;
+		if (!Array.isArray(rec.threads)) return;
+
+		const threads: BtwLedgerThreadEntry[] = [];
+		for (const item of rec.threads) {
+			const t = asRecord(item);
+			const threadId = asNonEmptyString(t?.threadId);
+			const usageRec = asRecord(t?.localUsage);
+			if (!t || !threadId || !usageRec) continue;
+			const mode = t.mode === "promoted" || t.mode === "debate" ? t.mode : "readonly";
+			const anchorLeafId = typeof t.anchorLeafId === "string" && t.anchorLeafId.length > 0 ? t.anchorLeafId : null;
+			threads.push({
+				threadId,
+				...(asNonEmptyString(t.title) ? { title: asNonEmptyString(t.title) } : {}),
+				anchorLeafId,
+				mode,
+				streaming: t.streaming === true,
+				...(asNonEmptyString(t.streamingLabel) ? { streamingLabel: asNonEmptyString(t.streamingLabel) } : {}),
+				...(asNonEmptyString(t.promotedRunId) ? { promotedRunId: asNonEmptyString(t.promotedRunId) } : {}),
+				localUsage: {
+					input: finiteNonNeg(usageRec.input),
+					output: finiteNonNeg(usageRec.output),
+					cacheRead: finiteNonNeg(usageRec.cacheRead),
+					cacheWrite: finiteNonNeg(usageRec.cacheWrite),
+					cost: finiteNonNeg(usageRec.cost),
+					turns: Math.max(0, Math.round(finiteNonNeg(usageRec.turns))),
+				},
+				...(asFiniteNumber(t.lastCacheHitRatio) !== undefined ? { lastCacheHitRatio: asFiniteNumber(t.lastCacheHitRatio) } : {}),
+			});
+		}
+
+		const next: BtwLedgerSnapshot = { version: 1, sessionId, threads };
+		if (JSON.stringify(this.btwLedger) !== JSON.stringify(next)) {
+			this.btwLedger = next;
+			this.onChange();
+		}
 	}
 
 	/** Bind workspace directory so project schedules under `<cwd>/.pi/subagents/schedules` are watched live. */
@@ -584,27 +682,14 @@ export class SubagentTracker {
 			this.scheduleRpcCost(80);
 		});
 
-		// Unified BTW-local sidechain spend (excludes promoted pi-subagents runs so there is zero double-counting)
-		sub("btw:usage:v1", (raw) => {
-			const data = asRecord(raw);
-			const usageRec = asRecord(data?.sessionLocalUsage);
-			if (!usageRec) return;
-			const parsed = parseUsageFields(usageRec);
-			const runs = Math.max(0, Math.round(finiteNonNeg(usageRec.turns)));
-			if (!parsed && runs === 0) return;
-			const next: SubagentUsageLedger = {
-				input: parsed?.input ?? 0,
-				output: parsed?.output ?? 0,
-				cacheRead: parsed?.cacheRead ?? 0,
-				cacheWrite: parsed?.cacheWrite ?? 0,
-				cost: parsed?.cost ?? 0,
-				runs: runs > 0 ? runs : 1,
-			};
-			if (!ledgersEqual(this.btwLocalUsage, next)) {
-				this.btwLocalUsage = next;
-				this.onChange();
-			}
+		// Level-triggered branch-scoped BTW ledger reconciliation (supports pull-on-ready & /reload recovery)
+		sub(BTW_LEDGER_READY_EVENT, () => {
+			this.requestBtwLedgerSync();
 		});
+		sub(BTW_LEDGER_CHANGED_EVENT, (raw) => {
+			this.ingestBtwLedger(raw);
+		});
+		this.requestBtwLedgerSync();
 
 		// Background async run launched
 		sub("subagent:async-started", (raw) => {
@@ -1248,7 +1333,9 @@ export class SubagentTracker {
 				: {}),
 			...(ledgerHasValue(fgSum) ? { inFlightForeground: fgSum } : {}),
 			...(inFlightAsync.length > 0 ? { inFlightAsync } : {}),
-			...(this.btwLocalUsage && ledgerHasValue(this.btwLocalUsage) ? { btwLocal: { ...this.btwLocalUsage } } : {}),
+			...(this.btwLedger && (!this.activeSessionId || this.btwLedger.sessionId === this.activeSessionId)
+				? { btwLedger: this.btwLedger }
+				: {}),
 		};
 	}
 
@@ -1265,7 +1352,8 @@ export class SubagentTracker {
 		this.liveToolUsage.clear();
 		this.liveAsyncUsage.clear();
 		this.rpcCost = undefined;
-		this.btwLocalUsage = undefined;
+		this.btwLedger = undefined;
+		this.activeSessionId = undefined;
 		this.cwd = undefined;
 		if (this.rpcDebounceTimer) {
 			clearTimeout(this.rpcDebounceTimer);

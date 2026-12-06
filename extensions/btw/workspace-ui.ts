@@ -12,6 +12,9 @@ import {
 	type TuiMouseEventResult,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import type { BtwViewportPayload } from "../shared/btw-protocol.ts";
+import { formatCompactNumber, formatCost, formatModelName, totalUsageTokens } from "../shared/format.ts";
+import { cacheHitRatioTone, costTone, ICONS, iconGap, paintTone, renderSep } from "../shared/icons.ts";
 import type { ParentCacheWarmthStatus } from "./session-runtime.ts";
 import {
 	type BtwConfig,
@@ -37,6 +40,7 @@ export interface BtwWorkspaceCallbacks {
 	onSelectThread: (threadId: string) => void;
 	onRenameThread: (threadId: string, newTitle: string) => void;
 	onDeleteThread: (threadId: string) => void;
+	onViewportChange?: (viewport: BtwViewportPayload) => void;
 	searchThreads: (query: string, allSessions: boolean) => BtwSearchResult[];
 }
 
@@ -50,8 +54,12 @@ export interface BtwWorkspaceViewState {
 	statusMessage?: string;
 	layoutMode: BtwLayoutMode;
 	splitWidthPercent: number;
-	modelLabel: string;
+	modelProvider: string;
+	modelId: string;
+	availableProviderCount: number;
 	sameModelCache: boolean;
+	/** Synchronized row count of main `pi-statusline` footer for horizontal baseline alignment. */
+	syncedFooterRows?: number;
 }
 
 interface HitRegion {
@@ -64,6 +72,7 @@ interface HitRegion {
 
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 75;
+const MIN_SPLIT_COLS = 36;
 
 function padToWidth(line: string, width: number): string {
 	const w = visibleWidth(line);
@@ -84,12 +93,10 @@ function wrapPlainLine(text: string, width: number): string[] {
 			lines.push(rest);
 			break;
 		}
-		// Slice to exact display column width
 		let chunk = sliceByColumn(rest, 0, width, true);
 		if (!chunk) {
 			chunk = rest.slice(0, 1);
 		}
-		// Prefer breaking on whitespace for readability when ASCII prose
 		if (chunk.length < rest.length) {
 			const nextChar = rest[chunk.length];
 			if (nextChar && nextChar !== " ") {
@@ -124,10 +131,22 @@ export function resolveEffectiveLayout(
 	return requested;
 }
 
+/** Exact occluded right-edge columns matching `pi-tui`'s `parseSizeValue("${pct}%", termWidth)` + `minWidth`. */
+export function computeSplitOccludedCols(
+	mode: BtwLayoutMode,
+	splitWidthPercent: number,
+	termWidth: number,
+	minSplitTerminalWidth: number,
+): number {
+	const effective = resolveEffectiveLayout(mode, termWidth, minSplitTerminalWidth);
+	if (effective !== "split" || termWidth <= 0) return 0;
+	const pct = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Math.round(splitWidthPercent)));
+	const raw = Math.floor((termWidth * pct) / 100);
+	return Math.max(1, Math.min(termWidth, Math.max(MIN_SPLIT_COLS, raw)));
+}
+
 /**
  * Compute mutable `OverlayOptions` for Pi 1.8.0 `TuiAltScreen` / `TuiBase`.
- * Mutating fields on this object + calling `tui.requestRender()` resizes/repositions
- * the dual-workspace pane in-place with zero loss of focus, scroll, or composer draft.
  */
 export function applyOverlayLayoutOptions(
 	target: OverlayOptions,
@@ -143,7 +162,7 @@ export function applyOverlayLayoutOptions(
 		const pct = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Math.round(splitWidthPercent)));
 		target.anchor = "top-right";
 		target.width = `${pct}%`;
-		target.minWidth = 36;
+		target.minWidth = MIN_SPLIT_COLS;
 		target.maxHeight = "100%";
 		target.row = 0;
 		target.col = undefined;
@@ -162,7 +181,6 @@ export function applyOverlayLayoutOptions(
 		return;
 	}
 
-	// Compact floating window
 	target.anchor = "top-center";
 	target.width = "82%";
 	target.minWidth = 34;
@@ -172,17 +190,19 @@ export function applyOverlayLayoutOptions(
 	target.margin = { top: 1, right: 2, bottom: 1, left: 2 };
 }
 
+function styledIcon(theme: Theme, icon: string, color: Parameters<typeof paintTone>[1]): string {
+	return `${paintTone(theme, color, icon)}${iconGap(icon)}`;
+}
+
 /**
  * Dual-Workspace Fullscreen & Adaptive TUI Pane for `pi-btw`.
  *
- * Key invariants:
- * - Zero bold SGR codes (uniform regular weight matching pi-extensions typography)
- * - Pure ASCII `...` truncation
- * - `capturesViewportInput = true` so PageUp/PageDown/arrows stay inside BTW when focused
- * - `handleMouse` routes wheel strictly to BTW without stealing focus (`focus` omitted) and
- *   never leaks wheel events to the main transcript at boundaries
- * - Emits hardware `CURSOR_MARKER` at the composer cursor when focused for IME positioning
- * - Supports draggable left divider in `split` mode and borderless `full` mode for clean selection
+ * Shares the exact Design Tokens (`extensions/shared/icons.ts` + `format.ts`) with `pi-statusline`:
+ * - Uniform regular weight (zero bold SGR) & calibrated Nerd Font icon spacing
+ * - Pure ASCII `...` truncation & middle-dot (`·`) separators
+ * - Progressive disclosure & exception-only model display (no duplicate global chrome)
+ * - Baseline-aligned composer dock matching main `pi-statusline` footer height
+ * - Broadcasts Safe Area `occludedRightCols` in `split` mode so `pi-statusline` shrinks cleanly
  */
 export class BtwWorkspacePane implements Component, Focusable {
 	focused = false;
@@ -200,13 +220,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 	private cursor = 0;
 	private scrollOffset = 0;
 	private followEnd = true;
-	private lastRenderedLines: string[] = [];
 	private lastViewportRows = 12;
 	private lastTranscriptTotal = 0;
 	private hitRegions: HitRegion[] = [];
 	private draggingDivider = false;
+	private lastEmittedViewportKey = "";
 
-	// Inline drawer / search modes (zero modal hijacking)
 	private panelMode: "chat" | "threads" | "search" | "rename" = "chat";
 	private drawerQuery = "";
 	private drawerAllSessions = false;
@@ -234,6 +253,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 	attachHandle(handle: OverlayHandle): void {
 		this.overlayHandle = handle;
+		this.emitViewportState();
 	}
 
 	getHandle(): OverlayHandle | undefined {
@@ -282,6 +302,36 @@ export class BtwWorkspacePane implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
+	getCurrentViewportPayload(): BtwViewportPayload {
+		const termWidth = this.tui.terminal.columns || 120;
+		const hidden = this.overlayHandle?.isHidden() === true;
+		if (hidden) {
+			return { version: 1, open: false, mode: "closed", occludedRightCols: 0, terminalCols: termWidth };
+		}
+		const effective = resolveEffectiveLayout(this.state.layoutMode, termWidth, this.config.minSplitTerminalWidth);
+		const occludedRightCols = computeSplitOccludedCols(
+			this.state.layoutMode,
+			this.state.splitWidthPercent,
+			termWidth,
+			this.config.minSplitTerminalWidth,
+		);
+		return {
+			version: 1,
+			open: true,
+			mode: effective,
+			occludedRightCols,
+			terminalCols: termWidth,
+		};
+	}
+
+	emitViewportState(force = false): void {
+		const payload = this.getCurrentViewportPayload();
+		const key = `${payload.open}|${payload.mode}|${payload.occludedRightCols}|${payload.terminalCols}`;
+		if (!force && key === this.lastEmittedViewportKey) return;
+		this.lastEmittedViewportKey = key;
+		this.callbacks.onViewportChange?.(payload);
+	}
+
 	syncOverlayGeometry(): void {
 		const termWidth = this.tui.terminal.columns || 120;
 		applyOverlayLayoutOptions(
@@ -291,6 +341,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			termWidth,
 			this.config.minSplitTerminalWidth,
 		);
+		this.emitViewportState();
 	}
 
 	private effectiveLayout(): BtwLayoutMode {
@@ -324,13 +375,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}
 
 	invalidate(): void {
-		this.lastRenderedLines = [];
+		// Recomputed cleanly on render
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		const effective = this.effectiveLayout();
 
-		// 1. Divider drag resize in split mode (left border column x <= 1)
 		if (this.draggingDivider) {
 			if (event.type === "drag" || event.type === "move") {
 				const termWidth = Math.max(40, this.tui.terminal.columns || 120);
@@ -349,7 +399,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 		}
 
-		// 2. Wheel scrolls ONLY BTW transcript — never steals keyboard focus, never leaks to main
+		// Wheel scrolls ONLY BTW transcript — never steals keyboard focus, never leaks to main
 		if (event.type === "wheel") {
 			const delta = event.wheelDelta ?? 0;
 			if (delta !== 0) {
@@ -365,13 +415,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return { handled: true, render: true };
 		}
 
-		// 3. Divider press initiation in split mode
 		if (event.type === "press" && event.button === "left" && effective === "split" && event.x <= 1) {
 			this.draggingDivider = true;
 			return { handled: true, capture: true, render: true };
 		}
 
-		// 4. Hit-tested header pills / jump-to-latest / drawer items
 		if (event.type === "click" && event.button === "left") {
 			const hit = this.hitRegions.find((r) => r.row === event.y && event.x >= r.x0 && event.x < r.x1);
 			if (hit) {
@@ -380,12 +428,10 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 		}
 
-		// 5. Clicking anywhere inside BTW focuses the BTW composer cleanly
 		if (event.type === "press" && event.button === "left") {
 			return { handled: true, focus: true, render: true };
 		}
 
-		// Consume hover/move/release inside overlay bounds cleanly
 		return { handled: true, render: false };
 	}
 
@@ -440,19 +486,16 @@ export class BtwWorkspacePane implements Component, Focusable {
 	handleInput(data: string): void {
 		if (!data) return;
 
-		// Focus toggle shortcuts (Alt+/ or Ctrl+Alt+B / Ctrl+Alt+W)
 		if (this.matchesFocusShortcut(data)) {
 			this.callbacks.onFocusToggle();
 			return;
 		}
 
-		// Layout cycle shortcuts (Alt+W or Alt+Shift+M)
 		if (this.matchesLayoutShortcut(data)) {
 			this.callbacks.onLayoutCycle();
 			return;
 		}
 
-		// Split width nudge: Alt+[ / Alt+]
 		if (data === "\x1b[" || data === "\x1b[91;3u") {
 			this.nudgeSplitWidth(-4);
 			return;
@@ -462,7 +505,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Escape handling (layered: abort -> close drawer/search -> dismiss pane)
 		if (data === "\x1b" || data === "\x1b[27u") {
 			if (this.state.streaming) {
 				this.callbacks.onAbort();
@@ -477,7 +519,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Ctrl+C aborts active stream or clears draft
 		if (data === "\x03") {
 			if (this.state.streaming) {
 				this.callbacks.onAbort();
@@ -491,14 +532,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Ctrl+F opens transcript search
 		if (data === "\x06") {
 			this.panelMode = this.panelMode === "search" ? "chat" : "search";
 			this.tui.requestRender();
 			return;
 		}
 
-		// Sub-modes
 		if (this.panelMode === "threads") {
 			this.handleThreadsDrawerInput(data);
 			return;
@@ -512,27 +551,22 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Scroll viewport keys while in chat mode
 		if (data === "\x1b[5~") {
-			// PageUp
 			this.scrollTranscriptBy(-Math.max(3, this.lastViewportRows - 2));
 			this.tui.requestRender();
 			return;
 		}
 		if (data === "\x1b[6~") {
-			// PageDown
 			this.scrollTranscriptBy(Math.max(3, this.lastViewportRows - 2));
 			this.tui.requestRender();
 			return;
 		}
 		if (data === "\x1b[1;2A" || (data === "\x1b[A" && this.draft.length === 0)) {
-			// Shift+Up or Up on empty draft
 			this.scrollTranscriptBy(-2);
 			this.tui.requestRender();
 			return;
 		}
 		if (data === "\x1b[1;2B" || (data === "\x1b[B" && this.draft.length === 0)) {
-			// Shift+Down or Down on empty draft
 			this.scrollTranscriptBy(2);
 			this.tui.requestRender();
 			return;
@@ -542,7 +576,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}
 
 	private matchesFocusShortcut(data: string): boolean {
-		// Alt+/ (\x1b/), Kitty CSI u (\x1b[47;3u), Ctrl+Alt+B (\x1b\x02), Ctrl+Alt+W (\x1b\x17)
 		if (data === "\x1b/" || data === "\x1b[47;3u") return this.config.focusShortcuts.includes("alt+/");
 		if (data === "\x1b\x02" || data === "\x1b[98;7u") return this.config.focusShortcuts.includes("ctrl+alt+b");
 		if (data === "\x1b\x17" || data === "\x1b[119;7u") return this.config.focusShortcuts.includes("ctrl+alt+w");
@@ -550,7 +583,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}
 
 	private matchesLayoutShortcut(data: string): boolean {
-		// Alt+W (\x1bw / \x1bW / CSI u), Alt+Shift+M (\x1bM / CSI u)
 		if (data === "\x1bw" || data === "\x1b[119;3u") return this.config.layoutShortcuts.includes("alt+w");
 		if (data === "\x1bM" || data === "\x1b[77;4u" || data === "\x1b[109;4u") {
 			return this.config.layoutShortcuts.includes("alt+shift+m");
@@ -594,7 +626,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 		if (data === "\x12") {
-			// Ctrl+R -> rename selected thread
 			const picked = this.drawerResults[this.drawerSelectedIdx];
 			if (picked) {
 				this.renameTargetId = picked.summary.id;
@@ -605,7 +636,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 		if (data === "\x04") {
-			// Ctrl+D -> delete selected thread
 			const picked = this.drawerResults[this.drawerSelectedIdx];
 			if (picked) {
 				this.callbacks.onDeleteThread(picked.summary.id);
@@ -672,7 +702,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}
 
 	private handleComposerInput(data: string): void {
-		// Submit on Enter (\r or \n or Kitty Enter)
 		if (data === "\r" || data === "\n" || data === "\x1b[13u") {
 			const trimmed = this.draft.trim();
 			if (!trimmed) return;
@@ -684,7 +713,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Shift+Enter or Alt+Enter inserts a newline
 		if (data === "\x1b\r" || data === "\x1b[13;2u" || data === "\x1b[13;3u") {
 			this.draft = `${this.draft.slice(0, this.cursor)}\n${this.draft.slice(this.cursor)}`;
 			this.cursor += 1;
@@ -692,7 +720,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Backspace
 		if (data === "\x7f" || data === "\b") {
 			if (this.cursor > 0) {
 				this.draft = `${this.draft.slice(0, this.cursor - 1)}${this.draft.slice(this.cursor)}`;
@@ -702,7 +729,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Delete forward
 		if (data === "\x1b[3~") {
 			if (this.cursor < this.draft.length) {
 				this.draft = `${this.draft.slice(0, this.cursor)}${this.draft.slice(this.cursor + 1)}`;
@@ -711,7 +737,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Left / Right / Home / End
 		if (data === "\x1b[D") {
 			if (this.cursor > 0) this.cursor -= 1;
 			this.tui.requestRender();
@@ -732,20 +757,17 @@ export class BtwWorkspacePane implements Component, Focusable {
 			this.tui.requestRender();
 			return;
 		}
-		// Ctrl+U clear line before cursor
 		if (data === "\x15") {
 			this.draft = this.draft.slice(this.cursor);
 			this.cursor = 0;
 			this.tui.requestRender();
 			return;
 		}
-		// Ctrl+K clear line after cursor
 		if (data === "\x0b") {
 			this.draft = this.draft.slice(0, this.cursor);
 			this.tui.requestRender();
 			return;
 		}
-		// Ctrl+W delete previous word
 		if (data === "\x17") {
 			const before = this.draft.slice(0, this.cursor);
 			const nextBefore = before.replace(/\S+\s*$/, "");
@@ -755,13 +777,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		// Bracketed paste or printable UTF-8 text (including CJK / IME committed text)
 		let printable = data;
 		if (printable.startsWith("\x1b[200~") && printable.endsWith("\x1b[201~")) {
 			printable = printable.slice(6, -6);
 		}
 		if (printable.startsWith("\x1b")) return;
-		// Filter remaining control bytes except newline/tab
 		const sanitized = printable.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
 		if (!sanitized) return;
 
@@ -787,11 +807,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 			lines.push(t.fg("dim", "Read-only BTW sidechain anchored to parent session."));
 			lines.push(t.fg("dim", "Same-model queries reuse the parent prompt cache prefix."));
 			lines.push("");
-			lines.push(t.fg("muted", "Tips:"));
+			lines.push(t.fg("muted", "Commands:"));
 			lines.push(t.fg("dim", "  /btw:promote [agent] [goal]   hand off with full tools"));
 			lines.push(t.fg("dim", "  /btw:debate [m1,m2] <topic>   multi-model critique"));
-			lines.push(t.fg("dim", "  /btw:sync  |  /btw:inject  |  /btw:name <title>"));
-			lines.push(t.fg("dim", "  Alt+/ toggle focus  |  Alt+W cycle split/full/float"));
+			lines.push(t.fg("dim", "  /btw:sync · /btw:inject · /btw:name <title>"));
+			lines.push(t.fg("dim", "  Alt+/ focus · Alt+W layout · Ctrl+F find · Esc close"));
 			return lines;
 		}
 
@@ -814,30 +834,36 @@ export class BtwWorkspacePane implements Component, Focusable {
 				continue;
 			}
 
-			// Assistant or Debate round
+			const sep = renderSep(t);
 			const metaParts: string[] = [];
 			if (ex.role === "debate_round") {
-				metaParts.push(`R${ex.debateRound ?? 1} ${ex.debateSpeaker ?? ex.model ?? "model"}`);
+				metaParts.push(t.fg("warning", `R${ex.debateRound ?? 1} ${ex.debateSpeaker ?? ex.model ?? "model"}`));
 			} else {
-				metaParts.push(ex.model ? truncateAscii(ex.model, 28) : "assistant");
+				const displayModel = ex.model
+					? formatModelName(ex.provider ?? "", ex.model, this.state.availableProviderCount, "full")
+					: "assistant";
+				metaParts.push(t.fg("muted", truncateAscii(displayModel, 28)));
 			}
 			if (ex.cacheHitRatio !== undefined) {
-				metaParts.push(`cache ${Math.round(ex.cacheHitRatio * 100)}%`);
+				const pct = Math.round(ex.cacheHitRatio * 100);
+				metaParts.push(
+					`${styledIcon(t, ICONS.cacheRead, cacheHitRatioTone(ex.cacheHitRatio))}${paintTone(t, cacheHitRatioTone(ex.cacheHitRatio), `${pct}%`)}`,
+				);
 			}
 			if (ex.viaSubagentRunId) {
-				metaParts.push(`sub:${ex.viaSubagentRunId.slice(0, 8)}`);
+				metaParts.push(`${styledIcon(t, ICONS.subagent, "success")}${t.fg("dim", ex.viaSubagentRunId.slice(0, 8))}`);
 			}
-			lines.push(t.fg("muted", `[${metaParts.join(" | ")}]`));
+			lines.push(metaParts.join(sep));
 
 			if (ex.toolCalls && ex.toolCalls.length > 0) {
 				const pills = ex.toolCalls
 					.map((tc) => {
 						const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
-						if (tc.status === "blocked") return t.fg("warning", `[${tag} blocked RO]`);
-						if (tc.status === "error") return t.fg("error", `[${tag} err]`);
-						return t.fg("dim", `[${tag} ok]`);
+						if (tc.status === "blocked") return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
+						if (tc.status === "error") return `${styledIcon(t, ICONS.failed, "error")}${t.fg("error", tag)}`;
+						return `${styledIcon(t, ICONS.tool, "dim")}${t.fg("dim", tag)}`;
 					})
-					.join(" ");
+					.join(sep);
 				for (const wl of wrapPlainLine(pills, contentWidth)) {
 					lines.push(wl);
 				}
@@ -850,17 +876,18 @@ export class BtwWorkspacePane implements Component, Focusable {
 		}
 
 		if (this.state.streaming) {
-			lines.push(t.fg("accent", "[streaming...]"));
+			lines.push(`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming...")}`);
 			if (this.state.streamingTools.length > 0) {
+				const sep = renderSep(t);
 				const pills = this.state.streamingTools
 					.map((tc) => {
 						const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
-						if (tc.status === "blocked") return t.fg("warning", `[${tag} blocked RO]`);
-						if (tc.status === "running") return t.fg("accent", `[${tag}...]`);
-						if (tc.status === "error") return t.fg("error", `[${tag} err]`);
-						return t.fg("dim", `[${tag} ok]`);
+						if (tc.status === "blocked") return paintTone(t, "amber", `${tag} RO`);
+						if (tc.status === "running") return `${styledIcon(t, ICONS.tool, "accent")}${t.fg("accent", `${tag}...`)}`;
+						if (tc.status === "error") return t.fg("error", `${tag} err`);
+						return t.fg("dim", tag);
 					})
-					.join(" ");
+					.join(sep);
 				lines.push(truncateAscii(pills, contentWidth));
 			}
 			if (this.state.streamingText) {
@@ -875,10 +902,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 	private buildThreadsDrawerLines(innerWidth: number, bodyRows: number, rowOffset: number, contentLeftCol: number): string[] {
 		const t = this.theme;
+		const sep = renderSep(t);
 		const lines: string[] = [];
 		const scopeLabel = this.drawerAllSessions ? "All" : "Session";
-		const hintRaw = `Tab:scope ^R:name ^D:del Esc:back`;
-		const headerLeft = `${t.fg("accent", "Threads")} ${t.fg("dim", `[${scopeLabel}]`)}`;
+		const hintRaw = "Tab:scope · ^R:name · ^D:del · Esc:back";
+		const headerLeft = `${styledIcon(t, ICONS.rounds, "accent")}${t.fg("text", "Threads")} ${t.fg("dim", `[${scopeLabel}]`)}`;
 		const remainingHint = Math.max(0, innerWidth - visibleWidth(headerLeft) - 1);
 		lines.push(remainingHint >= 8 ? `${headerLeft} ${t.fg("muted", truncateAscii(hintRaw, remainingHint))}` : headerLeft);
 		const filterLine = `${t.fg("muted", "Search: ")}${this.drawerQuery}${this.focused ? CURSOR_MARKER : ""}`;
@@ -901,7 +929,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			const badge = item.summary.mode === "promoted" ? "[SUB]" : item.summary.mode === "debate" ? "[DEB]" : "[RO]";
 			const life = item.summary.lifecycle === "ephemeral" ? "tmp" : item.summary.lifecycle;
 			const leaf = item.summary.anchorLeafId ? `@${item.summary.anchorLeafId.slice(0, 6)}` : "@root";
-			const raw = `${marker} ${title} ${badge} ${life} ${leaf} - ${item.snippet}`;
+			const raw = `${marker} ${title} ${badge} ${life} ${leaf} ${ICONS.sep} ${item.snippet}`;
 			const clipped = truncateAscii(raw, Math.max(8, innerWidth));
 			const screenRow = rowOffset + lines.length;
 			this.hitRegions.push({
@@ -914,23 +942,136 @@ export class BtwWorkspacePane implements Component, Focusable {
 			lines.push(selected ? t.fg("accent", clipped) : active ? t.fg("text", clipped) : t.fg("dim", clipped));
 		}
 
+		void sep;
 		return lines;
+	}
+
+	/**
+	 * Build the aligned per-pane statusline footer matching `pi-statusline` Design Tokens,
+	 * Progressive Disclosure, Exception-Only model display, and exact `totalUsageTokens` accounting.
+	 */
+	private buildAlignedFooterRows(innerWidth: number, targetRows: number): string[] {
+		const t = this.theme;
+		const sep = renderSep(t);
+		const u = this.state.thread.localUsage;
+		const tokTotal = totalUsageTokens(u);
+		const hasActivity = u.turns > 0 || tokTotal > 0 || u.cost > 0;
+
+		const rows: string[] = [];
+
+		// Footer Row 1: Local status / exception-only model override (left) + BTW local spend/tokens when non-zero (right)
+		const left1Parts: string[] = [];
+		if (this.state.statusMessage) {
+			left1Parts.push(`${styledIcon(t, ICONS.progress, "amber")}${paintTone(t, "amber", this.state.statusMessage)}`);
+		} else {
+			// Exception-only model badge: only show when BTW overrides the parent model (never duplicate left statusline!)
+			if (this.state.thread.modelOverride && !this.state.sameModelCache) {
+				const modelText = formatModelName(
+					this.state.modelProvider,
+					this.state.modelId,
+					this.state.availableProviderCount,
+					"compact",
+				);
+				left1Parts.push(`${styledIcon(t, ICONS.model, "accent")}${t.fg("text", modelText)}`);
+			}
+			const modeText =
+				this.state.thread.mode === "promoted"
+					? `${styledIcon(t, ICONS.subagent, "success")}${t.fg("success", `sub:${(this.state.thread.promotedRunId ?? "run").slice(0, 6)}`)}`
+					: this.state.thread.mode === "debate"
+						? `${styledIcon(t, ICONS.rounds, "amber")}${paintTone(t, "amber", "debate")}`
+						: `${styledIcon(t, ICONS.lock, "accent")}${t.fg("muted", "read-only")}`;
+			left1Parts.push(modeText);
+
+			if (this.state.thread.lastCacheHitRatio !== undefined) {
+				const pct = Math.round(this.state.thread.lastCacheHitRatio * 100);
+				const tone = cacheHitRatioTone(this.state.thread.lastCacheHitRatio);
+				left1Parts.push(`${styledIcon(t, ICONS.cacheRead, tone)}${paintTone(t, tone, `${pct}%`)}`);
+			} else if (this.state.sameModelCache) {
+				left1Parts.push(`${styledIcon(t, ICONS.cacheRead, "dim")}${t.fg("dim", "prefix ready")}`);
+			} else {
+				left1Parts.push(`${styledIcon(t, ICONS.cacheRead, "amber")}${paintTone(t, "amber", "cold xmodel")}`);
+			}
+		}
+
+		let right1 = "";
+		if (hasActivity) {
+			const rightParts: string[] = [];
+			if (tokTotal > 0) {
+				rightParts.push(`${styledIcon(t, ICONS.sessionTotal, "dim")}${t.fg("text", formatCompactNumber(tokTotal))}`);
+			}
+			if (u.turns > 0) {
+				rightParts.push(`${styledIcon(t, ICONS.rounds, "dim")}${t.fg("muted", `${u.turns}t`)}`);
+			}
+			if (u.cost > 0) {
+				rightParts.push(paintTone(t, costTone(u.cost, "round"), formatCost(u.cost)));
+			}
+			right1 = rightParts.join(sep);
+		} else {
+			right1 = t.fg("dim", "Alt+/ focus · Alt+W layout");
+		}
+
+		const left1 = left1Parts.join(sep);
+		if (right1 && visibleWidth(left1) + 2 + visibleWidth(right1) <= innerWidth) {
+			const gap = innerWidth - visibleWidth(left1) - visibleWidth(right1);
+			rows.push(`${left1}${" ".repeat(gap)}${right1}`);
+		} else {
+			rows.push(left1);
+		}
+
+		// Footer Row 2 (when targetRows >= 2, aligns 1:1 with main statusline's 2-line / 3-line bottom dock)
+		if (targetRows >= 2) {
+			const left2Parts: string[] = [];
+			const leafShort = this.state.thread.anchor.anchorLeafId ? this.state.thread.anchor.anchorLeafId.slice(0, 6) : "root";
+			left2Parts.push(`${styledIcon(t, ICONS.detached, "dim")}${t.fg("muted", leafShort)}`);
+
+			const warmTone = this.state.parentCache.state === "warm" ? "dim" : "amber";
+			left2Parts.push(`${styledIcon(t, ICONS.clock, warmTone)}${paintTone(t, warmTone, this.state.parentCache.label)}`);
+
+			if (this.state.drift.parentTouchedFiles.length > 0) {
+				left2Parts.push(
+					`${styledIcon(t, ICONS.unstaged, "amber")}${paintTone(t, "amber", `${this.state.drift.parentTouchedFiles.length}f edited`)}`,
+				);
+			}
+
+			const left2 = left2Parts.join(sep);
+			const right2 = hasActivity ? t.fg("dim", "Alt+/ focus · ^F find") : t.fg("dim", "^F find · Esc close");
+			if (visibleWidth(left2) + 2 + visibleWidth(right2) <= innerWidth) {
+				const gap2 = innerWidth - visibleWidth(left2) - visibleWidth(right2);
+				rows.push(`${left2}${" ".repeat(gap2)}${right2}`);
+			} else {
+				rows.push(left2);
+			}
+		}
+
+		// Pad any additional synchronized rows cleanly if main statusline has Row 3/4 active
+		while (rows.length < targetRows) {
+			rows.push("");
+		}
+		return rows.slice(0, targetRows);
 	}
 
 	render(width: number): string[] {
 		const t = this.theme;
+		const sep = renderSep(t);
 		const safeWidth = Math.max(24, width);
 		const termHeight = Math.max(12, this.tui.terminal.rows || 32);
 		const effective = this.effectiveLayout();
 		const targetHeight = effective === "float" ? Math.max(12, Math.floor(termHeight * 0.68)) : termHeight;
 
+		// Emit Safe Area viewport updates on terminal resize
+		this.emitViewportState();
 		this.hitRegions = [];
 
-		// Border geometry:
-		// - `split`: crisp left divider column (`┃` focused / `│` unfocused), right edge flush
-		// - `full`: zero side borders (horizontal rules only -> clean terminal Shift+drag text selection!)
-		// - `float`: full box frame (`┌─┐ │ └─┘`)
-		const leftBorder = effective === "split" ? (this.focused ? t.fg("accent", "┃ ") : t.fg("borderMuted", "│ ")) : effective === "float" ? (this.focused ? t.fg("accent", "│ ") : t.fg("borderMuted", "│ ")) : "";
+		const leftBorder =
+			effective === "split"
+				? this.focused
+					? t.fg("accent", "┃ ")
+					: t.fg("borderMuted", "│ ")
+				: effective === "float"
+					? this.focused
+						? t.fg("accent", "│ ")
+						: t.fg("borderMuted", "│ ")
+					: "";
 		const rightBorder = effective === "float" ? (this.focused ? t.fg("accent", " │") : t.fg("borderMuted", " │")) : " ";
 		const leftCols = effective === "full" ? 0 : 2;
 		const rightCols = effective === "float" ? 2 : 1;
@@ -941,46 +1082,45 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return `${leftBorder}${padded}${rightBorder}`;
 		};
 
-		const rule = (char = "─"): string => {
+		const rule = (char = "─", tone: "borderMuted" | "accent" = "borderMuted"): string => {
 			if (effective === "float") {
 				const color = this.focused ? "accent" : "borderMuted";
 				return t.fg(color, `├${char.repeat(Math.max(1, safeWidth - 2))}┤`);
 			}
 			if (effective === "split") {
 				const lead = this.focused ? t.fg("accent", "┣") : t.fg("borderMuted", "├");
-				return `${lead}${t.fg("borderMuted", char.repeat(Math.max(1, safeWidth - 1)))}`;
+				return `${lead}${t.fg(tone, char.repeat(Math.max(1, safeWidth - 1)))}`;
 			}
-			return t.fg("borderMuted", char.repeat(safeWidth));
+			return t.fg(tone, char.repeat(safeWidth));
 		};
 
 		const out: string[] = [];
 
-		// Top border for float mode
 		if (effective === "float") {
 			const color = this.focused ? "accent" : "borderMuted";
 			out.push(t.fg(color, `┌${"─".repeat(Math.max(1, safeWidth - 2))}┐`));
 		}
 
-		// Header Row 1: Focus dot + Title + Mode badge ... [Threads] [Layout] [x]
-		// Geometric circles (● / ○) visually absorb 1 trailing space in Sarasa Mono SC Nerd Font; pair with 2 spaces.
+		// Header Row 1: Shared Nerd Font icon + BTW + Mode + Thread Title ... [Threads] [split] [x]
 		const row1Idx = out.length;
-		const focusDot = this.focused ? t.fg("accent", "●") : t.fg("dim", "○");
-		const titleRaw = this.state.thread.title ?? (this.state.thread.lifecycle === "ephemeral" ? "ephemeral" : this.state.thread.id);
+		const titleRaw =
+			this.state.thread.title ?? (this.state.thread.lifecycle === "ephemeral" ? "ephemeral" : this.state.thread.id);
 		const modePill =
 			this.state.thread.mode === "promoted"
 				? t.fg("success", `[SUB:${(this.state.thread.promotedRunId ?? "run").slice(0, 6)}]`)
 				: this.state.thread.mode === "debate"
-					? t.fg("warning", "[DEBATE]")
+					? paintTone(t, "amber", "[DEBATE]")
 					: t.fg("accent", "[RO]");
 
-		const rightPills1: Array<{ label: string; action: string; color: "muted" | "dim" | "error" }> = [
+		const rightPills1: Array<{ label: string; action: string; color: "muted" | "dim" }> = [
 			{ label: "[Threads]", action: "threads", color: "muted" },
 			{ label: `[${effective}]`, action: "layout", color: "dim" },
 			{ label: "[x]", action: "close", color: "dim" },
 		];
 		const rightText1Plain = rightPills1.map((p) => p.label).join(" ");
 		const leftBudget1 = Math.max(8, innerWidth - rightText1Plain.length - 1);
-		const leftPrefix1 = `${focusDot}  ${t.fg("text", "BTW")} ${modePill} `;
+		const leadIcon = styledIcon(t, ICONS.rounds, this.focused ? "accent" : "dim");
+		const leftPrefix1 = `${leadIcon}${t.fg(this.focused ? "text" : "muted", "BTW")} ${modePill} `;
 		const titleBudget = Math.max(4, leftBudget1 - visibleWidth(leftPrefix1));
 		const leftHeader1 = `${leftPrefix1}${t.fg("text", truncateAscii(titleRaw, titleBudget))}`;
 
@@ -995,39 +1135,27 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const gap1 = Math.max(1, innerWidth - visibleWidth(leftHeader1) - rightText1Plain.length);
 		out.push(frameLine(`${leftHeader1}${" ".repeat(gap1)}${rightHeader1Parts.join(" ")}`));
 
-		// Header Row 2: Anchor + Cache hit + Main TTL + Drift ... [Promote] [Debate] [Inject]
+		// Header Row 2: Anchor + Drift action ... [Promote] [Debate] [Inject]
 		const row2Idx = out.length;
 		const leafLabel = this.state.thread.anchor.anchorLeafId ? `@${this.state.thread.anchor.anchorLeafId.slice(0, 6)}` : "@root";
-		const cacheLabel =
-			this.state.thread.lastCacheHitRatio !== undefined
-				? `cache ${Math.round(this.state.thread.lastCacheHitRatio * 100)}%`
-				: this.state.sameModelCache
-					? "cache ready"
-					: "cache cold(xmodel)";
-		const cacheColored =
-			this.state.thread.lastCacheHitRatio !== undefined && this.state.thread.lastCacheHitRatio >= 0.7
-				? t.fg("success", cacheLabel)
-				: this.state.sameModelCache
-					? t.fg("dim", cacheLabel)
-					: t.fg("warning", cacheLabel);
-		const parentWarmColored =
-			this.state.parentCache.state === "cold"
-				? t.fg("warning", this.state.parentCache.label)
-				: this.state.parentCache.state === "expiring"
-					? t.fg("warning", this.state.parentCache.label)
-					: t.fg("dim", this.state.parentCache.label);
+		const leftPieces2: string[] = [`${styledIcon(t, ICONS.branch, "dim")}${t.fg("dim", leafLabel)}`];
 
-		let driftPill = "";
 		let driftPlain = "";
 		if (this.state.drift.state === "drifted") {
 			driftPlain = `[+${this.state.drift.driftTurns} sync]`;
-			driftPill = t.fg("warning", driftPlain);
+			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
+			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
+			leftPieces2.push(paintTone(t, "amber", driftPlain));
 		} else if (this.state.drift.state === "compacted") {
 			driftPlain = "[compacted]";
-			driftPill = t.fg("warning", driftPlain);
+			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
+			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
+			leftPieces2.push(paintTone(t, "amber", driftPlain));
 		} else if (this.state.drift.state === "orphaned") {
 			driftPlain = "[orphaned]";
-			driftPill = t.fg("error", driftPlain);
+			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
+			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
+			leftPieces2.push(t.fg("error", driftPlain));
 		}
 
 		const actionPills2: Array<{ label: string; action: string }> = [
@@ -1036,13 +1164,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 			{ label: "[Inject]", action: "inject" },
 		];
 		const rightText2Plain = actionPills2.map((p) => p.label).join(" ");
-		const leftPieces2 = [t.fg("dim", leafLabel), cacheColored, parentWarmColored];
-		if (driftPill) {
-			const driftX = leftCols + visibleWidth(leftPieces2.join(" ")) + 1;
-			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
-			leftPieces2.push(driftPill);
-		}
-		const leftHeader2 = leftPieces2.join(" ");
+		const leftHeader2 = leftPieces2.join(sep);
 		const rightStartCol2 = leftCols + Math.max(visibleWidth(leftHeader2) + 1, innerWidth - rightText2Plain.length);
 		if (visibleWidth(leftHeader2) + 1 + rightText2Plain.length <= innerWidth) {
 			let c2 = rightStartCol2;
@@ -1060,8 +1182,9 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 		out.push(rule("─"));
 
-		// Compute remaining rows for body (reserve composer + separator + status/hint + optional bottom border)
-		const bottomReserved = (effective === "float" ? 1 : 0) + 4; // rule + composer(2) + status(1) + optional bottom
+		// Baseline Alignment: match main workspace bottom dock = composer box (top rule + 1 input + bottom rule = 3) + footerRows
+		const alignedFooterRows = Math.max(1, Math.min(8, this.state.syncedFooterRows ?? 2));
+		const bottomReserved = (effective === "float" ? 1 : 0) + 3 + alignedFooterRows;
 		const bodyRows = Math.max(4, targetHeight - out.length - bottomReserved);
 		this.lastViewportRows = bodyRows;
 
@@ -1097,7 +1220,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 				}
 			}
 
-			// Clickable jump-to-latest pill when scrolled up
 			if (!this.followEnd && maxScroll > 0 && bodyRows > 0) {
 				const jumpRow = out.length - 1;
 				const jumpLabel = "[v Jump to latest]";
@@ -1108,14 +1230,14 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 		}
 
-		// Divider above composer
-		out.push(rule("─"));
+		// Composer top rule (aligned horizontally with main editor top border!)
+		const composerRuleTone = this.focused ? "accent" : "borderMuted";
+		out.push(rule("─", composerRuleTone));
 
-		// Composer (2 rows: active input with hardware CURSOR_MARKER + model/status footer)
+		// Composer input line (with hardware CURSOR_MARKER + fake cursor)
 		if (this.panelMode === "search") {
 			const searchPrompt = `${t.fg("accent", "/")} ${this.transcriptSearchQuery}${this.focused ? CURSOR_MARKER : ""}`;
 			out.push(frameLine(searchPrompt));
-			out.push(frameLine(t.fg("dim", "Transcript filter active | Enter confirm | Esc clear")));
 		} else {
 			const promptPrefix = this.state.thread.mode === "promoted" ? t.fg("success", "sub> ") : t.fg("accent", "btw> ");
 			const prefixCols = visibleWidth(promptPrefix);
@@ -1129,12 +1251,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 				const placeholder =
 					this.state.thread.mode === "promoted"
 						? "Steer promoted subagent..."
-						: "Ask a read-only follow-up (or /btw:promote, /btw:debate)...";
+						: "Ask a read-only follow-up (/btw:promote, /btw:debate)...";
 				renderedInput = this.focused
-					? `${CURSOR_MARKER}${renderFakeCursor(" ")}${t.fg("dim", truncateAscii(placeholder, Math.max(1, inputBudget - 1)))}`
+					? `${CURSOR_MARKER}${renderFakeCursor(" ")} ${t.fg("dim", truncateAscii(placeholder, Math.max(1, inputBudget - 2)))}`
 					: t.fg("dim", truncateAscii(placeholder, inputBudget));
 			} else {
-				// Window around cursor when draft exceeds single-row width
 				const beforeWidth = visibleWidth(beforeCursor);
 				let visibleBefore = beforeCursor;
 				if (beforeWidth >= inputBudget - 2) {
@@ -1149,33 +1270,21 @@ export class BtwWorkspacePane implements Component, Focusable {
 					: `${t.fg("text", visibleBefore)}${t.fg("text", sliceByColumn(afterCursor, 0, Math.max(0, inputBudget - visibleWidth(visibleBefore)), true))}`;
 			}
 			out.push(frameLine(`${promptPrefix}${renderedInput}`));
-
-			// Second composer row (overflow preview or live status)
-			const statusLine = this.state.statusMessage
-				? t.fg("warning", truncateAscii(this.state.statusMessage, innerWidth))
-				: t.fg(
-						"dim",
-						truncateAscii(
-							`${this.state.modelLabel} | Alt+/ focus | Alt+W layout | Ctrl+F find | Esc close`,
-							innerWidth,
-						),
-					);
-			out.push(frameLine(statusLine));
 		}
 
-		// Bottom telemetry bar
-		const u = this.state.thread.localUsage;
-		const tokTotal = u.input + u.output + u.cacheRead;
-		const costStr = u.cost > 0 ? `$${u.cost.toFixed(4)}` : "$0.0000";
-		const footerText = `${u.turns}t | ${tokTotal} tok | ${costStr}${this.state.drift.parentTouchedFiles.length > 0 ? ` | main edited ${this.state.drift.parentTouchedFiles.length}f` : ""}`;
-		out.push(frameLine(t.fg("dim", truncateAscii(footerText, innerWidth))));
+		// Composer bottom rule (aligned horizontally with main editor bottom border!)
+		out.push(rule("─", composerRuleTone));
+
+		// Aligned footer rows (same visual grammar & row count as main `pi-statusline`)
+		for (const fRow of this.buildAlignedFooterRows(innerWidth, alignedFooterRows)) {
+			out.push(frameLine(fRow));
+		}
 
 		if (effective === "float") {
 			const color = this.focused ? "accent" : "borderMuted";
 			out.push(t.fg(color, `└${"─".repeat(Math.max(1, safeWidth - 2))}┘`));
 		}
 
-		this.lastRenderedLines = out;
 		return out;
 	}
 }

@@ -133,15 +133,6 @@ export interface BtwSearchResult {
 	snippet: string;
 }
 
-export interface BtwUsageEventPayload {
-	version: 1;
-	sessionId: string;
-	threadId: string;
-	/** Cumulative BTW-local usage across all active/historical local BTW turns in `sessionId`. */
-	sessionLocalUsage: BtwUsageTotals;
-	activeThreadCount: number;
-}
-
 export interface BtwConfig {
 	enabled: boolean;
 	defaultLayout: BtwLayoutMode;

@@ -637,8 +637,10 @@ def find_editor_and_footer_bounds(screen: TerminalScreen) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 def load_wide_icons(repo_root: Path) -> set[str]:
-    """Parse `ICONS` and `WIDE_ICONS` from `extensions/statusline/icons.ts`."""
-    icons_path = repo_root / "extensions" / "statusline" / "icons.ts"
+    """Parse `ICONS` and `WIDE_ICONS` from `extensions/shared/icons.ts` (fallback `extensions/statusline/icons.ts`)."""
+    icons_path = repo_root / "extensions" / "shared" / "icons.ts"
+    if not icons_path.exists():
+        icons_path = repo_root / "extensions" / "statusline" / "icons.ts"
     if not icons_path.exists():
         return set()
     src = icons_path.read_text(encoding="utf-8")

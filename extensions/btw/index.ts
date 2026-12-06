@@ -8,6 +8,21 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { OverlayOptions } from "@earendil-works/pi-tui";
+import {
+	BTW_LEDGER_CHANGED_EVENT,
+	BTW_LEDGER_READY_EVENT,
+	BTW_LEDGER_REPLY_PREFIX,
+	BTW_LEDGER_REQUEST_EVENT,
+	BTW_VIEWPORT_EVENT,
+	BTW_VIEWPORT_REQUEST_EVENT,
+	type BtwLedgerReply,
+	type BtwLedgerRequest,
+	type BtwLedgerSnapshot,
+	type BtwLedgerThreadEntry,
+	type BtwViewportPayload,
+	STATUSLINE_LAYOUT_EVENT,
+	type StatuslineLayoutPayload,
+} from "../shared/btw-protocol.ts";
 import { FileOverlapTracker } from "./capability-gate.ts";
 import { loadBtwConfig } from "./config.ts";
 import {
@@ -17,7 +32,6 @@ import {
 } from "./prefix-fork.ts";
 import { BtwChildSessionRuntime, ParentCacheWarmthTracker } from "./session-runtime.ts";
 import {
-	BTW_USAGE_EVENT,
 	buildMultiModelDebateScript,
 	type DirectDebateModel,
 	formatSelectiveReintegration,
@@ -41,9 +55,7 @@ import {
 	type BtwParentPrefixSnapshot,
 	type BtwThreadRecord,
 	type BtwToolActivity,
-	type BtwUsageEventPayload,
 	cloneBtwUsage,
-	emptyBtwUsage,
 	truncateAscii,
 } from "./types.ts";
 import {
@@ -131,6 +143,53 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	let unsubTerminalInput: (() => void) | undefined;
 	let isDebating = false;
 	let debateStreamingText = "";
+	let syncedFooterRows = 2;
+	let lastViewportPayload: BtwViewportPayload = {
+		version: 1,
+		open: false,
+		mode: "closed",
+		occludedRightCols: 0,
+		terminalCols: 0,
+	};
+
+	const emitViewportPayload = (payload: BtwViewportPayload): void => {
+		lastViewportPayload = payload;
+		pi.events.emit(BTW_VIEWPORT_EVENT, payload);
+	};
+
+	const buildLedgerSnapshot = (sessionId: string): BtwLedgerSnapshot => {
+		const summaries = store.listThreads({ parentSessionId: sessionId, includeEphemeral: true });
+		const threads: BtwLedgerThreadEntry[] = [];
+		for (const summary of summaries) {
+			const rec = store.getThread(summary.id);
+			if (!rec) continue;
+			const isActiveStreaming =
+				(activeRuntime?.thread.id === rec.id && activeRuntime.isStreaming()) ||
+				(isDebating && activeThread?.id === rec.id);
+			threads.push({
+				threadId: rec.id,
+				...(rec.title ? { title: rec.title } : {}),
+				anchorLeafId: rec.anchor.anchorLeafId,
+				mode: rec.mode,
+				streaming: isActiveStreaming,
+				...(isActiveStreaming ? { streamingLabel: isDebating ? "debate" : "streaming" } : {}),
+				...(rec.promotedRunId ? { promotedRunId: rec.promotedRunId } : {}),
+				localUsage: cloneBtwUsage(rec.localUsage),
+				...(rec.lastCacheHitRatio !== undefined ? { lastCacheHitRatio: rec.lastCacheHitRatio } : {}),
+			});
+		}
+		return {
+			version: 1,
+			sessionId,
+			threads,
+		};
+	};
+
+	const emitLedgerChanged = (ctx: ExtensionContext | undefined = activeCtx): void => {
+		if (!ctx) return;
+		const snapshot = buildLedgerSnapshot(ctx.sessionManager.getSessionId());
+		pi.events.emit(BTW_LEDGER_CHANGED_EVENT, snapshot);
+	};
 
 	const setTransientStatus = (msg: string | undefined, clearAfterMs = 4_000): void => {
 		if (statusTimer) {
@@ -149,22 +208,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const emitSessionUsage = (ctx: ExtensionContext, thread: BtwThreadRecord): void => {
-		const sessionId = ctx.sessionManager.getSessionId();
-		const sessionThreads = store.listThreads({ parentSessionId: sessionId, includeEphemeral: true });
-		const sum = emptyBtwUsage();
-		for (const summary of sessionThreads) {
-			const rec = store.getThread(summary.id);
-			if (rec) addBtwUsage(sum, rec.localUsage);
-		}
-		const payload: BtwUsageEventPayload = {
-			version: 1,
-			sessionId,
-			threadId: thread.id,
-			sessionLocalUsage: cloneBtwUsage(sum),
-			activeThreadCount: sessionThreads.length,
-		};
-		pi.events.emit(BTW_USAGE_EVENT, payload);
+	const emitSessionUsage = (ctx: ExtensionContext, _thread?: BtwThreadRecord): void => {
+		emitLedgerChanged(ctx);
 	};
 
 	const resolveThreadModel = (ctx: ExtensionContext, thread: BtwThreadRecord): Model<Api> | undefined => {
@@ -189,7 +234,6 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const streaming = isDebating || Boolean(activeRuntime?.isStreaming());
 		const streamingText = isDebating ? debateStreamingText : preview?.text ?? "";
 		const streamingTools: readonly BtwToolActivity[] = isDebating ? [] : preview?.tools ?? [];
-		const modelLabel = model ? `${model.provider}/${model.id}` : "no model";
 
 		return {
 			thread,
@@ -201,8 +245,11 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			statusMessage,
 			layoutMode,
 			splitWidthPercent,
-			modelLabel,
+			modelProvider: model?.provider ?? "",
+			modelId: model?.id ?? "no model",
+			availableProviderCount: ctx.modelRegistry.getAvailable().length > 0 ? new Set(ctx.modelRegistry.getAvailable().map((m) => m.provider)).size : 1,
 			sameModelCache,
+			syncedFooterRows,
 		};
 	};
 
@@ -226,6 +273,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			paneOverlayOptions = undefined;
 			done();
 		}
+		emitViewportPayload({
+			version: 1,
+			open: false,
+			mode: "closed",
+			occludedRightCols: 0,
+			terminalCols: lastViewportPayload.terminalCols,
+		});
 	};
 
 	const ensureThread = (ctx: ExtensionContext, forceNew = false): BtwThreadRecord => {
@@ -284,7 +338,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			model,
 			thinkingLevel,
 			callbacks: {
-				onStreamStart: () => refreshPane(),
+				onStreamStart: () => {
+					emitLedgerChanged(ctx);
+					refreshPane();
+				},
 				onTextDelta: () => refreshPane(),
 				onThinkingDelta: () => refreshPane(),
 				onToolActivity: () => refreshPane(),
@@ -300,6 +357,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 						role: "system_note",
 						text: `BTW error: ${errMsg}`,
 					});
+					emitLedgerChanged(ctx);
 					setTransientStatus(`Error: ${errMsg}`, 6_000);
 					refreshPane();
 				},
@@ -417,6 +475,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			worktree: useWorktree,
 			asyncDir: res.asyncDir,
 		});
+		emitLedgerChanged(ctx);
 		store.appendExchange(thread.id, {
 			id: `btw-p-${randomUUID().slice(0, 8)}`,
 			timestamp: Date.now(),
@@ -530,6 +589,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		activeDebateAbort = controller;
 		isDebating = true;
 		debateStreamingText = "";
+		emitLedgerChanged(ctx);
 		setTransientStatus(`Debating across ${resolvedModels.length} models (${rounds} rounds)...`, 0);
 
 		try {
@@ -563,6 +623,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			isDebating = false;
 			debateStreamingText = "";
 			if (activeDebateAbort === controller) activeDebateAbort = undefined;
+			emitLedgerChanged(ctx);
 			refreshPane();
 		}
 	};
@@ -730,9 +791,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 									activeThread = undefined;
 									ensureThread(activeCtx, true);
 								}
+								emitLedgerChanged(activeCtx);
 								setTransientStatus(`Deleted thread ${threadId}`, 3_000);
 								refreshPane();
 							}
+						},
+						onViewportChange: (vp) => {
+							emitViewportPayload(vp);
 						},
 						searchThreads: (query, allSessions) =>
 							store.searchThreads(query, {
@@ -979,6 +1044,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				activeThread = undefined;
 				closePane();
 			}
+			emitLedgerChanged(ctx);
 			ctx.ui.notify(`Deleted BTW thread ${target.title ?? target.id}.`, "info");
 		},
 	});
@@ -1135,6 +1201,41 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		}
 	});
 
+	// --- Level-Triggered Ledger & Viewport Coordination Bus ---
+
+	const unsubLedgerReq = pi.events.on(BTW_LEDGER_REQUEST_EVENT, (raw: unknown) => {
+		const req = raw as Partial<BtwLedgerRequest> | undefined;
+		if (!req || typeof req.requestId !== "string" || !req.requestId.trim()) return;
+		const sessionId =
+			typeof req.sessionId === "string" && req.sessionId.trim().length > 0
+				? req.sessionId.trim()
+				: activeCtx?.sessionManager.getSessionId() ?? "";
+		const reply: BtwLedgerReply = {
+			version: 1,
+			requestId: req.requestId,
+			snapshot: buildLedgerSnapshot(sessionId),
+		};
+		pi.events.emit(`${BTW_LEDGER_REPLY_PREFIX}${req.requestId}`, reply);
+	});
+
+	const unsubViewportReq = pi.events.on(BTW_VIEWPORT_REQUEST_EVENT, () => {
+		if (activePane) {
+			activePane.emitViewportState(true);
+		} else {
+			pi.events.emit(BTW_VIEWPORT_EVENT, lastViewportPayload);
+		}
+	});
+
+	const unsubStatuslineLayout = pi.events.on(STATUSLINE_LAYOUT_EVENT, (raw: unknown) => {
+		const payload = raw as Partial<StatuslineLayoutPayload> | undefined;
+		if (!payload || typeof payload.footerRows !== "number" || !Number.isFinite(payload.footerRows)) return;
+		const nextRows = Math.max(1, Math.min(4, Math.round(payload.footerRows)));
+		if (nextRows !== syncedFooterRows) {
+			syncedFooterRows = nextRows;
+			refreshPane();
+		}
+	});
+
 	// --- Parent Lifecycle Hooks ---
 
 	const bindTerminalShortcut = (ctx: ExtensionContext): void => {
@@ -1176,6 +1277,15 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		disposeRuntime();
 		activeThread = undefined;
 		bindTerminalShortcut(ctx);
+		pi.events.emit(BTW_LEDGER_READY_EVENT, { version: 1, sessionId: ctx.sessionManager.getSessionId() });
+		emitLedgerChanged(ctx);
+		emitViewportPayload({
+			version: 1,
+			open: false,
+			mode: "closed",
+			occludedRightCols: 0,
+			terminalCols: lastViewportPayload.terminalCols,
+		});
 	});
 
 	pi.on("context_with_system", (event, ctx) => {
@@ -1216,6 +1326,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_tree", (_event, ctx) => {
 		activeCtx = ctx;
+		emitLedgerChanged(ctx);
 		refreshPane();
 	});
 
@@ -1241,6 +1352,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		unsubTerminalInput?.();
 		unsubTerminalInput = undefined;
 		unsubRpcLifecycle();
+		unsubLedgerReq();
+		unsubViewportReq();
+		unsubStatuslineLayout();
 		rpc.dispose();
 		if (statusTimer) {
 			clearTimeout(statusTimer);
