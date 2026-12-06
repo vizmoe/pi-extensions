@@ -141,7 +141,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		if (u.execution) {
 			const e = u.execution;
 			const eParts: string[] = [
-				e.turnNumber > 0 ? `T${e.turnNumber} ${e.phase}` : e.phase,
+				e.turnNumber > 0 ? `${e.turnNumber}t ${e.phase}` : e.phase,
 				formatElapsed(e.startedAtMs, Date.now()),
 			];
 			if (e.primaryToolName) {

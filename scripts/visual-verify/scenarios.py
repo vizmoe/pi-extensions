@@ -1031,7 +1031,7 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
 
 
 def _run_s13(ctx: RunContext) -> dict[str, Any]:
-    """Live Pi 1.8.0 E2E: in-flight ExecutionPhase (tool_exec T1 bash), multi-turn settlement (2t / R1), and compacted/truncated branch (c2 / 3t / 1 err / trunc / R2)."""
+    """Live Pi 1.8.0 E2E: in-flight ExecutionPhase (tool_exec R1 · 1t bash), multi-turn settlement (R1 · ... 2t), and compacted/truncated branch (c2 / 3t / 1 err / trunc / R2)."""
     tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s13-"))
     srv = MockMagpieServer(
         make_codex_payload(),
@@ -1102,7 +1102,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
             row_texts_1 = [screen.row_text(r) for r in range(f0, f1)]
             captured["lines"].extend([f"[in-flight] {t}" for t in row_texts_1])
             joined_1 = "\n".join(row_texts_1)
-            captured["live_tool_ok"] = ("T1" in joined_1) and ("bash" in joined_1)
+            captured["live_tool_ok"] = ("R1 · 1t" in joined_1) and ("bash" in joined_1)
 
             # 2) Wait for bash + Turn 2 streaming reply to settle
             send_and_drain("", 2.8)
@@ -1168,9 +1168,9 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         checks.extend([
             {
                 "id": "live_tool_exec",
-                "label": "In-flight T1 bash phase",
+                "label": "In-flight R1 · 1t bash phase",
                 "ok": bool(captured["live_tool_ok"]),
-                "detail": "Live T1 bash phase rendered in-place on Row 2" if captured["live_tool_ok"] else "Missing live T1 bash phase",
+                "detail": "Live R1 · 1t bash phase rendered in-place on Row 2" if captured["live_tool_ok"] else "Missing live R1 · 1t bash phase",
             },
             {
                 "id": "settled_multi_turn",
@@ -1189,11 +1189,11 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         ctx.render_png(
             "s13_execution_lifecycle.png",
             title="S13 · In-Flight Execution Phase, Multi-Turn Settlement & Anomaly Badges",
-            subtitle="pi 1.8.0 · 160 cols · Live tool_exec (`T1 bash`) → settled (`2t` + `R1` + `ttft`) → compacted/truncated (`c2`, `3t`, `1 err`, `trunc`, `R2`)",
+            subtitle="pi 1.8.0 · 160 cols · Live tool_exec (`R1 · 1t bash`) → settled (`R1 · ... 2t` + `ttft`) → compacted/truncated (`c2`, `R2`, `3t`, `1 err`, `trunc`)",
             sections=[
-                {"label": "1) Live in-flight tool execution (`T1 bash` + `R1` replaces `lastRound` in-place on Row 2 with 1s live clock)", "rows": captured["r1"]},
-                {"label": "2) After multi-turn run settles (Row 2 reverts to settled `2t` turns + `R1` + live `ttft` + `tok/s`)", "rows": captured["r2"]},
-                {"label": "3) Resumed compacted & truncated branch (`c2` on Row 1 Context · `3t`, amber `1 err`, red `trunc`, `R2` on Row 2)", "rows": captured["r3"]},
+                {"label": "1) Live in-flight tool execution (`R1 · 1t bash` replaces `lastRound` in-place on Row 2 with 1s live clock)", "rows": captured["r1"]},
+                {"label": "2) After multi-turn run settles (Row 2 reverts to `R1 ·` settled `2t` turns + live `ttft` + `tok/s`)", "rows": captured["r2"]},
+                {"label": "3) Resumed compacted & truncated branch (`c2` on Row 1 Context · `R2 ·`, `3t`, amber `1 err`, red `trunc` on Row 2)", "rows": captured["r3"]},
             ],
         )
         return {

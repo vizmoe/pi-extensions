@@ -224,20 +224,20 @@ describe("responsive multi-line statusline layout", () => {
 		assert.doesNotMatch(line1, /credits/i);
 		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Row 2 (Dedicated Telemetry & Spend): lastRound (with 3t turns) · rounds (R4) · ttft · tok/s on Left, sessionTotal (stack + tokens + cost) on Right
-		assert.match(line2, /\uF1DA  \uF431  18k \uF433  451 \uF1B2  21k \$0\.287 3t/);
-		assert.match(line2, /\uF0E6  R4/);
+		// Row 2 (Dedicated Telemetry & Spend): lastRound (with inline R4 · right of history icon + 3t turns) · ttft · tok/s on Left, sessionTotal on Right
+		assert.match(line2, /\uF1DA  R4 · \uF431  18k \uF433  451 \uF1B2  21k \$0\.287 3t/);
 		assert.match(line2, /\uF251  420ms ttft/);
 		assert.match(line2, /\uF0E7  68\.4 tok\/s/);
 		assert.match(line2, /\uF51E  1\.4M  \$3\.42$/);
-		const idxLast = line2.indexOf("$0.287");
+		const idxIcon = line2.indexOf("\uF1DA");
 		const idxRounds = line2.indexOf("R4");
+		const idxLast = line2.indexOf("$0.287");
 		const idxTtft = line2.indexOf("420ms ttft");
 		const idxTps = line2.indexOf("68.4 tok/s");
 		const idxTotal = line2.indexOf("$3.42");
 		assert.ok(
-			idxLast < idxRounds && idxRounds < idxTtft && idxTtft < idxTps && idxTps < idxTotal,
-			"Row 2 left telemetry (lastRound -> rounds -> ttft -> tok/s) -> right session total",
+			idxIcon < idxRounds && idxRounds < idxLast && idxLast < idxTtft && idxTtft < idxTps && idxTps < idxTotal,
+			"Row 2 left telemetry (history -> R4 -> lastRound -> ttft -> tok/s) -> right session total",
 		);
 
 		// Row 3 (Workspace): dir · git
@@ -818,7 +818,6 @@ describe("responsive multi-line statusline layout", () => {
 			"context",
 			"quota",
 			"last_round",
-			"rounds",
 			"ttft",
 			"tokens_per_second",
 			"session_total",
@@ -898,7 +897,7 @@ describe("responsive multi-line statusline layout", () => {
 		const row0 = stripVTControlCharacters(execLayout.lines[0]!);
 		const row1 = stripVTControlCharacters(execLayout.lines[1]!);
 		assert.match(row0, /\uF066  c2\b/, "Compaction count appears with 2-space gap after wide autoCompact icon");
-		assert.match(row1, /\uF0AD  T4 bash x2 \(34s\) 48s \uF071  1 err \uF252 steer 1/);
+		assert.match(row1, /\uF0AD  R4 · 4t bash x2 \(34s\) 48s \uF071  1 err \uF252 steer 1/);
 		assert.doesNotMatch(row1, /\$0\.287/, "In-flight execution replaces lastRound in-place to prevent jank");
 		assert.ok(execLayout.lines[1]!.includes(paintTone(DARK_THEME, "amber", "bash x2 (34s)")));
 		assert.ok(execLayout.hitBoxes.some((b) => b.id === "execution" && b.row === 1));
@@ -921,7 +920,7 @@ describe("responsive multi-line statusline layout", () => {
 			},
 		};
 		const retryLine = stripVTControlCharacters(renderStatusline(DARK_THEME, retrySnap, DEFAULT_CONFIG, 160)[1]!);
-		assert.match(retryLine, /\uF021  T2 429 retry #2 \(12s\) 10s \uF252 queued 2/);
+		assert.match(retryLine, /\uF021  R4 · 2t 429 retry #2 \(12s\) 10s \uF252 queued 2/);
 
 		// 3) Remaining phases (prefill, thinking, streaming, compacting, awaiting_input) across all widths with zero overflow & zero bold
 		const otherPhases: Array<NonNullable<StatusSnapshot["execution"]>> = [

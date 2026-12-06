@@ -286,9 +286,9 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			assert.equal(liveLines.length, 3, "Active run renders 3 stratified rows");
 			const liveRow0 = stripVTControlCharacters(liveLines[0]!);
 			const liveRow1 = stripVTControlCharacters(liveLines[1]!);
-			// Live streaming context update bumped 120k -> 150k, Row 2 shows live execution T1 streaming + TTFT
+			// Live streaming context update bumped 120k -> 150k, Row 2 shows live execution R1 · 1t streaming + TTFT
 			assert.match(liveRow0, /150k\/500k/);
-			assert.match(liveRow1, /T1 streaming/);
+			assert.match(liveRow1, /R1 · 1t streaming/);
 			assert.match(liveRow1, /\uF251  \d+(?:ms|s) ttft/);
 
 			// Settle run -> Row 2 transitions cleanly back to settled Last Round + TTFT + tok/s
@@ -299,7 +299,8 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const row0 = stripVTControlCharacters(initialLines[0]!);
 			const row1 = stripVTControlCharacters(initialLines[1]!);
 			const row2 = stripVTControlCharacters(initialLines[2]!);
-			assert.match(row1, /\uF0E6  R1 · \uF251  \d+(?:ms|s) ttft/);
+			assert.match(row1, /\uF1DA  R1 · \uF431/);
+			assert.match(row1, /\uF251  \d+(?:ms|s) ttft/);
 			assert.match(row1, /\uF51E  32k  \$0\.160$/);
 
 			// Find `high` thinking badge position on row 0
@@ -392,7 +393,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				if (row1.includes("$0.600")) break;
 			}
 			// Parent ($0.160 / 32.3k) + RPC async child ($0.440 / 48k) = $0.600 / 80k
-			assert.match(row1, /\uF0E6  R1\b/);
+			assert.match(row1, /\uF1DA  R1 · /);
 			assert.match(row1, /\uF51E  80k  \$0\.600$/);
 
 			// Right-click session_total -> discloses parent vs subagent spend breakdown
