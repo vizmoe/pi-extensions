@@ -282,7 +282,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const row1 = stripVTControlCharacters(initialLines[1]!);
 			const row2 = stripVTControlCharacters(initialLines[2]!);
 			assert.match(row1, /\uF251  \d+(?:ms|s) ttft/);
-			assert.match(row1, /1r$/);
+			assert.match(row1, /\uF51E  32k  \uF0E6  1r  \$0\.160$/);
 
 			// Find `high` thinking badge position on row 0
 			const thinkCol = row0.indexOf("high");

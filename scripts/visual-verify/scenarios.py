@@ -759,7 +759,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
         max_rc = max(max_rc, rc1)
         f0, f1 = find_footer_bounds(sc1)
         r1 = sc1.slice_rows(f0, f1)
-        sections.append({"label": "1) Single active schedule (idle · 2 lines · teal countdown on Line 2 Right)", "rows": r1})
+        sections.append({"label": "1) Single active schedule (idle · dedicated Row 4+ subagent schedule row · teal `in 14m`)", "rows": r1})
         batches.append((156, r1))
         lines.extend(sc1.row_text(r) for r in range(f0, f1))
 
@@ -800,7 +800,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
         max_rc = max(max_rc, rc2)
         f0, f1 = find_footer_bounds(sc2)
         r2 = sc2.slice_rows(f0, f1)
-        sections.append({"label": "2) Imminent schedule (3m amber) + scheduleOrigin, hung tool, deadline (<=2m), wrap-up & tools 18/20", "rows": r2})
+        sections.append({"label": "2) 3 active tasks + imminent schedule row (3m amber) + scheduleOrigin, hung tool, deadline (<=2m), wrap-up & tools 18/20", "rows": r2})
         batches.append((156, r2))
         lines.extend(sc2.row_text(r) for r in range(f0, f1))
 
@@ -838,13 +838,13 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
         max_rc = max(max_rc, rc4)
         f0, f1 = find_footer_bounds(sc4)
         r4 = sc4.slice_rows(f0, f1)
-        sections.append({"label": "4) All schedules paused (calm dim `2 paused` on Line 2 Right, idle 2 lines)", "rows": r4})
+        sections.append({"label": "4) All schedules paused (calm dim `2 schedules paused` on Row 4+ subagent zone)", "rows": r4})
         batches.append((156, r4))
         lines.extend(sc4.row_text(r) for r in range(f0, f1))
 
         ctx.render_png(
             "s11_subagent_schedules_alerts.png",
-            title="S11 · Scheduled Runs, Schedule Origin, Tool-Hang & Pressure Alerts",
+            title="S11 · Scheduled Runs (Row 4+), Schedule Origin, Tool-Hang & Pressure Alerts",
             subtitle="pi 1.8.0 · 156 cols · Real .pi/subagents/schedules & <asyncDir>/status.json fs.watch",
             sections=sections,
         )
@@ -852,7 +852,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
             "footerLines": lines,
             "exitCode": max_rc,
             "checks": audit_footer_grids(batches, ctx.wide_icons, max_rc),
-            "notes": "Line 2 schedule badge (teal/amber/dim), scheduleOrigin, hung tool amber duration, deadline/wrap-up/budget alerts",
+            "notes": "Dedicated Row 4+ schedule row (teal/amber/dim), scheduleOrigin, hung tool amber duration, deadline/wrap-up/budget alerts",
         }
     finally:
         srv.close()
@@ -1222,7 +1222,7 @@ SCENARIOS: list[ScenarioSpec] = [
     ScenarioSpec("S08", "s08_layout_modes", "Layout Modes (1 / 2 / 3 Lines)", "Live `/statusline mode` compact / balanced / auto", ("layout", "usage"), 140, True, _run_s08),
     ScenarioSpec("S09", "s09_responsive_widths", "Responsive Width Degradation", "160 → 120 → 88 → 64 → 52 cols zero-overflow matrix", ("layout", "git", "usage"), 160, True, _run_s09),
     ScenarioSpec("S10", "s10_subagent_task_rows", "Dynamic Subagent Task Rows", "Cap 3 + +2 overflow + urgency sort + 30s retention", ("subagents",), 156, False, _run_s10),
-    ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Line 2 schedules + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
+    ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Row 4+ schedule row + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
     ScenarioSpec("S12", "s12_ttft_fullscreen_interactive", "Live TTFT & Fullscreen Mouse", "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation", ("usage", "layout", "interactive"), 160, False, _run_s12),
     ScenarioSpec("S13", "s13_execution_lifecycle", "In-Flight Phase & Turns", "Live tool_exec phase, multi-turn settle, compaction & truncation badges", ("usage", "layout", "execution"), 160, False, _run_s13),
 ]

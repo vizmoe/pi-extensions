@@ -31,8 +31,8 @@ export const ICONS = {
 	cacheRead: "\uF1B2", // nf-fa-cube
 	cacheWrite: "\uF0C7", // nf-fa-save
 	spinner: "\uF110", // nf-fa-spinner
-	tokens: "\uE26B", // nf-seti-tokens
-	sessionTotal: "\uF155", // nf-fa-dollar
+	sessionTotal: "\uF51E", // nf-oct-stack (cumulative session total)
+	rounds: "\uF0E6", // nf-fa-comments_o (conversation user rounds)
 	folder: "\uF07C", // nf-fa-folder_open
 	sessionTag: "\uF02B", // nf-fa-tag
 	branch: "\uE725", // nf-dev-git_branch
@@ -91,7 +91,8 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.cacheRead,
 	ICONS.cacheWrite,
 	ICONS.spinner,
-	ICONS.tokens,
+	ICONS.sessionTotal,
+	ICONS.rounds,
 	ICONS.folder,
 	ICONS.sessionTag,
 	ICONS.detached,

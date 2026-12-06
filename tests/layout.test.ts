@@ -223,11 +223,11 @@ describe("responsive multi-line statusline layout", () => {
 		assert.doesNotMatch(line1, /credits/i);
 		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Row 2 (Dedicated Telemetry & Spend): lastRound (with 3t turns) · ttft · tok/s on Left, sessionTotal (with 4r rounds) on Right
+		// Row 2 (Dedicated Telemetry & Spend): lastRound (with 3t turns) · ttft · tok/s on Left, sessionTotal (stack + tokens + rounds + cost) on Right
 		assert.match(line2, /\uF1DA  \uF431  18k \uF433  451 \uF1B2  21k \$0\.287 3t/);
 		assert.match(line2, /\uF251  420ms ttft/);
 		assert.match(line2, /\uF0E7  68\.4 tok\/s/);
-		assert.match(line2, /\uF155 \uE26B  1\.4M \$3\.42 4r$/);
+		assert.match(line2, /\uF51E  1\.4M  \uF0E6  4r  \$3\.42$/);
 		const idxLast = line2.indexOf("$0.287");
 		const idxTtft = line2.indexOf("420ms ttft");
 		const idxTps = line2.indexOf("68.4 tok/s");
@@ -588,7 +588,7 @@ describe("responsive multi-line statusline layout", () => {
 		assert.doesNotMatch(hiddenLine3, /\uF1BB/);
 	});
 
-	it("renders schedules on Line 2 Right plus scheduleOrigin, amber tool-hang durations, and deadline/wrap-up/budget alerts", () => {
+	it("renders schedules in the Row 4+ subagent zone plus scheduleOrigin, amber tool-hang durations, and deadline/wrap-up/budget alerts", () => {
 		const alertSnap: StatusSnapshot = {
 			...RICH_SNAPSHOT,
 			subagents: {
@@ -642,15 +642,22 @@ describe("responsive multi-line statusline layout", () => {
 			},
 		};
 
-		const lines = renderStatusline(DARK_THEME, alertSnap, DEFAULT_CONFIG, 168);
-		assert.equal(lines.length, 6); // 3 base + 3 subagents
+		const layout = renderStatuslineWithLayout(DARK_THEME, alertSnap, DEFAULT_CONFIG, 168);
+		const lines = layout.lines;
+		assert.equal(lines.length, 7); // 3 base + 3 subagents + 1 dedicated schedule row
 		const workspaceLine = stripVTControlCharacters(lines[2]!);
 		const row1 = stripVTControlCharacters(lines[3]!);
 		const row2 = stripVTControlCharacters(lines[4]!);
 		const row3 = stripVTControlCharacters(lines[5]!);
+		const schedRow = stripVTControlCharacters(lines[6]!);
 
-		// Workspace Right shows single active schedule with name + countdown
-		assert.match(workspaceLine, /\uF073  nightly 14m$/);
+		// Workspace Row 3 stays pure (no schedule badge leaked onto Workspace row)
+		assert.doesNotMatch(workspaceLine, /\uF073/);
+
+		// Dedicated Row 4+ subagent schedule row shows schedule name + right-aligned `in 14m` countdown + hit-box
+		assert.match(schedRow, /\uF073  schedule · nightly/);
+		assert.match(schedRow, /\uF017  in 14m$/);
+		assert.ok(layout.hitBoxes.some((b) => b.id === "schedules" && b.row === 6));
 
 		// Row 1: schedule origin, amber hung tool with duration (2m14s), amber deadline (1m30s left)
 		assert.match(row1, /tester \(e2e\) \uF073  nightly/);
@@ -666,7 +673,7 @@ describe("responsive multi-line statusline layout", () => {
 		// Row 3: amber tool budget alert right-pinned before clock
 		assert.match(row3, /tools 18\/20 · \uF017  40s$/);
 
-		// Critical deadline <=30s turns red
+		// Critical deadline <=30s turns red; multi-schedule row shows active count, next name, paused count & amber imminent countdown
 		const critSnap: StatusSnapshot = {
 			...alertSnap,
 			subagents: {
@@ -676,11 +683,12 @@ describe("responsive multi-line statusline layout", () => {
 			},
 		};
 		const critLines = renderStatusline(DARK_THEME, critSnap, DEFAULT_CONFIG, 150);
-		assert.ok(critLines[2]!.includes(paintTone(DARK_THEME, "amber", "3m")), "Imminent schedule <=5m should be amber");
-		assert.match(stripVTControlCharacters(critLines[2]!), /\uF073  2 · 3m$/);
+		assert.equal(critLines.length, 5); // 3 base + 1 subagent + 1 schedule row
 		assert.ok(critLines[3]!.includes(paintTone(DARK_THEME, "error", "20s left")), "Deadline <=30s should be red");
+		assert.ok(critLines[4]!.includes(paintTone(DARK_THEME, "amber", "\uF017  in 3m")), "Imminent schedule <=5m should be amber");
+		assert.match(stripVTControlCharacters(critLines[4]!), /\uF073  2 schedules · next: nightly · 1 paused/);
 
-		// All-paused schedules show calm dim summary, and showSchedules=false hides badge
+		// Idle with schedules only -> schedule row occupies Row 4 directly; all-paused renders calm dim summary
 		const pausedSnap: StatusSnapshot = {
 			...alertSnap,
 			subagents: {
@@ -690,12 +698,15 @@ describe("responsive multi-line statusline layout", () => {
 				schedules: { activeCount: 0, pausedCount: 2, runningCount: 0 },
 			},
 		};
-		const pausedLine = stripVTControlCharacters(renderStatusline(DARK_THEME, pausedSnap, DEFAULT_CONFIG, 140)[2]!);
-		assert.match(pausedLine, /\uF073  2 paused$/);
+		const pausedLines = renderStatusline(DARK_THEME, pausedSnap, DEFAULT_CONFIG, 140);
+		assert.equal(pausedLines.length, 4); // 3 base + Row 4 schedule row
+		assert.match(stripVTControlCharacters(pausedLines[3]!), /\uF073  2 schedules paused$/);
 
+		// showSchedules=false removes dedicated schedule row cleanly
 		const hiddenCfg = { ...DEFAULT_CONFIG, subagents: { ...DEFAULT_CONFIG.subagents, showSchedules: false } };
-		const hiddenLine = stripVTControlCharacters(renderStatusline(DARK_THEME, alertSnap, hiddenCfg, 168)[2]!);
-		assert.doesNotMatch(hiddenLine, /\uF073/);
+		const hiddenLines = renderStatusline(DARK_THEME, pausedSnap, hiddenCfg, 168);
+		assert.equal(hiddenLines.length, 3);
+		assert.doesNotMatch(hiddenLines.map((l) => stripVTControlCharacters(l)).join("\n"), /\uF073/);
 
 		// Zero overflow & zero bold across all widths with schedules and alerts active
 		for (const w of [200, 140, 110, 90, 78, 64, 52, 40, 28]) {
