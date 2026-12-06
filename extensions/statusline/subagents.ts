@@ -6,9 +6,11 @@ import type { EventBus } from "@earendil-works/pi-coding-agent";
 import type {
 	ScheduleSummary,
 	SubagentBudgetAlert,
+	SubagentCostSnapshot,
 	SubagentSnapshot,
 	SubagentTaskItem,
 	SubagentTaskState,
+	SubagentUsageLedger,
 } from "./types.ts";
 
 const SUBAGENT_TOOL_NAME_RE = /^(subagent|delegate|spawn_agent)$/i;
@@ -17,9 +19,11 @@ const RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 const RPC_READY_EVENT = "subagents:rpc:v1:ready";
 const RPC_REPLY_PREFIX = "subagents:rpc:v1:reply:";
 const RPC_DEBOUNCE_MS = 250;
+const RPC_COST_DEBOUNCE_MS = 120;
 const RPC_TIMEOUT_MS = 1_500;
 const ASYNC_WATCH_DEBOUNCE_MS = 100;
 const STALE_RECONCILE_GRACE_MS = 2_000;
+const LIVE_ASYNC_HANDOFF_MS = 10_000;
 
 interface ScheduleEntry {
 	id: string;
@@ -72,6 +76,203 @@ function asNonEmptyString(value: unknown): string | undefined {
 
 function asFiniteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function finiteNonNeg(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function emptyUsageLedger(): SubagentUsageLedger {
+	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, runs: 0 };
+}
+
+function ledgerHasValue(l: SubagentUsageLedger): boolean {
+	return l.input > 0 || l.output > 0 || l.cacheRead > 0 || l.cacheWrite > 0 || l.cost > 0;
+}
+
+function ledgersEqual(a: SubagentUsageLedger | undefined, b: SubagentUsageLedger | undefined): boolean {
+	if (!a && !b) return true;
+	if (!a || !b) return false;
+	return (
+		a.input === b.input &&
+		a.output === b.output &&
+		a.cacheRead === b.cacheRead &&
+		a.cacheWrite === b.cacheWrite &&
+		a.cost === b.cost &&
+		a.runs === b.runs
+	);
+}
+
+function maxLedger(prev: SubagentUsageLedger | undefined, next: SubagentUsageLedger): SubagentUsageLedger {
+	if (!prev) return { ...next };
+	return {
+		input: Math.max(prev.input, next.input),
+		output: Math.max(prev.output, next.output),
+		cacheRead: Math.max(prev.cacheRead, next.cacheRead),
+		cacheWrite: Math.max(prev.cacheWrite, next.cacheWrite),
+		cost: Math.max(prev.cost, next.cost),
+		runs: Math.max(prev.runs, next.runs),
+	};
+}
+
+function addLedger(target: SubagentUsageLedger, src: SubagentUsageLedger): void {
+	target.input += src.input;
+	target.output += src.output;
+	target.cacheRead += src.cacheRead;
+	target.cacheWrite += src.cacheWrite;
+	target.cost += src.cost;
+	target.runs += src.runs;
+}
+
+function parseUsageFields(raw: unknown): Omit<SubagentUsageLedger, "runs"> | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const costRec = asRecord(rec.cost);
+	const cost = costRec ? finiteNonNeg(costRec.total) : finiteNonNeg(rec.cost);
+	const input = finiteNonNeg(rec.input ?? rec.inputTokens);
+	const output = finiteNonNeg(rec.output ?? rec.outputTokens);
+	const cacheRead = finiteNonNeg(rec.cacheRead ?? rec.cacheReadTokens);
+	const cacheWrite = finiteNonNeg(rec.cacheWrite ?? rec.cacheWriteTokens);
+	if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && cost === 0) return undefined;
+	return { input, output, cacheRead, cacheWrite, cost };
+}
+
+function parseCostSummaryFields(raw: unknown): Omit<SubagentUsageLedger, "runs"> | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const input = finiteNonNeg(rec.inputTokens);
+	const output = finiteNonNeg(rec.outputTokens);
+	const cost = finiteNonNeg(rec.costUsd);
+	if (input === 0 && output === 0 && cost === 0) return undefined;
+	return { input, output, cacheRead: 0, cacheWrite: 0, cost };
+}
+
+function parseTokenUsageFields(raw: unknown): Omit<SubagentUsageLedger, "runs"> | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	let input = finiteNonNeg(rec.input);
+	const output = finiteNonNeg(rec.output);
+	const total = finiteNonNeg(rec.total);
+	if (input === 0 && output === 0 && total > 0) input = total;
+	if (input === 0 && output === 0) return undefined;
+	return { input, output, cacheRead: 0, cacheWrite: 0, cost: 0 };
+}
+
+function mergeUsageFields(
+	a: Omit<SubagentUsageLedger, "runs"> | undefined,
+	b: Omit<SubagentUsageLedger, "runs"> | undefined,
+): Omit<SubagentUsageLedger, "runs"> | undefined {
+	if (!a) return b ? { ...b } : undefined;
+	if (!b) return { ...a };
+	return {
+		input: Math.max(a.input, b.input),
+		output: Math.max(a.output, b.output),
+		cacheRead: Math.max(a.cacheRead, b.cacheRead),
+		cacheWrite: Math.max(a.cacheWrite, b.cacheWrite),
+		cost: Math.max(a.cost, b.cost),
+	};
+}
+
+/**
+ * Extract live in-flight usage from a foreground `subagent` tool_execution_update or slash update payload.
+ * Merges `details.results[]` and `details.progress[]` per child index via max (never double-counting the same child).
+ */
+function extractToolPartialUsage(details: Record<string, unknown>): SubagentUsageLedger | undefined {
+	const byIndex = new Map<number, Omit<SubagentUsageLedger, "runs">>();
+	const detachedIndices = new Set<number>();
+
+	const progressList = Array.isArray(details.progress) ? details.progress : [];
+	for (let i = 0; i < progressList.length; i++) {
+		const p = asRecord(progressList[i]);
+		if (!p) continue;
+		const idx = asFiniteNumber(p.index) ?? i;
+		if (asNonEmptyString(p.status) === "detached") {
+			detachedIndices.add(idx);
+			continue;
+		}
+		let input = finiteNonNeg(p.inputTokens);
+		const output = finiteNonNeg(p.outputTokens);
+		const cacheRead = finiteNonNeg(p.cacheRead);
+		const cacheWrite = finiteNonNeg(p.cacheWrite);
+		const cost = finiteNonNeg(p.cost);
+		const rawTokens = finiteNonNeg(p.tokens);
+		if (input === 0 && output === 0 && rawTokens > 0) input = rawTokens;
+		if (input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0 || cost > 0) {
+			byIndex.set(idx, mergeUsageFields(byIndex.get(idx), { input, output, cacheRead, cacheWrite, cost })!);
+		}
+	}
+
+	const resultsList = Array.isArray(details.results) ? details.results : [];
+	for (let i = 0; i < resultsList.length; i++) {
+		const r = asRecord(resultsList[i]);
+		if (!r) continue;
+		const idx = asFiniteNumber(r.index) ?? i;
+		if (detachedIndices.has(idx)) continue;
+		const merged = mergeUsageFields(parseUsageFields(r.usage), parseCostSummaryFields(r.totalCost));
+		if (merged) {
+			byIndex.set(idx, mergeUsageFields(byIndex.get(idx), merged)!);
+		}
+	}
+
+	const sum = emptyUsageLedger();
+	for (const entry of byIndex.values()) {
+		sum.input += entry.input;
+		sum.output += entry.output;
+		sum.cacheRead += entry.cacheRead;
+		sum.cacheWrite += entry.cacheWrite;
+		sum.cost += entry.cost;
+		sum.runs += 1;
+	}
+
+	const topMerged = mergeUsageFields(
+		parseUsageFields(details.totalChildUsage ?? details.usage),
+		parseCostSummaryFields(details.totalCost),
+	);
+	if (topMerged) {
+		sum.input = Math.max(sum.input, topMerged.input);
+		sum.output = Math.max(sum.output, topMerged.output);
+		sum.cacheRead = Math.max(sum.cacheRead, topMerged.cacheRead);
+		sum.cacheWrite = Math.max(sum.cacheWrite, topMerged.cacheWrite);
+		sum.cost = Math.max(sum.cost, topMerged.cost);
+		if (sum.runs === 0 && ledgerHasValue(sum)) sum.runs = 1;
+	}
+
+	return ledgerHasValue(sum) ? sum : undefined;
+}
+
+/**
+ * Extract live usage from `<asyncDir>/status.json` (combining top-level `usage` / `totalTokens` /
+ * `totalCost` / `usageBudget` with per-step usage via per-field max, never double-counting).
+ */
+function extractStatusUsage(raw: Record<string, unknown>): SubagentUsageLedger | undefined {
+	const budgetCostUsd = finiteNonNeg(asRecord(asRecord(raw.usageBudget)?.costUsd)?.used);
+	let top = mergeUsageFields(parseUsageFields(raw.usage), parseTokenUsageFields(raw.totalTokens));
+	top = mergeUsageFields(top, parseCostSummaryFields(raw.totalCost));
+	if (budgetCostUsd > 0) {
+		top = mergeUsageFields(top, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: budgetCostUsd });
+	}
+
+	const stepSum = emptyUsageLedger();
+	const steps = Array.isArray(raw.steps) ? raw.steps : [];
+	for (const stepRaw of steps) {
+		const step = asRecord(stepRaw);
+		if (!step) continue;
+		let s = mergeUsageFields(parseUsageFields(step.usage), parseTokenUsageFields(step.tokens));
+		s = mergeUsageFields(s, parseCostSummaryFields(step.totalCost));
+		if (s) {
+			stepSum.input += s.input;
+			stepSum.output += s.output;
+			stepSum.cacheRead += s.cacheRead;
+			stepSum.cacheWrite += s.cacheWrite;
+			stepSum.cost += s.cost;
+			stepSum.runs += 1;
+		}
+	}
+
+	const merged = mergeUsageFields(top, ledgerHasValue(stepSum) ? stepSum : undefined);
+	if (!merged) return undefined;
+	const runs = stepSum.runs > 0 ? stepSum.runs : 1;
+	return { ...merged, runs };
 }
 
 function cleanSingleLine(value: unknown, maxLen = 140): string | undefined {
@@ -328,6 +529,11 @@ export class SubagentTracker {
 	private readonly asyncToolCallIds = new Set<string>();
 	private readonly scheduleToolCallActions = new Map<string, string>();
 	private readonly schedules = new Map<string, ScheduleEntry>();
+	private readonly liveToolUsage = new Map<string, SubagentUsageLedger>();
+	private readonly liveAsyncUsage = new Map<
+		string,
+		{ runId: string; usage: SubagentUsageLedger; completedAtMs?: number }
+	>();
 	private readonly unsubscribes: Array<() => void> = [];
 
 	private cwd: string | undefined;
@@ -338,6 +544,10 @@ export class SubagentTracker {
 	private rpcInFlight = false;
 	private rpcResyncNeeded = false;
 	private rpcSchedulesInFlight = false;
+	private rpcCostDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+	private rpcCostInFlight = false;
+	private rpcCostResyncNeeded = false;
+	private rpcCost: (SubagentUsageLedger & { settledRunIds: Set<string> }) | undefined;
 
 	private readonly onChange: () => void;
 	private readonly getRetainMs: () => number;
@@ -366,10 +576,11 @@ export class SubagentTracker {
 			if (typeof unsub === "function") this.unsubscribes.push(unsub);
 		};
 
-		// Trigger initial RPC snapshot & schedule list once pi-subagents RPC bridge signals ready
+		// Trigger initial RPC snapshot, schedule list, and settled cost summary once pi-subagents RPC bridge signals ready
 		sub(RPC_READY_EVENT, () => {
 			this.scheduleRpcSync(50);
 			this.requestRpcSchedules();
+			this.scheduleRpcCost(80);
 		});
 
 		// Background async run launched
@@ -518,6 +729,7 @@ export class SubagentTracker {
 				}
 			}
 			this.scheduleRpcSync(RPC_DEBOUNCE_MS);
+			this.scheduleRpcCost(RPC_DEBOUNCE_MS);
 			if (changed) this.onChange();
 		});
 
@@ -535,9 +747,16 @@ export class SubagentTracker {
 			else if (rawState === "stopped" || rawState === "aborted") terminal = "stopped";
 			const note = terminal === "failed" ? cleanSingleLine(data?.error ?? data?.reason, 48) : undefined;
 
-			// Refresh status.json one final time before transitioning to preserve final task/label metadata
+			// Refresh status.json one final time before transitioning to preserve final task/label & live usage metadata
 			const asyncDir = this.asyncDirs.get(runId);
 			if (asyncDir) this.ingestStatusFile(runId, asyncDir, undefined, now);
+
+			const liveEntry = this.liveAsyncUsage.get(runId);
+			if (liveEntry && liveEntry.completedAtMs === undefined) {
+				liveEntry.completedAtMs = now;
+			}
+			// Always trigger an event-driven RPC cost sync on completion (handles RPC-spawned & scheduled runs too)
+			this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
 
 			if (this.finalizeByRunId(runId, terminal, note, now)) {
 				this.unregisterAsyncDir(runId);
@@ -651,24 +870,44 @@ export class SubagentTracker {
 			const data = asRecord(raw);
 			const id = data ? extractRunId(data) : undefined;
 			if (!id) return;
-			const task = this.tasks.get(`slash:${id}`);
-			if (!task) return;
-			const tool = asNonEmptyString(data?.currentTool);
-			const progress = cleanSingleLine(data?.progressText, 96);
-			if (tool) task.currentTool = tool;
-			if (progress) {
-				task.progressText = progress;
-				task.progressUpdatedAtMs = Date.now();
+			const slashKey = `slash:${id}`;
+			let changed = false;
+			const task = this.tasks.get(slashKey);
+			if (task) {
+				const tool = asNonEmptyString(data?.currentTool);
+				const progress = cleanSingleLine(data?.progressText, 96);
+				if (tool) {
+					task.currentTool = tool;
+					changed = true;
+				}
+				if (progress) {
+					task.progressText = progress;
+					task.progressUpdatedAtMs = Date.now();
+					changed = true;
+				}
 			}
-			this.onChange();
+			const partialUsage = data ? extractToolPartialUsage(data) : undefined;
+			if (partialUsage) {
+				const prev = this.liveToolUsage.get(slashKey);
+				const next = maxLedger(prev, partialUsage);
+				if (!ledgersEqual(prev, next)) {
+					this.liveToolUsage.set(slashKey, next);
+					changed = true;
+				}
+			}
+			if (changed) this.onChange();
 		});
 
 		const handleSlashEnd = (raw: unknown) => {
 			const data = asRecord(raw);
 			const id = data ? extractRunId(data) : undefined;
 			if (!id) return;
+			const slashKey = `slash:${id}`;
+			const clearedUsage = this.liveToolUsage.delete(slashKey);
 			const terminal: SubagentTaskState = data?.isError === true || data?.success === false ? "failed" : "completed";
-			if (this.finalizeTask(`slash:${id}`, terminal, undefined, Date.now())) {
+			const finalized = this.finalizeTask(slashKey, terminal, undefined, Date.now());
+			this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
+			if (finalized || clearedUsage) {
 				this.onChange();
 			}
 		};
@@ -677,14 +916,19 @@ export class SubagentTracker {
 			const data = asRecord(raw);
 			const id = data ? extractRunId(data) : undefined;
 			if (!id) return;
-			if (this.finalizeTask(`slash:${id}`, "stopped", undefined, Date.now())) {
+			const slashKey = `slash:${id}`;
+			const clearedUsage = this.liveToolUsage.delete(slashKey);
+			const finalized = this.finalizeTask(slashKey, "stopped", undefined, Date.now());
+			this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
+			if (finalized || clearedUsage) {
 				this.onChange();
 			}
 		});
 
-		// One-shot initial status & schedules query so already-running background work appears immediately on session reload
+		// One-shot initial status, schedules, and cost query so resumed sessions reflect async/scheduled subagent usage immediately
 		this.scheduleRpcSync(100);
 		this.requestRpcSchedules();
+		this.scheduleRpcCost(120);
 		if (this.cwd) {
 			this.readSchedulesFromDisk();
 			this.setupScheduleWatcher();
@@ -746,13 +990,26 @@ export class SubagentTracker {
 		const runId = asNonEmptyString(details.runId);
 		if (runId) this.toolToRunId.set(toolCallId, runId);
 
+		let changed = false;
+		const partialUsage = extractToolPartialUsage(details);
+		if (partialUsage) {
+			const prev = this.liveToolUsage.get(toolCallId);
+			const next = maxLedger(prev, partialUsage);
+			if (!ledgersEqual(prev, next)) {
+				this.liveToolUsage.set(toolCallId, next);
+				changed = true;
+			}
+		}
+
 		const progressList = Array.isArray(details.progress) ? details.progress : [];
-		if (progressList.length === 0) return;
+		if (progressList.length === 0) {
+			if (changed) this.onChange();
+			return;
+		}
 
 		const now = Date.now();
 		const isChain = details.mode === "chain";
 		const stepTotal = isChain && progressList.length > 1 ? progressList.length : undefined;
-		let changed = false;
 
 		for (let i = 0; i < progressList.length; i++) {
 			const p = asRecord(progressList[i]);
@@ -813,6 +1070,27 @@ export class SubagentTracker {
 	}
 
 	onToolEnd(toolCallId: string, toolName: string, result: unknown, isError: boolean): void {
+		const res = asRecord(result);
+		const details = asRecord(res?.details);
+
+		// Wait tools (`bg_wait` / `subagent_wait` / custom rename) settle async runs into `toolResult.usage`;
+		// drop those runIds from `liveAsyncUsage` immediately to prevent any handoff double-count.
+		if (Array.isArray(details?.completions) && details.completions.length > 0) {
+			let settledLive = false;
+			for (const compRaw of details.completions) {
+				const comp = asRecord(compRaw);
+				const compRunId = asNonEmptyString(comp?.runId);
+				if (compRunId && this.liveAsyncUsage.delete(compRunId)) {
+					settledLive = true;
+				}
+			}
+			this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
+			if (!SUBAGENT_TOOL_NAME_RE.test(toolName)) {
+				if (settledLive) this.onChange();
+				return;
+			}
+		}
+
 		if (!SUBAGENT_TOOL_NAME_RE.test(toolName)) return;
 
 		const scheduleAction = this.scheduleToolCallActions.get(toolCallId);
@@ -820,8 +1098,7 @@ export class SubagentTracker {
 			this.scheduleToolCallActions.delete(toolCallId);
 			let changed = false;
 			if (scheduleAction === "schedule.list") {
-				const res = asRecord(result);
-				const schedulesRec = asRecord(asRecord(res?.details)?.schedules);
+				const schedulesRec = asRecord(asRecord(details)?.schedules);
 				if (Array.isArray(schedulesRec?.records)) {
 					changed = this.ingestScheduleRecords(schedulesRec.records);
 				}
@@ -833,8 +1110,7 @@ export class SubagentTracker {
 			return;
 		}
 
-		const res = asRecord(result);
-		const details = asRecord(res?.details);
+		const clearedLiveUsage = this.liveToolUsage.delete(toolCallId);
 		const isAsyncLaunch =
 			this.asyncToolCallIds.has(toolCallId) ||
 			Boolean(asNonEmptyString(details?.asyncId)) ||
@@ -847,13 +1123,14 @@ export class SubagentTracker {
 		if (isAsyncLaunch) {
 			// Background job is now tracked via async events / RPC; drop tool placeholders only.
 			this.asyncToolCallIds.delete(toolCallId);
-			if (this.removeToolPlaceholders(toolCallId)) this.onChange();
+			const removedPlaceholders = this.removeToolPlaceholders(toolCallId);
+			if (removedPlaceholders || clearedLiveUsage) this.onChange();
 			return;
 		}
 
 		const now = Date.now();
 		const terminal: SubagentTaskState = isError ? "failed" : "completed";
-		let changed = false;
+		let changed = clearedLiveUsage;
 
 		for (const [key, item] of this.tasks) {
 			if (
@@ -864,6 +1141,7 @@ export class SubagentTracker {
 			}
 		}
 
+		this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
 		if (changed) this.onChange();
 	}
 
@@ -892,13 +1170,62 @@ export class SubagentTracker {
 		return removed;
 	}
 
-	/** Trigger an immediate refresh of schedules and background run status (used by `/statusline refresh`). */
+	/** Trigger an immediate refresh of schedules, background run status, and settled subagent cost (used by `/statusline refresh`). */
 	refresh(): void {
 		const changed = this.readSchedulesFromDisk();
 		if (!this.scheduleWatcher) this.setupScheduleWatcher();
 		this.scheduleRpcSync(0);
 		this.requestRpcSchedules();
+		this.scheduleRpcCost(0);
 		if (changed) this.onChange();
+	}
+
+	/** Event-driven RPC `method: "cost"` refresh (turn settlement, branch switch, newly persisted subagent-notify). */
+	refreshCost(delayMs = RPC_COST_DEBOUNCE_MS): void {
+		this.scheduleRpcCost(delayMs);
+	}
+
+	/** Return settled RPC cost plus live in-flight subagent usage for deduped session accounting. */
+	getCostSnapshot(nowMs = Date.now()): SubagentCostSnapshot {
+		const settledRunIds = this.rpcCost?.settledRunIds;
+		for (const [runId, entry] of this.liveAsyncUsage) {
+			if (settledRunIds?.has(runId)) {
+				this.liveAsyncUsage.delete(runId);
+				continue;
+			}
+			if (entry.completedAtMs !== undefined && nowMs - entry.completedAtMs >= LIVE_ASYNC_HANDOFF_MS) {
+				this.liveAsyncUsage.delete(runId);
+			}
+		}
+
+		const fgSum = emptyUsageLedger();
+		for (const ledger of this.liveToolUsage.values()) {
+			addLedger(fgSum, ledger);
+		}
+		const inFlightAsync: Array<{ runId: string; usage: SubagentUsageLedger }> = [];
+		for (const entry of this.liveAsyncUsage.values()) {
+			if (ledgerHasValue(entry.usage)) {
+				inFlightAsync.push({ runId: entry.runId, usage: { ...entry.usage } });
+			}
+		}
+
+		return {
+			...(this.rpcCost
+				? {
+						rpcSettled: {
+							input: this.rpcCost.input,
+							output: this.rpcCost.output,
+							cacheRead: this.rpcCost.cacheRead,
+							cacheWrite: this.rpcCost.cacheWrite,
+							cost: this.rpcCost.cost,
+							runs: this.rpcCost.runs,
+							settledRunIds: new Set(this.rpcCost.settledRunIds),
+						},
+					}
+				: {}),
+			...(ledgerHasValue(fgSum) ? { inFlightForeground: fgSum } : {}),
+			...(inFlightAsync.length > 0 ? { inFlightAsync } : {}),
+		};
 	}
 
 	reset(): void {
@@ -911,14 +1238,23 @@ export class SubagentTracker {
 		this.asyncToolCallIds.clear();
 		this.scheduleToolCallActions.clear();
 		this.schedules.clear();
+		this.liveToolUsage.clear();
+		this.liveAsyncUsage.clear();
+		this.rpcCost = undefined;
 		this.cwd = undefined;
 		if (this.rpcDebounceTimer) {
 			clearTimeout(this.rpcDebounceTimer);
 			this.rpcDebounceTimer = undefined;
 		}
+		if (this.rpcCostDebounceTimer) {
+			clearTimeout(this.rpcCostDebounceTimer);
+			this.rpcCostDebounceTimer = undefined;
+		}
 		this.rpcInFlight = false;
 		this.rpcResyncNeeded = false;
 		this.rpcSchedulesInFlight = false;
+		this.rpcCostInFlight = false;
+		this.rpcCostResyncNeeded = false;
 	}
 
 	detach(): void {
@@ -926,6 +1262,12 @@ export class SubagentTracker {
 			clearTimeout(this.rpcDebounceTimer);
 			this.rpcDebounceTimer = undefined;
 		}
+		if (this.rpcCostDebounceTimer) {
+			clearTimeout(this.rpcCostDebounceTimer);
+			this.rpcCostDebounceTimer = undefined;
+		}
+		this.rpcCostInFlight = false;
+		this.rpcCostResyncNeeded = false;
 		this.closeAllAsyncWatchers();
 		this.closeScheduleWatcher();
 		for (const unsub of this.unsubscribes) {
@@ -1095,8 +1437,38 @@ export class SubagentTracker {
 			return false;
 		}
 
+		const runState = normalizeTaskState(raw.state);
+		const runIsTerminal = !isActiveSubagentState(runState);
+		let changed = false;
+
+		const statusUsage = extractStatusUsage(raw);
+		if (statusUsage && !this.rpcCost?.settledRunIds.has(runId)) {
+			const prevEntry = this.liveAsyncUsage.get(runId);
+			const nextUsage = maxLedger(prevEntry?.usage, statusUsage);
+			const nextCompletedAt = runIsTerminal ? (prevEntry?.completedAtMs ?? nowMs) : prevEntry?.completedAtMs;
+			if (!ledgersEqual(prevEntry?.usage, nextUsage) || prevEntry?.completedAtMs !== nextCompletedAt) {
+				this.liveAsyncUsage.set(runId, {
+					runId,
+					usage: nextUsage,
+					...(nextCompletedAt !== undefined ? { completedAtMs: nextCompletedAt } : {}),
+				});
+				changed = true;
+			}
+		} else if (runIsTerminal) {
+			const prevEntry = this.liveAsyncUsage.get(runId);
+			if (prevEntry && prevEntry.completedAtMs === undefined) {
+				prevEntry.completedAtMs = nowMs;
+			}
+		}
+
 		const steps = Array.isArray(raw.steps) ? raw.steps : [];
-		if (steps.length === 0) return false;
+		if (steps.length === 0) {
+			if (runIsTerminal) {
+				this.unregisterAsyncDir(runId);
+				this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
+			}
+			return changed;
+		}
 
 		const isChain = raw.mode === "chain";
 		const stepTotal = isChain && steps.length > 1 ? steps.length : asFiniteNumber(raw.chainStepCount);
@@ -1111,7 +1483,6 @@ export class SubagentTracker {
 				: undefined);
 		const runWrapUp = raw.wrapUpRequested === true;
 		const runActivityLong = asNonEmptyString(raw.activityState) === "active_long_running";
-		let changed = false;
 
 		for (let i = 0; i < steps.length; i++) {
 			const step = asRecord(steps[i]);
@@ -1224,9 +1595,9 @@ export class SubagentTracker {
 			this.tasks.delete(runId);
 		}
 		// Close watcher once the run itself reaches a terminal state
-		const runState = normalizeTaskState(raw.state);
-		if (!isActiveSubagentState(runState)) {
+		if (runIsTerminal) {
 			this.unregisterAsyncDir(runId);
+			this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
 			if (scheduleOrigin) {
 				this.readSchedulesFromDisk();
 				this.requestRpcSchedules();
@@ -1495,6 +1866,125 @@ export class SubagentTracker {
 		}
 	}
 
+	/** Coalesced in-process RPC `cost` fetch (strictly event-driven; never called on a polling timer). */
+	private scheduleRpcCost(delayMs: number): void {
+		if (!this.events) return;
+		if (this.rpcCostInFlight) {
+			this.rpcCostResyncNeeded = true;
+			return;
+		}
+		if (this.rpcCostDebounceTimer) clearTimeout(this.rpcCostDebounceTimer);
+		if (delayMs <= 0) {
+			this.rpcCostDebounceTimer = undefined;
+			this.requestRpcCost();
+			return;
+		}
+		this.rpcCostDebounceTimer = setTimeout(() => {
+			this.rpcCostDebounceTimer = undefined;
+			this.requestRpcCost();
+		}, delayMs);
+		this.rpcCostDebounceTimer.unref?.();
+	}
+
+	private requestRpcCost(): void {
+		const events = this.events;
+		if (!events || this.rpcCostInFlight) return;
+		this.rpcCostInFlight = true;
+
+		const requestId = `sl-cost-${randomUUID()}`;
+		const replyChannel = `${RPC_REPLY_PREFIX}${requestId}`;
+		let settled = false;
+		let unsub: (() => void) | undefined;
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			if (timeout) clearTimeout(timeout);
+			try {
+				unsub?.();
+			} catch {
+				// ignore
+			}
+			this.rpcCostInFlight = false;
+			if (this.rpcCostResyncNeeded && this.events) {
+				this.rpcCostResyncNeeded = false;
+				this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
+			}
+		};
+
+		const maybeUnsub = events.on(replyChannel, (raw) => {
+			const reply = asRecord(raw);
+			if (reply?.success === true) {
+				const data = asRecord(reply.data);
+				if (data && this.ingestRpcCost(data)) {
+					this.onChange();
+				}
+			}
+			finish();
+		});
+		if (typeof maybeUnsub === "function") unsub = maybeUnsub;
+
+		timeout = setTimeout(finish, RPC_TIMEOUT_MS);
+		timeout.unref?.();
+
+		try {
+			events.emit(RPC_REQUEST_EVENT, {
+				version: 1,
+				requestId,
+				method: "cost",
+				params: {},
+				source: { extension: "statusline" },
+			});
+		} catch {
+			finish();
+		}
+	}
+
+	private ingestRpcCost(data: Record<string, unknown>): boolean {
+		const childTotal = parseUsageFields(data.childTotal);
+		const children = Array.isArray(data.children) ? data.children : [];
+		const settledRunIds = new Set<string>();
+		for (const childRaw of children) {
+			const child = asRecord(childRaw);
+			const runId = asNonEmptyString(child?.runId);
+			if (runId) settledRunIds.add(runId);
+		}
+
+		let prunedLive = false;
+		for (const runId of settledRunIds) {
+			if (this.liveAsyncUsage.delete(runId)) prunedLive = true;
+		}
+
+		const next: (SubagentUsageLedger & { settledRunIds: Set<string> }) | undefined = childTotal
+			? {
+					...childTotal,
+					runs: children.length > 0 ? children.length : 1,
+					settledRunIds,
+				}
+			: settledRunIds.size > 0
+				? { ...emptyUsageLedger(), runs: children.length, settledRunIds }
+				: undefined;
+
+		const prev = this.rpcCost;
+		const sameLedger = ledgersEqual(prev, next);
+		let sameRunIds = (prev?.settledRunIds.size ?? 0) === (next?.settledRunIds.size ?? 0);
+		if (sameRunIds && prev && next) {
+			for (const id of next.settledRunIds) {
+				if (!prev.settledRunIds.has(id)) {
+					sameRunIds = false;
+					break;
+				}
+			}
+		}
+
+		if (sameLedger && sameRunIds) {
+			return prunedLive;
+		}
+		this.rpcCost = next;
+		return true;
+	}
+
 	/** Coalesced in-process RPC `status` fetch (no polling timer; follows pi-subagents host guidance). */
 	private scheduleRpcSync(delayMs: number): void {
 		if (!this.events) return;
@@ -1723,7 +2213,14 @@ export class SubagentTracker {
 					}
 				}
 				if (this.finalizeTask(key, "completed", undefined, nowMs)) {
-					if (item.runId) this.unregisterAsyncDir(item.runId);
+					if (item.runId) {
+						this.unregisterAsyncDir(item.runId);
+						const liveEntry = this.liveAsyncUsage.get(item.runId);
+						if (liveEntry && liveEntry.completedAtMs === undefined) {
+							liveEntry.completedAtMs = nowMs;
+						}
+						this.scheduleRpcCost(RPC_COST_DEBOUNCE_MS);
+					}
 					changed = true;
 				}
 			}

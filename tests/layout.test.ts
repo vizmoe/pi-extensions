@@ -124,6 +124,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		totalTokens: 1_402_400,
 		cost: 3.42,
 		subagentRuns: 2,
+		subagentTokens: 142_000,
 		subagentCost: 0.14,
 		userRounds: 4,
 	},
@@ -254,7 +255,7 @@ describe("responsive multi-line statusline layout", () => {
 			lastRound: undefined,
 			ttft: undefined,
 			outputRate: undefined,
-			sessionTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, subagentRuns: 0, subagentCost: 0 },
+			sessionTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, subagentRuns: 0, subagentTokens: 0, subagentCost: 0 },
 			subagents: { activeCount: 0, attentionCount: 0, items: [] },
 		};
 		assert.equal(renderStatusline(DARK_THEME, freshIdle, DEFAULT_CONFIG, 160).length, 2);
@@ -495,7 +496,7 @@ describe("responsive multi-line statusline layout", () => {
 			model: { ...RICH_SNAPSHOT.model!, id: "group/auto-deepseek-flash" },
 			lastRound: undefined,
 			outputRate: undefined,
-			sessionTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, subagentRuns: 0, subagentCost: 0 },
+			sessionTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, subagentRuns: 0, subagentTokens: 0, subagentCost: 0 },
 			quota: {
 				source: "magpie",
 				providerId: "opencode-go",

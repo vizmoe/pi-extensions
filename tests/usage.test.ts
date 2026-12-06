@@ -3,11 +3,13 @@ import { describe, it } from "node:test";
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
+	applySubagentCostOverlay,
 	computeLastRoundUsage,
 	computeLatestOutputRate,
 	computeSessionUsage,
 	UsageTracker,
 } from "../extensions/statusline/usage.ts";
+import type { SubagentCostSnapshot } from "../extensions/statusline/types.ts";
 
 function makeUsage(input: number, output: number, cacheRead: number, cacheWrite: number, totalCost: number) {
 	return {
@@ -484,5 +486,222 @@ describe("usage accounting & tokens_per_second", () => {
 		tracker.onMessageEnd(nonStreamMsg, 6_850);
 		assert.equal(tracker.read(fakeSm).ttft?.ttftMs, 850);
 		assert.equal(tracker.read(fakeSm).ttft?.stallCount, 0);
+	});
+
+	it("parses persisted pi-subagents slash-result entries without RPC and attributes pi-subagents toolResult usage", () => {
+		const entries: SessionEntry[] = [
+			userEntry("u1"),
+			assistantEntry("a1", { input: 2_000, output: 400, cacheRead: 1_000, cost: 0.2 }),
+			// Foreground pi-subagents toolResult with 2 parallel children
+			{
+				type: "message",
+				id: "tr-fg",
+				parentId: "a1",
+				timestamp: "2026-12-05T18:00:05Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "tc-sub-1",
+					toolName: "subagent",
+					content: [{ type: "text", text: "done" }],
+					isError: false,
+					timestamp: 1796493605000,
+					usage: makeUsage(3_000, 600, 4_000, 100, 0.15),
+					details: {
+						mode: "parallel",
+						results: [
+							{ agent: "scout", usage: { input: 1_000, output: 200, cacheRead: 2_000, cacheWrite: 0, cost: 0.05 } },
+							{ agent: "worker", usage: { input: 2_000, output: 400, cacheRead: 2_000, cacheWrite: 100, cost: 0.1 } },
+						],
+					},
+				},
+			} as unknown as SessionEntry,
+			// Persisted /run or /parallel slash command custom_message (`subagent-slash-result`)
+			{
+				type: "custom_message",
+				id: "cm-slash-1",
+				parentId: "tr-fg",
+				timestamp: "2026-12-05T18:00:10Z",
+				customType: "subagent-slash-result",
+				content: "done",
+				display: true,
+				details: {
+					requestId: "req-1",
+					result: {
+						content: [{ type: "text", text: "done" }],
+						details: {
+							mode: "single",
+							results: [
+								{
+									agent: "reviewer",
+									usage: { input: 1_500, output: 300, cacheRead: 500, cacheWrite: 0, cost: 0.08, turns: 2 },
+								},
+							],
+						},
+					},
+				},
+			} as unknown as SessionEntry,
+		];
+
+		const totals = computeSessionUsage(entries);
+		assert.equal(totals.input, 6_500);
+		assert.equal(totals.output, 1_300);
+		assert.equal(totals.cacheRead, 5_500);
+		assert.equal(totals.cacheWrite, 100);
+		assert.equal(totals.totalTokens, 13_400);
+		assert.ok(Math.abs(totals.cost - 0.43) < 1e-9);
+		assert.equal(totals.subagentRuns, 3);
+		assert.equal(totals.subagentTokens, 7_700 + 2_300);
+		assert.ok(Math.abs(totals.subagentCost - 0.23) < 1e-9);
+	});
+
+	it("overlays RPC settled cost deltas and live in-flight usage with zero double-counting across branches", () => {
+		// Branch A (older non-active branch) had a foreground subagent costing $1.00
+		const branchAForeground = {
+			type: "message",
+			id: "tr-branch-a",
+			parentId: "u1",
+			timestamp: "2026-12-05T18:00:02Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-a",
+				toolName: "subagent",
+				content: [{ type: "text", text: "branch a" }],
+				isError: false,
+				timestamp: 1796493602000,
+				usage: makeUsage(10_000, 2_000, 0, 0, 1.0),
+				details: {
+					mode: "single",
+					results: [{ agent: "worker", usage: { input: 10_000, output: 2_000, cacheRead: 0, cacheWrite: 0, cost: 1.0 } }],
+				},
+			},
+		} as unknown as SessionEntry;
+
+		// Active Branch B has: parent ($0.20), native Pi usage entry ($0.05), foreground ($0.30),
+		// bg_wait completion for run-waited ($0.12), and an async-notify entry (no usage on entry; $0.50 via RPC).
+		const u1 = userEntry("u1");
+		const a1 = assistantEntry("a1", { input: 2_000, output: 500, cost: 0.2 });
+		const nativeUsage = {
+			type: "usage",
+			id: "us-native",
+			parentId: "a1",
+			timestamp: "2026-12-05T18:00:03Z",
+			kind: "subagent",
+			provider: "magpie",
+			model: "codex/gpt-6.2-astra",
+			usage: makeUsage(500, 100, 0, 0, 0.05),
+		} as SessionEntry;
+		const branchBForeground = {
+			type: "message",
+			id: "tr-branch-b",
+			parentId: "us-native",
+			timestamp: "2026-12-05T18:00:05Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-b",
+				toolName: "subagent",
+				content: [{ type: "text", text: "branch b" }],
+				isError: false,
+				timestamp: 1796493605000,
+				usage: makeUsage(3_000, 600, 0, 0, 0.3),
+				details: {
+					mode: "single",
+					results: [{ agent: "scout", runId: "run-fg-b", usage: { input: 3_000, output: 600, cacheRead: 0, cacheWrite: 0, cost: 0.3 } }],
+				},
+			},
+		} as unknown as SessionEntry;
+		const bgWaitEntry = {
+			type: "message",
+			id: "tr-wait",
+			parentId: "tr-branch-b",
+			timestamp: "2026-12-05T18:00:07Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-wait",
+				toolName: "bg_wait",
+				content: [{ type: "text", text: "waited" }],
+				isError: false,
+				timestamp: 1796493607000,
+				usage: makeUsage(1_200, 300, 0, 0, 0.12),
+				details: {
+					mode: "management",
+					results: [],
+					completions: [
+						{
+							runId: "run-waited",
+							results: [{ agent: "tester", usage: { input: 1_200, output: 300, cacheRead: 0, cacheWrite: 0, cost: 0.12 } }],
+						},
+					],
+				},
+			},
+		} as unknown as SessionEntry;
+
+		const allEntries: SessionEntry[] = [u1, branchAForeground, a1, nativeUsage, branchBForeground, bgWaitEntry];
+		const activeBranch: SessionEntry[] = [u1, a1, nativeUsage, branchBForeground, bgWaitEntry];
+
+		// RPC cost for activeBranch reports: branchBForeground ($0.30) + bgWaitEntry ($0.12) + async-notify run-async-1 ($0.50)
+		// Notice nativeUsage ($0.05) and branchAForeground ($1.00) are NOT in RPC cost (matching real collectSubagentCost!).
+		// Meanwhile inFlightAsync contains:
+		//   - run-async-1 (already in rpcSettled.settledRunIds -> MUST BE SKIPPED)
+		//   - run-waited (already in bg_wait completions on branch -> MUST BE SKIPPED even though absent from rpcSettled.settledRunIds!)
+		//   - run-live-2 (genuinely still running -> MUST BE INCLUDED!)
+		const subagentCost: SubagentCostSnapshot = {
+			rpcSettled: {
+				input: 3_000 + 1_200 + 5_000,
+				output: 600 + 300 + 1_000,
+				cacheRead: 2_000,
+				cacheWrite: 0,
+				cost: 0.3 + 0.12 + 0.5,
+				runs: 3,
+				settledRunIds: new Set(["run-fg-b", "run-async-1"]),
+			},
+			inFlightForeground: {
+				input: 400,
+				output: 100,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: 0.02,
+				runs: 1,
+			},
+			inFlightAsync: [
+				{ runId: "run-async-1", usage: { input: 5_000, output: 1_000, cacheRead: 0, cacheWrite: 0, cost: 0.5, runs: 1 } },
+				{ runId: "run-waited", usage: { input: 1_200, output: 300, cacheRead: 0, cacheWrite: 0, cost: 0.12, runs: 1 } },
+				{ runId: "run-live-2", usage: { input: 800, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0.04, runs: 1 } },
+			],
+		};
+
+		const base = computeSessionUsage(allEntries);
+		const overlaid = applySubagentCostOverlay(base, activeBranch, subagentCost);
+
+		// Expected total cost:
+		// parent (0.20) + branchA fg (1.00) + native (0.05) + branchB fg (0.30) + bg_wait (0.12)
+		// + rpcDelta async-1 (0.50) + live fg (0.02) + live async-2 (0.04) = 2.23
+		assert.ok(Math.abs(overlaid.cost - 2.23) < 1e-9, `Expected cost 2.23, got ${overlaid.cost}`);
+		// Expected subagent cost: 2.23 - 0.20 (parent) = 2.03
+		assert.ok(Math.abs(overlaid.subagentCost - 2.03) < 1e-9, `Expected subagentCost 2.03, got ${overlaid.subagentCost}`);
+		// Expected subagent runs: branchA(1) + native(1) + branchB(1) + bg_wait(1) + rpcDelta(1) + liveFg(1) + liveAsync2(1) = 7
+		assert.equal(overlaid.subagentRuns, 7);
+		// Expected input: 2000(parent) + 10000(A) + 500(native) + 3000(B) + 1200(wait) + 5000(async1) + 400(fg) + 800(live2) = 22900
+		assert.equal(overlaid.input, 22_900);
+		assert.equal(overlaid.cacheRead, 2_000);
+		assert.equal(overlaid.totalTokens, overlaid.input + overlaid.output + overlaid.cacheRead + overlaid.cacheWrite);
+
+		// Verify UsageTracker.read invalidates its cache immediately when live subagentCost increases
+		const tracker = new UsageTracker();
+		const fakeSm = {
+			getEntries: () => allEntries,
+			getBranch: () => activeBranch,
+			getSessionId: () => "sess-sub-cache",
+			getLeafId: () => "tr-wait",
+		} as unknown as Parameters<UsageTracker["read"]>[0];
+
+		const r1 = tracker.read(fakeSm, subagentCost);
+		assert.ok(Math.abs(r1.sessionTotal.cost - 2.23) < 1e-9);
+
+		const updatedCost: SubagentCostSnapshot = {
+			...subagentCost,
+			inFlightForeground: { input: 900, output: 250, cacheRead: 0, cacheWrite: 0, cost: 0.07, runs: 1 },
+		};
+		const r2 = tracker.read(fakeSm, updatedCost);
+		assert.ok(Math.abs(r2.sessionTotal.cost - 2.28) < 1e-9, "Cache must invalidate on live subagent cost updates");
 	});
 });

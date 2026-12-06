@@ -7,6 +7,8 @@ import type {
 	RoundOutcome,
 	RoundUsageSnapshot,
 	SessionUsageSnapshot,
+	SubagentCostSnapshot,
+	SubagentUsageLedger,
 	TtftSnapshot,
 } from "./types.ts";
 
@@ -17,9 +19,135 @@ const STALL_THRESHOLD_MS = 1_000;
 const STREAM_CONTEXT_THROTTLE_MS = 400;
 const MAX_SANE_ROUND_WALL_MS = 12 * 3_600_000;
 const COMPLETED_STOP_REASONS = new Set<string>(["stop", "toolUse", "length"]);
+const PI_SUBAGENT_TOOL_NAMES = new Set<string>(["subagent", "bg_wait", "subagent_wait"]);
+const SLASH_RESULT_CUSTOM_TYPE = "subagent-slash-result";
+const COST_EPSILON = 1e-12;
 
 function finiteNonNeg(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+interface RawUsageTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+}
+
+function extractRawUsage(raw: unknown): RawUsageTotals | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	const costRec = asRecord(rec.cost);
+	const cost = costRec ? finiteNonNeg(costRec.total) : finiteNonNeg(rec.cost);
+	const input = finiteNonNeg(rec.input);
+	const output = finiteNonNeg(rec.output);
+	const cacheRead = finiteNonNeg(rec.cacheRead);
+	const cacheWrite = finiteNonNeg(rec.cacheWrite);
+	if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && cost === 0) return undefined;
+	return { input, output, cacheRead, cacheWrite, cost };
+}
+
+function isPiSubagentToolResult(msg: { role: string; toolName?: unknown; details?: unknown }): boolean {
+	if (msg.role !== "toolResult") return false;
+	const toolName = asNonEmptyString(msg.toolName);
+	if (toolName && PI_SUBAGENT_TOOL_NAMES.has(toolName)) return true;
+	const details = asRecord(msg.details);
+	return Boolean(
+		details &&
+			typeof details.mode === "string" &&
+			(Array.isArray(details.results) || Array.isArray(details.completions)),
+	);
+}
+
+function inspectSubagentDetails(details: Record<string, unknown> | undefined): {
+	runs: number;
+	settledRunIds: string[];
+	usage: RawUsageTotals;
+} {
+	const usage: RawUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+	const settledRunIds: string[] = [];
+	let runs = 0;
+	if (!details) return { runs, settledRunIds, usage };
+
+	const addResult = (raw: unknown) => {
+		const r = asRecord(raw);
+		if (!r) return;
+		const runId = asNonEmptyString(r.runId);
+		if (runId) settledRunIds.push(runId);
+		const u = extractRawUsage(r.usage);
+		if (u) {
+			usage.input += u.input;
+			usage.output += u.output;
+			usage.cacheRead += u.cacheRead;
+			usage.cacheWrite += u.cacheWrite;
+			usage.cost += u.cost;
+			runs += 1;
+		}
+	};
+
+	if (Array.isArray(details.results)) {
+		for (const item of details.results) addResult(item);
+	}
+	if (Array.isArray(details.completions)) {
+		for (const compRaw of details.completions) {
+			const comp = asRecord(compRaw);
+			if (!comp) continue;
+			const compRunId = asNonEmptyString(comp.runId);
+			if (compRunId) settledRunIds.push(compRunId);
+			if (Array.isArray(comp.results)) {
+				for (const item of comp.results) addResult(item);
+			}
+		}
+	}
+	return { runs, settledRunIds, usage };
+}
+
+function extractSlashSubagentUsage(
+	entry: SessionEntry,
+): (SubagentUsageLedger & { settledRunIds: string[] }) | undefined {
+	if (entry.type !== "custom_message") return undefined;
+	const rec = entry as unknown as Record<string, unknown>;
+	if (rec.customType !== SLASH_RESULT_CUSTOM_TYPE) return undefined;
+	const outer = asRecord(rec.details);
+	const inner = asRecord(asRecord(outer?.result)?.details) ?? outer;
+	const inspected = inspectSubagentDetails(inner);
+	if (inspected.runs <= 0) return undefined;
+	return {
+		...inspected.usage,
+		runs: inspected.runs,
+		settledRunIds: inspected.settledRunIds,
+	};
+}
+
+function subagentCostSignature(subagentCost: SubagentCostSnapshot | undefined): string {
+	if (!subagentCost) return "";
+	const parts: string[] = [];
+	if (subagentCost.rpcSettled) {
+		const r = subagentCost.rpcSettled;
+		parts.push(`r:${r.input}:${r.output}:${r.cacheRead}:${r.cacheWrite}:${r.cost.toFixed(6)}:${r.runs}:${r.settledRunIds.size}`);
+	}
+	if (subagentCost.inFlightForeground) {
+		const f = subagentCost.inFlightForeground;
+		parts.push(`f:${f.input}:${f.output}:${f.cacheRead}:${f.cacheWrite}:${f.cost.toFixed(6)}:${f.runs}`);
+	}
+	if (subagentCost.inFlightAsync && subagentCost.inFlightAsync.length > 0) {
+		for (const a of subagentCost.inFlightAsync) {
+			const u = a.usage;
+			parts.push(`a:${a.runId}:${u.input}:${u.output}:${u.cacheRead}:${u.cacheWrite}:${u.cost.toFixed(6)}:${u.runs}`);
+		}
+	}
+	return parts.join(";");
 }
 
 function parseEntryTimestampMs(entry: SessionEntry): number | undefined {
@@ -48,7 +176,8 @@ function addUsage(
 
 /**
  * Compute cumulative usage across ALL entries in the session (matching Pi 1.8.0's built-in footer:
- * assistant messages, toolResult usage, UsageEntry records, compaction & branch_summary usage).
+ * assistant messages, toolResult usage, UsageEntry records, compaction & branch_summary usage),
+ * plus persisted `pi-subagents` slash-command results (`custom_message` / `subagent-slash-result`).
  */
 export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUsageSnapshot {
 	const totals: SessionUsageSnapshot = {
@@ -59,6 +188,7 @@ export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUs
 		totalTokens: 0,
 		cost: 0,
 		subagentRuns: 0,
+		subagentTokens: 0,
 		subagentCost: 0,
 	};
 
@@ -66,14 +196,39 @@ export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUs
 		if (entry.type === "usage") {
 			addUsage(totals, entry.usage);
 			if (entry.kind === "subagent") {
+				const u = extractRawUsage(entry.usage);
 				totals.subagentRuns += 1;
-				totals.subagentCost += finiteNonNeg(entry.usage?.cost?.total);
+				if (u) {
+					totals.subagentTokens += u.input + u.output + u.cacheRead + u.cacheWrite;
+					totals.subagentCost += u.cost;
+				}
 			}
 		} else if (entry.type === "message") {
 			if (entry.message.role === "assistant") {
 				addUsage(totals, entry.message.usage);
 			} else if (entry.message.role === "toolResult" && entry.message.usage) {
 				addUsage(totals, entry.message.usage);
+				if (isPiSubagentToolResult(entry.message)) {
+					const u = extractRawUsage(entry.message.usage);
+					if (u) {
+						const inspected = inspectSubagentDetails(asRecord(entry.message.details));
+						totals.subagentRuns += inspected.runs > 0 ? inspected.runs : 1;
+						totals.subagentTokens += u.input + u.output + u.cacheRead + u.cacheWrite;
+						totals.subagentCost += u.cost;
+					}
+				}
+			}
+		} else if (entry.type === "custom_message") {
+			const slash = extractSlashSubagentUsage(entry);
+			if (slash) {
+				totals.input += slash.input;
+				totals.output += slash.output;
+				totals.cacheRead += slash.cacheRead;
+				totals.cacheWrite += slash.cacheWrite;
+				totals.cost += slash.cost;
+				totals.subagentRuns += slash.runs;
+				totals.subagentTokens += slash.input + slash.output + slash.cacheRead + slash.cacheWrite;
+				totals.subagentCost += slash.cost;
 			}
 		} else if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage) {
 			addUsage(totals, entry.usage);
@@ -82,6 +237,110 @@ export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUs
 
 	totals.totalTokens = totals.input + totals.output + totals.cacheRead + totals.cacheWrite;
 	return totals;
+}
+
+/**
+ * Sum ONLY `pi-subagents` persisted usage on the active branch (matching what `collectSubagentCost`
+ * walks on `sessionManager.getBranch()`), excluding native Pi `type === "usage"` entries.
+ */
+function computeBranchPiSubagentPersisted(branchEntries: readonly SessionEntry[]): {
+	ledger: SubagentUsageLedger;
+	settledRunIds: Set<string>;
+} {
+	const ledger: SubagentUsageLedger = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, runs: 0 };
+	const settledRunIds = new Set<string>();
+
+	for (const entry of branchEntries) {
+		if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+			if (!isPiSubagentToolResult(entry.message)) continue;
+			const u = extractRawUsage(entry.message.usage);
+			if (!u) continue;
+			const inspected = inspectSubagentDetails(asRecord(entry.message.details));
+			ledger.input += u.input;
+			ledger.output += u.output;
+			ledger.cacheRead += u.cacheRead;
+			ledger.cacheWrite += u.cacheWrite;
+			ledger.cost += u.cost;
+			ledger.runs += inspected.runs > 0 ? inspected.runs : 1;
+			for (const id of inspected.settledRunIds) settledRunIds.add(id);
+		} else if (entry.type === "custom_message") {
+			const slash = extractSlashSubagentUsage(entry);
+			if (!slash) continue;
+			ledger.input += slash.input;
+			ledger.output += slash.output;
+			ledger.cacheRead += slash.cacheRead;
+			ledger.cacheWrite += slash.cacheWrite;
+			ledger.cost += slash.cost;
+			ledger.runs += slash.runs;
+			for (const id of slash.settledRunIds) settledRunIds.add(id);
+		}
+	}
+
+	return { ledger, settledRunIds };
+}
+
+/**
+ * Overlay authoritative RPC `cost` deltas (async-notify / scheduled / workflow / RPC-spawn children)
+ * and live in-flight subagent usage onto `computeSessionUsage(entries)` with zero double-counting.
+ */
+export function applySubagentCostOverlay(
+	base: SessionUsageSnapshot,
+	branchEntries: readonly SessionEntry[],
+	subagentCost: SubagentCostSnapshot | undefined,
+): SessionUsageSnapshot {
+	if (!subagentCost) return base;
+	const { ledger: branchPersisted, settledRunIds: branchSettledRunIds } =
+		computeBranchPiSubagentPersisted(branchEntries);
+
+	const out: SessionUsageSnapshot = { ...base };
+	const addDelta = (
+		input: number,
+		output: number,
+		cacheRead: number,
+		cacheWrite: number,
+		cost: number,
+		runs: number,
+	) => {
+		const tokens = input + output + cacheRead + cacheWrite;
+		if (tokens <= 0 && cost <= 0 && runs <= 0) return;
+		out.input += input;
+		out.output += output;
+		out.cacheRead += cacheRead;
+		out.cacheWrite += cacheWrite;
+		out.cost += cost;
+		out.subagentTokens += tokens;
+		out.subagentCost += cost;
+		out.subagentRuns += runs;
+	};
+
+	if (subagentCost.rpcSettled) {
+		const rpc = subagentCost.rpcSettled;
+		const dInput = Math.max(0, rpc.input - branchPersisted.input);
+		const dOutput = Math.max(0, rpc.output - branchPersisted.output);
+		const dCacheRead = Math.max(0, rpc.cacheRead - branchPersisted.cacheRead);
+		const dCacheWrite = Math.max(0, rpc.cacheWrite - branchPersisted.cacheWrite);
+		const rawCostDelta = rpc.cost - branchPersisted.cost;
+		const dCost = rawCostDelta > COST_EPSILON ? rawCostDelta : 0;
+		const dRuns = Math.max(0, rpc.runs - branchPersisted.runs);
+		addDelta(dInput, dOutput, dCacheRead, dCacheWrite, dCost, dRuns);
+	}
+
+	if (subagentCost.inFlightForeground) {
+		const fg = subagentCost.inFlightForeground;
+		addDelta(fg.input, fg.output, fg.cacheRead, fg.cacheWrite, fg.cost, fg.runs);
+	}
+
+	if (subagentCost.inFlightAsync && subagentCost.inFlightAsync.length > 0) {
+		const rpcRunIds = subagentCost.rpcSettled?.settledRunIds;
+		for (const item of subagentCost.inFlightAsync) {
+			if (rpcRunIds?.has(item.runId) || branchSettledRunIds.has(item.runId)) continue;
+			const u = item.usage;
+			addDelta(u.input, u.output, u.cacheRead, u.cacheWrite, u.cost, u.runs);
+		}
+	}
+
+	out.totalTokens = out.input + out.output + out.cacheRead + out.cacheWrite;
+	return out;
 }
 
 interface RoundAccumulator extends RoundUsageSnapshot {
@@ -841,7 +1100,10 @@ export class UsageTracker {
 		return true;
 	}
 
-	read(sessionManager: SessionReader): {
+	read(
+		sessionManager: SessionReader,
+		subagentCost?: SubagentCostSnapshot,
+	): {
 		sessionTotal: SessionUsageSnapshot;
 		lastRound: RoundUsageSnapshot | undefined;
 		outputRate: OutputRateSnapshot | undefined;
@@ -860,7 +1122,8 @@ export class UsageTracker {
 			? `${this.liveTtft.ttftMs}:${this.liveTtft.stallCount}:${this.liveTtft.stallDurationMs}`
 			: "";
 		const streamCtxSig = this.liveStreamContextTokens ?? 0;
-		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveSig}|${ttftSig}|${streamCtxSig}`;
+		const subCostSig = subagentCostSignature(subagentCost);
+		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveSig}|${ttftSig}|${streamCtxSig}|${subCostSig}`;
 
 		if (this.cachedResult && this.cachedKey === key && this.activeRun === undefined) {
 			return this.cachedResult;
@@ -898,8 +1161,9 @@ export class UsageTracker {
 			}
 		}
 
+		const baseSessionTotal = computeSessionUsage(entries);
 		const sessionTotal: SessionUsageSnapshot = {
-			...computeSessionUsage(entries),
+			...applySubagentCostOverlay(baseSessionTotal, branch, subagentCost),
 			userRounds,
 		};
 

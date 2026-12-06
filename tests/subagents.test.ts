@@ -614,4 +614,173 @@ describe("SubagentTracker", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("tracks live foreground, slash, and async status.json usage and hands off cleanly to RPC method 'cost'", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-cost-"));
+		try {
+			const { bus, emit } = createFakeBus();
+			let costRequests = 0;
+			let costReplyPayload: Record<string, unknown> = {
+				version: 1,
+				children: [],
+				childTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+			};
+			bus.on("subagents:rpc:v1:request", (raw) => {
+				const req = raw as { requestId: string; method: string };
+				if (req.method === "cost") {
+					costRequests += 1;
+					emit(`subagents:rpc:v1:reply:${req.requestId}`, {
+						success: true,
+						data: costReplyPayload,
+					});
+				}
+			});
+
+			let changes = 0;
+			const tracker = new SubagentTracker(() => {
+				changes += 1;
+			}, () => 30_000);
+			tracker.attach(bus);
+
+			// 1. Live foreground update: merges results[] and progress[] per index via max (zero double-count), skips detached
+			tracker.onToolStart("tc-cost-1", "subagent", {
+				tasks: [
+					{ agent: "scout", task: "Check A" },
+					{ agent: "worker", task: "Check B" },
+				],
+			});
+			tracker.onToolUpdate("tc-cost-1", "subagent", {}, {
+				details: {
+					mode: "parallel",
+					progress: [
+						{ index: 0, agent: "scout", status: "running", inputTokens: 1_200, outputTokens: 300, cacheRead: 400 },
+						{ index: 1, agent: "worker", status: "detached", inputTokens: 9_999, outputTokens: 999 },
+					],
+					results: [
+						{ index: 0, agent: "scout", usage: { input: 1_200, output: 300, cacheRead: 400, cacheWrite: 50, cost: 0.06 } },
+						{ index: 1, agent: "worker", usage: { input: 9_999, output: 999, cacheRead: 0, cacheWrite: 0, cost: 0.99 } },
+					],
+				},
+			});
+
+			const fgSnap = tracker.getCostSnapshot();
+			assert.equal(fgSnap.inFlightForeground?.input, 1_200);
+			assert.equal(fgSnap.inFlightForeground?.output, 300);
+			assert.equal(fgSnap.inFlightForeground?.cacheRead, 400);
+			assert.equal(fgSnap.inFlightForeground?.cacheWrite, 50);
+			assert.ok(Math.abs((fgSnap.inFlightForeground?.cost ?? 0) - 0.06) < 1e-9);
+			assert.equal(fgSnap.inFlightForeground?.runs, 1, "Detached child must not be counted in foreground live usage");
+
+			// Ending foreground tool immediately clears inFlightForeground (handed off to persisted toolResult.usage)
+			tracker.onToolEnd("tc-cost-1", "subagent", { details: { mode: "parallel", results: [] } }, false);
+			assert.equal(tracker.getCostSnapshot().inFlightForeground, undefined);
+
+			// 2. Live slash update & cleanup
+			emit("subagent:slash:started", { requestId: "sl-1", agent: "reviewer", task: "Review diff" });
+			emit("subagent:slash:update", {
+				requestId: "sl-1",
+				progress: [{ index: 0, agent: "reviewer", status: "running", inputTokens: 600, outputTokens: 150 }],
+			});
+			assert.equal(tracker.getCostSnapshot().inFlightForeground?.input, 600);
+			emit("subagent:slash:response", { requestId: "sl-1", success: true });
+			assert.equal(tracker.getCostSnapshot().inFlightForeground, undefined);
+
+			// 3. Live async usage from status.json (totalTokens + usageBudget costUsd)
+			writeFileSync(
+				join(dir, "status.json"),
+				JSON.stringify({
+					runId: "run-async-cost",
+					mode: "single",
+					state: "running",
+					startedAt: Date.now() - 2_000,
+					totalTokens: { input: 4_000, output: 800, total: 4_800 },
+					usageBudget: { costUsd: { used: 0.18, soft: 1, hard: 2, outcome: "within-budget" } },
+					steps: [
+						{
+							childId: "child-cost",
+							agent: "researcher",
+							status: "running",
+							tokens: { input: 4_000, output: 800, total: 4_800 },
+						},
+					],
+				}),
+			);
+			emit("subagent:async-started", { id: "run-async-cost", asyncDir: dir, agent: "researcher" });
+
+			const liveAsyncSnap = tracker.getCostSnapshot();
+			assert.equal(liveAsyncSnap.inFlightAsync?.length, 1);
+			assert.equal(liveAsyncSnap.inFlightAsync?.[0]?.runId, "run-async-cost");
+			assert.equal(liveAsyncSnap.inFlightAsync?.[0]?.usage.input, 4_000);
+			assert.equal(liveAsyncSnap.inFlightAsync?.[0]?.usage.output, 800);
+			assert.ok(Math.abs((liveAsyncSnap.inFlightAsync?.[0]?.usage.cost ?? 0) - 0.18) < 1e-9);
+
+			// 4. Async completion triggers RPC cost sync -> settledRunIds prunes liveAsyncUsage cleanly!
+			costReplyPayload = {
+				version: 1,
+				children: [
+					{
+						label: "Child 1 (researcher)",
+						agent: "researcher",
+						runId: "run-async-cost",
+						usage: { input: 4_500, output: 1_000, cacheRead: 2_000, cacheWrite: 0, cost: 0.24, turns: 3 },
+					},
+				],
+				childTotal: { input: 4_500, output: 1_000, cacheRead: 2_000, cacheWrite: 0, cost: 0.24, turns: 3 },
+			};
+			const prevCostRequests = costRequests;
+			emit("subagent:async-complete", { id: "run-async-cost", success: true });
+
+			// Immediately after complete (before 120ms debounced RPC cost reply), live usage stays bridged (no flicker!)
+			assert.equal(tracker.getCostSnapshot().inFlightAsync?.length, 1);
+
+			// Wait for debounced RPC cost reply
+			for (let i = 0; i < 15; i++) {
+				await new Promise((r) => setTimeout(r, 30));
+				if (costRequests > prevCostRequests) break;
+			}
+			assert.ok(costRequests > prevCostRequests, "Completion must trigger event-driven RPC method 'cost'");
+
+			const settledSnap = tracker.getCostSnapshot();
+			assert.equal(settledSnap.inFlightAsync, undefined, "Settled runId must be pruned from inFlightAsync");
+			assert.equal(settledSnap.rpcSettled?.input, 4_500);
+			assert.equal(settledSnap.rpcSettled?.output, 1_000);
+			assert.equal(settledSnap.rpcSettled?.cacheRead, 2_000);
+			assert.ok(Math.abs((settledSnap.rpcSettled?.cost ?? 0) - 0.24) < 1e-9);
+			assert.equal(settledSnap.rpcSettled?.runs, 1);
+			assert.equal(settledSnap.rpcSettled?.settledRunIds.has("run-async-cost"), true);
+			assert.ok(changes > 0);
+
+			// 5. bg_wait onToolEnd immediately drops completed async runIds from liveAsyncUsage
+			const dir2 = mkdtempSync(join(tmpdir(), "pi-sl-cost2-"));
+			try {
+				writeFileSync(
+					join(dir2, "status.json"),
+					JSON.stringify({
+						runId: "run-waited-live",
+						mode: "single",
+						state: "running",
+						startedAt: Date.now() - 1_000,
+						totalTokens: { input: 1_000, output: 200, total: 1_200 },
+						steps: [{ agent: "tester", status: "running" }],
+					}),
+				);
+				emit("subagent:async-started", { id: "run-waited-live", asyncDir: dir2, agent: "tester" });
+				assert.equal(tracker.getCostSnapshot().inFlightAsync?.length, 1);
+
+				tracker.onToolEnd(
+					"tc-wait-1",
+					"bg_wait",
+					{ details: { mode: "management", results: [], completions: [{ runId: "run-waited-live", results: [] }] } },
+					false,
+				);
+				assert.equal(tracker.getCostSnapshot().inFlightAsync, undefined, "bg_wait completion must prune liveAsyncUsage");
+			} finally {
+				rmSync(dir2, { recursive: true, force: true });
+			}
+
+			tracker.detach();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

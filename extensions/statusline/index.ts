@@ -8,6 +8,7 @@ import type {
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { loadStatuslineConfig, readAutoCompactEnabled } from "./config.ts";
 import {
+	formatCompactNumber,
 	formatCost,
 	formatDurationCompact,
 	formatElapsed,
@@ -126,7 +127,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	};
 
 	const formatTelemetrySummary = (ctx: ExtensionContext): string => {
-		const u = usageTracker.read(ctx.sessionManager);
+		const u = usageTracker.read(ctx.sessionManager, subagents.getCostSnapshot());
 		const parts: string[] = [];
 		if (u.execution) {
 			const e = u.execution;
@@ -214,7 +215,19 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		if (u.compactionCount > 0) {
 			sessMeta.push(`${u.compactionCount} compaction${u.compactionCount === 1 ? "" : "s"}`);
 		}
-		parts.push(`Total: ${formatCost(u.sessionTotal.cost)}${sessMeta.length > 0 ? ` (${sessMeta.join(", ")})` : ""}`);
+		const hasSubagentSpend =
+			u.sessionTotal.subagentCost > 0 || u.sessionTotal.subagentTokens > 0 || u.sessionTotal.subagentRuns > 0;
+		const subagentSplit = hasSubagentSpend
+			? (() => {
+					const parentCost = Math.max(0, u.sessionTotal.cost - u.sessionTotal.subagentCost);
+					const subCount = Math.max(1, u.sessionTotal.subagentRuns);
+					const tokSuffix =
+						u.sessionTotal.subagentTokens > 0 ? ` / ${formatCompactNumber(u.sessionTotal.subagentTokens)}` : "";
+					return `parent ${formatCost(parentCost)} + ${subCount} subagent${subCount === 1 ? "" : "s"} ${formatCost(u.sessionTotal.subagentCost)}${tokSuffix}`;
+				})()
+			: undefined;
+		const totalDetail = [sessMeta.join(", "), subagentSplit].filter(Boolean).join(" · ");
+		parts.push(`Total: ${formatCost(u.sessionTotal.cost)}${totalDetail ? ` (${totalDetail})` : ""}`);
 		return parts.join(" | ");
 	};
 
@@ -471,6 +484,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			let cachedKey = "";
 			let cachedLines: string[] = [];
 			let cachedHitBoxes: FooterHitBox[] = [];
+			let lastSeenEntryCount = ctx.sessionManager.getEntries().length;
 
 			// Enable DECSET 1004 focus reporting ONLY in regular mode.
 			// In fullscreen mode, Pi's AltScreenTUI owns DECSET 1004 and consumes \x1b[I/\x1b[O] directly;
@@ -536,7 +550,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 			const buildSnapshot = (): StatusSnapshot => {
 				const nowMs = Date.now();
-				const usage = usageTracker.read(ctx.sessionManager);
+				const usage = usageTracker.read(ctx.sessionManager, subagents.getCostSnapshot(nowMs));
 				const contextUsage = ctx.getContextUsage();
 				const model = ctx.model;
 				const thinkingLevel = ctx.thinkingLevel ?? pi.getThinkingLevel();
@@ -872,7 +886,20 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					for (const [k, v] of activeFlashes) flashSig += `${k}=${v};`;
 
 					const leafId = ctx.sessionManager.getLeafId() ?? "";
-					const entryCount = ctx.sessionManager.getEntries().length;
+					const entries = ctx.sessionManager.getEntries();
+					const entryCount = entries.length;
+					if (entryCount !== lastSeenEntryCount) {
+						if (entryCount > lastSeenEntryCount) {
+							for (let i = lastSeenEntryCount; i < entryCount; i++) {
+								const e = entries[i] as { type?: string; customType?: string } | undefined;
+								if (e?.type === "custom_message" && e.customType === "subagent-notify") {
+									subagents.refreshCost(80);
+									break;
+								}
+							}
+						}
+						lastSeenEntryCount = entryCount;
+					}
 					const modelSig = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
 					const thinkSig = ctx.thinkingLevel ?? pi.getThinkingLevel();
 					const branchSig = footerData.getGitBranch() ?? "";
@@ -1046,6 +1073,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		gitMonitor?.setCwd(effectiveCwd);
 		subagents.setCwd(effectiveCwd);
+		subagents.refreshCost(150);
 		gitMonitor?.scheduleRefresh(300);
 		bumpAndRender();
 	});
@@ -1078,6 +1106,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		latestResponseId = extractLatestResponseId(ctx);
 		usageTracker.onSessionTree();
 		syncExecutionTicker();
+		subagents.refreshCost(80);
 		quotaManager?.reprojectMagpieRoute();
 		bumpAndRender();
 	});

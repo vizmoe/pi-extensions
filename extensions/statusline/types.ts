@@ -142,9 +142,31 @@ export interface SessionUsageSnapshot {
 	totalTokens: number;
 	cost: number;
 	subagentRuns: number;
+	subagentTokens: number;
 	subagentCost: number;
 	/** Cumulative user rounds along the active session branch. */
 	userRounds?: number;
+}
+
+export interface SubagentUsageLedger {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	runs: number;
+}
+
+export interface SubagentCostSnapshot {
+	/** Authoritative settled child usage reported by `pi-subagents` RPC `method: "cost"` for the current branch. */
+	rpcSettled?: SubagentUsageLedger & {
+		/** Run IDs already reflected in `rpcSettled` (used to hand off live async usage without double-counting). */
+		settledRunIds: ReadonlySet<string>;
+	};
+	/** Live usage from currently running foreground/slash subagent calls (cleared immediately on tool/slash end). */
+	inFlightForeground?: SubagentUsageLedger;
+	/** Live usage from active (or briefly handing-off) async runs, keyed by `runId` for exact dedup against branch/RPC. */
+	inFlightAsync?: ReadonlyArray<{ runId: string; usage: SubagentUsageLedger }>;
 }
 
 export interface OutputRateSnapshot {

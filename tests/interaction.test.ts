@@ -155,11 +155,28 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 		compact() {},
 	};
 
-	const fakePi = {
-		events: {
-			on: () => () => {},
-			emit: () => {},
+	const busListeners = new Map<string, Set<(data: unknown) => void>>();
+	const fakeEvents = {
+		on(channel: string, fn: (data: unknown) => void) {
+			let set = busListeners.get(channel);
+			if (!set) {
+				set = new Set();
+				busListeners.set(channel, set);
+			}
+			set.add(fn);
+			return () => {
+				set?.delete(fn);
+			};
 		},
+		emit(channel: string, data: unknown) {
+			for (const fn of [...(busListeners.get(channel) ?? [])]) {
+				fn(data);
+			}
+		},
+	};
+
+	const fakePi = {
+		events: fakeEvents,
 		on(event: string, fn: (...args: unknown[]) => unknown) {
 			const list = handlers.get(event) ?? [];
 			list.push(fn);
@@ -186,6 +203,7 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 
 	return {
 		emit,
+		events: fakeEvents,
 		getFooter: () => mountedFooter!,
 		terminalWrites,
 		notifications,
@@ -334,6 +352,85 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			// Left-click telemetry -> cycles auto -> balanced (2 lines)
 			footer.handleMouse?.(mouseEv("click", ttftCol, 1, { button: "left" }));
 			assert.equal(footer.render(160).length, 2, "Cycling auto -> balanced collapses to 2 base lines");
+		} finally {
+			fs.cleanup();
+		}
+	});
+
+	it("includes RPC settled and live in-flight subagent spend in Row 2 total and right-click parent/subagent breakdown", async () => {
+		const fs = createHarness("fullscreen");
+		try {
+			fs.events.on("subagents:rpc:v1:request", (raw) => {
+				const req = raw as { requestId: string; method: string };
+				if (req.method === "cost") {
+					fs.events.emit(`subagents:rpc:v1:reply:${req.requestId}`, {
+						success: true,
+						data: {
+							version: 1,
+							children: [
+								{
+									label: "Child 1 (researcher)",
+									agent: "researcher",
+									runId: "run-async-1",
+									usage: { input: 20_000, output: 4_000, cacheRead: 24_000, cacheWrite: 0, cost: 0.44, turns: 4 },
+								},
+							],
+							childTotal: { input: 20_000, output: 4_000, cacheRead: 24_000, cacheWrite: 0, cost: 0.44, turns: 4 },
+						},
+					});
+				}
+			});
+
+			// Trigger RPC ready -> event-driven RPC cost sync pulls async child ($0.44 / 48k)
+			fs.events.emit("subagents:rpc:v1:ready", {});
+			const footer = fs.getFooter();
+
+			let row1 = "";
+			for (let i = 0; i < 15; i++) {
+				await new Promise((r) => setTimeout(r, 25));
+				row1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
+				if (row1.includes("$0.600")) break;
+			}
+			// Parent ($0.160 / 32.3k) + RPC async child ($0.440 / 48k) = $0.600 / 80k
+			assert.match(row1, /\uF51E  80k  \uF0E6  1r  \$0\.600$/);
+
+			// Right-click session_total -> discloses parent vs subagent spend breakdown
+			const totalCol = row1.indexOf("$0.600");
+			assert.ok(totalCol > 0);
+			footer.handleMouse?.(mouseEv("click", totalCol, 1, { button: "right" }));
+			const latestNote = fs.notifications.at(-1)?.msg ?? "";
+			assert.match(
+				latestNote,
+				/Total: \$0\.600 \(1 round · parent \$0\.160 \+ 1 subagent \$0\.440 \/ 48k\)/,
+				`Expected parent+subagent split, got: ${latestNote}`,
+			);
+
+			// Live in-flight foreground subagent ticks sessionTotal up immediately before tool_execution_end
+			fs.emit("tool_execution_start", { toolCallId: "tc-live-1", toolName: "subagent", args: { agent: "scout", task: "Scan" } });
+			fs.emit("tool_execution_update", {
+				toolCallId: "tc-live-1",
+				toolName: "subagent",
+				args: {},
+				partialResult: {
+					details: {
+						mode: "single",
+						progress: [{ index: 0, agent: "scout", status: "running", inputTokens: 15_000, outputTokens: 5_000 }],
+						results: [{ index: 0, agent: "scout", usage: { input: 15_000, output: 5_000, cacheRead: 0, cacheWrite: 0, cost: 0.25 } }],
+					},
+				},
+			});
+			const liveRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
+			assert.match(liveRow1, /\uF51E  100k  \uF0E6  1r  \$0\.850$/);
+
+			// Ending foreground tool drops live overlay cleanly
+			fs.emit("tool_execution_end", {
+				toolCallId: "tc-live-1",
+				toolName: "subagent",
+				result: { details: { mode: "single", results: [] } },
+				isError: false,
+			});
+			const settledRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
+			assert.match(settledRow1, /\uF51E  80k  \uF0E6  1r  \$0\.600$/);
 		} finally {
 			fs.cleanup();
 		}
