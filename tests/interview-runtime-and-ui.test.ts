@@ -1,0 +1,699 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import {
+	discoverAndLoadExtensions,
+	type ExtensionAPI,
+	type ExtensionContext,
+	Theme,
+	type ThemeBg,
+	type ThemeColor,
+} from "@earendil-works/pi-coding-agent";
+import {
+	type Component,
+	CURSOR_MARKER,
+	type TUI,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
+import {
+	DEFAULT_INTERVIEW_CONFIG,
+	type GlimpseModuleLike,
+	type GlimpseWindowLike,
+	probeInterviewCapabilities,
+} from "../extensions/interview/config.ts";
+import { InterviewQueue, runInterview } from "../extensions/interview/controller.ts";
+import interviewExtension, { buildDemoInterviewRequest } from "../extensions/interview/index.ts";
+import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "../extensions/interview/rpc-fallback.ts";
+import { type InterviewOutcome, normalizeInterviewRequest } from "../extensions/interview/schema.ts";
+import { createInitialModel, reduceInterview } from "../extensions/interview/state.ts";
+import { InterviewTuiComponent } from "../extensions/interview/tui-surface.ts";
+import { BTW_VIEWPORT_EVENT } from "../extensions/shared/btw-protocol.ts";
+
+function loadDarkTheme(): Theme {
+	const raw = JSON.parse(
+		readFileSync(
+			join(process.cwd(), "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/dark.json"),
+			"utf8",
+		),
+	) as { vars?: Record<string, string>; colors: Record<string, string> };
+	const vars = raw.vars ?? {};
+	const resolve = (val: string): string => (val in vars ? resolve(vars[val]!) : val);
+	const bgKeys = new Set([
+		"selectedBg",
+		"searchMatchBg",
+		"userMessageBg",
+		"customMessageBg",
+		"toolPendingBg",
+		"toolSuccessBg",
+		"toolErrorBg",
+	]);
+	const fgColors = {} as Record<ThemeColor, string>;
+	const bgColors = {} as Record<ThemeBg, string>;
+	for (const [k, v] of Object.entries(raw.colors)) {
+		if (bgKeys.has(k)) bgColors[k as ThemeBg] = resolve(v);
+		else fgColors[k as ThemeColor] = resolve(v);
+	}
+	return new Theme(fgColors, bgColors, "truecolor", { name: "dark", appearance: "dark" });
+}
+
+const DARK_THEME = loadDarkTheme();
+
+class MockGlimpseWindow extends EventEmitter implements GlimpseWindowLike {
+	readonly sentJs: string[] = [];
+	closeCount = 0;
+	showCount = 0;
+	closed = false;
+
+	send(js: string): void {
+		this.sentJs.push(js);
+	}
+
+	show(): void {
+		this.showCount += 1;
+	}
+
+	close(): void {
+		this.closeCount += 1;
+		if (!this.closed) {
+			this.closed = true;
+			this.emit("closed");
+		}
+	}
+
+	simulateGuestReady(): void {
+		this.emit("message", { v: 1, type: "ready" });
+	}
+
+	simulateGuestMessage(msg: unknown): void {
+		this.emit("message", msg);
+	}
+}
+
+function createMockGlimpseModule(): { mod: GlimpseModuleLike; windows: MockGlimpseWindow[] } {
+	const windows: MockGlimpseWindow[] = [];
+	const mod: GlimpseModuleLike = {
+		getNativeHostInfo() {
+			return { path: "/mock/glimpse", platform: "darwin" };
+		},
+		open() {
+			const win = new MockGlimpseWindow();
+			windows.push(win);
+			return win;
+		},
+	};
+	return { mod, windows };
+}
+
+function assertVisualInvariants(lines: readonly string[], maxWidth: number, label: string): void {
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		assert.ok(
+			visibleWidth(line) <= maxWidth,
+			`${label} line ${i} overflowed width ${maxWidth}: visibleWidth=${visibleWidth(line)}`,
+		);
+		assert.equal(
+			/\x1b\[(?:1|0?;\s*1|1;\d+)m/.test(line),
+			false,
+			`${label} line ${i} contains forbidden bold SGR`,
+		);
+		const plain = stripVTControlCharacters(line);
+		assert.equal(plain.includes("\u2026"), false, `${label} line ${i} contains forbidden U+2026 ellipsis`);
+	}
+}
+
+describe("Capability Negotiation, RPC fallback, and Noninteractive anti-frontend", () => {
+	it("negotiates tui+glimpse, SSH remote skip, missing binary fallback, RPC routing, and headless noninteractive", async () => {
+		const { mod } = createMockGlimpseModule();
+
+		// 1. Local TUI + auto glimpse + binary exists
+		const cAuto = await probeInterviewCapabilities({
+			mode: "tui",
+			hasUI: true,
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto" },
+			env: {},
+			platform: "darwin",
+			glimpseLoader: async () => mod,
+			pathExists: () => true,
+		});
+		assert.equal(cAuto.glimpseAvailable, true);
+		assert.equal(cAuto.recommendedTransport, "tui+glimpse");
+
+		// 2. Local TUI + on-demand glimpse
+		const cOnDemand = await probeInterviewCapabilities({
+			mode: "tui",
+			hasUI: true,
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "on-demand" },
+			env: {},
+			platform: "darwin",
+			glimpseLoader: async () => mod,
+			pathExists: () => true,
+		});
+		assert.equal(cOnDemand.glimpseAvailable, true);
+		assert.equal(cOnDemand.recommendedTransport, "tui");
+
+		// 3. SSH remote session skips Glimpse automatically
+		const cSsh = await probeInterviewCapabilities({
+			mode: "tui",
+			hasUI: true,
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto" },
+			env: { SSH_CONNECTION: "10.0.0.1 5555 10.0.0.2 22" },
+			platform: "darwin",
+			glimpseLoader: async () => mod,
+			pathExists: () => true,
+		});
+		assert.equal(cSsh.isRemote, true);
+		assert.equal(cSsh.glimpseAvailable, false);
+		assert.equal(cSsh.recommendedTransport, "tui");
+
+		// 4. Headless Linux without DISPLAY/WAYLAND_DISPLAY skips Glimpse
+		const cHeadlessLinux = await probeInterviewCapabilities({
+			mode: "tui",
+			hasUI: true,
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto" },
+			env: {},
+			platform: "linux",
+			glimpseLoader: async () => mod,
+			pathExists: () => true,
+		});
+		assert.equal(cHeadlessLinux.glimpseAvailable, false);
+
+		// 5. Missing native binary degrades cleanly to TUI
+		const cMissingBin = await probeInterviewCapabilities({
+			mode: "tui",
+			hasUI: true,
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto" },
+			env: {},
+			platform: "darwin",
+			glimpseLoader: async () => mod,
+			pathExists: () => false,
+		});
+		assert.equal(cMissingBin.glimpseAvailable, false);
+		assert.match(cMissingBin.glimpseReason, /binary missing/);
+
+		// 6. RPC mode (hasUI=true, mode="rpc") MUST route to rpc, not tui
+		const cRpc = await probeInterviewCapabilities({
+			mode: "rpc",
+			hasUI: true,
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto" },
+			env: {},
+			platform: "darwin",
+			glimpseLoader: async () => mod,
+			pathExists: () => true,
+		});
+		assert.equal(cRpc.tuiSupported, false);
+		assert.equal(cRpc.rpcDialogSupported, true);
+		assert.equal(cRpc.recommendedTransport, "rpc");
+
+		// 7. Print mode (hasUI=false) routes to noninteractive
+		const cPrint = await probeInterviewCapabilities({
+			mode: "print",
+			hasUI: false,
+			config: DEFAULT_INTERVIEW_CONFIG,
+		});
+		assert.equal(cPrint.recommendedTransport, "noninteractive");
+	});
+
+	it("handles noninteractive preseeding, defaults policy, and unavailable refusal without blocking", () => {
+		const req = normalizeInterviewRequest({
+			title: "Headless Test",
+			questions: [
+				{
+					id: "env",
+					type: "single",
+					question: "Env?",
+					options: [
+						{ label: "Dev", value: "dev" },
+						{ label: "Prod", value: "prod" },
+					],
+					recommended: ["dev"],
+				},
+				{
+					id: "confirm",
+					type: "confirm",
+					question: "Proceed?",
+					defaultConfirm: true,
+				},
+			],
+		});
+
+		// Default unavailable -> structured decline
+		const refused = runNoninteractiveInterviewFallback(req, DEFAULT_INTERVIEW_CONFIG, performance.now());
+		assert.equal(refused.action, "decline");
+		assert.equal(refused.surface, "noninteractive");
+
+		// Defaults policy -> accepts recommended/defaults
+		const defaulted = runNoninteractiveInterviewFallback(
+			req,
+			{ ...DEFAULT_INTERVIEW_CONFIG, noninteractivePolicy: "defaults" },
+			performance.now(),
+		);
+		assert.equal(defaulted.action, "accept");
+		if (defaulted.action === "accept") {
+			assert.equal(defaulted.answers.env?.type === "single" && defaulted.answers.env.selected, "dev");
+			assert.equal(defaulted.answers.confirm?.type === "confirm" && defaulted.answers.confirm.confirmed, true);
+		}
+
+		// Preseeded answers override
+		const preseeded = runNoninteractiveInterviewFallback(
+			req,
+			{
+				...DEFAULT_INTERVIEW_CONFIG,
+				preseededAnswers: { env: "prod", confirm: false, globalNote: "CI pipeline" },
+			},
+			performance.now(),
+		);
+		assert.equal(preseeded.action, "accept");
+		if (preseeded.action === "accept") {
+			assert.equal(preseeded.answers.env?.type === "single" && preseeded.answers.env.selected, "prod");
+			assert.equal(preseeded.answers.confirm?.type === "confirm" && preseeded.answers.confirm.confirmed, false);
+			assert.equal(preseeded.globalNote, "CI pipeline");
+		}
+	});
+
+	it("executes all 4 question types and explicit confirmation over RPC fallback dialogs", async () => {
+		const req = buildDemoInterviewRequest();
+		const selectQueue = [
+			"Other (custom answer)...", // Q1 single -> custom
+			"[ ] Unit tests (Recommended)", // Q2 multi -> toggle unit
+			"Done (continue)", // Q2 multi -> finish
+			"Proceed", // Q4 confirm -> Proceed
+		];
+		const inputQueue = [
+			"Hybrid L1+L2", // Q1 custom text
+			"Zero subprocesses", // Q3 text
+		];
+
+		const outcome = await runRpcInterviewFallback(
+			req,
+			{
+				async select() {
+					return selectQueue.shift();
+				},
+				async input() {
+					return inputQueue.shift();
+				},
+				async confirm() {
+					return true;
+				},
+			},
+			undefined,
+			performance.now(),
+		);
+
+		assert.equal(outcome.action, "accept");
+		assert.equal(outcome.surface, "rpc");
+		if (outcome.action === "accept") {
+			assert.equal(outcome.answers.strategy?.type === "single" && outcome.answers.strategy.customText, "Hybrid L1+L2");
+			assert.deepEqual(
+				outcome.answers.checks?.type === "multi" ? outcome.answers.checks.selected : [],
+				["unit"],
+			);
+			assert.equal(outcome.answers.notes?.type === "text" && outcome.answers.notes.value, "Zero subprocesses");
+			assert.equal(outcome.answers.proceed?.type === "confirm" && outcome.answers.proceed.confirmed, true);
+		}
+	});
+});
+
+describe("Structured Concurrency, dual-surface TUI <-> Glimpse sync, and FIFO queue", () => {
+	function createFakeTuiCtx() {
+		let mounted: (Component & { handleInput?(d: string): void; dispose?(): void }) | undefined;
+		let blockedArg: unknown;
+		const terminalWrites: string[] = [];
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: {
+				columns: 120,
+				rows: 34,
+				write(seq: string) {
+					terminalWrites.push(seq);
+				},
+			},
+			requestRender() {},
+		} as unknown as TUI;
+
+		const ctx = {
+			mode: "tui" as const,
+			hasUI: true,
+			ui: {
+				theme: DARK_THEME,
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+					opts?: { blocked?: unknown },
+				): Promise<T> {
+					blockedArg = opts?.blocked;
+					return new Promise<T>((resolve) => {
+						mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+							mounted?.dispose?.();
+							mounted = undefined;
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as Pick<ExtensionContext, "mode" | "hasUI" | "ui">;
+
+		return {
+			ctx,
+			getMounted: () => mounted,
+			getBlocked: () => blockedArg,
+			terminalWrites,
+		};
+	}
+
+	it("syncs drafts bidirectionally between TUI and Glimpse, preserves drafts on Glimpse close, and reports OSC 7501 blocked", async () => {
+		const req = normalizeInterviewRequest({
+			title: "Sync Test",
+			questions: [
+				{
+					id: "q1",
+					type: "single",
+					label: "One",
+					question: "First?",
+					options: [
+						{ label: "Alpha", value: "a" },
+						{ label: "Beta", value: "b" },
+					],
+				},
+				{
+					id: "q2",
+					type: "text",
+					label: "Two",
+					question: "Second?",
+				},
+			],
+		});
+
+		const harness = createFakeTuiCtx();
+		const { mod, windows } = createMockGlimpseModule();
+		const promise = runInterview(req, harness.ctx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto", emitBell: true },
+			env: {},
+			platform: "darwin",
+			glimpseLoader: async () => mod,
+			pathExists: () => true,
+			emitBell: (write) => write("\x07"),
+		});
+
+		await new Promise((r) => setTimeout(r, 15));
+		assert.deepEqual(harness.getBlocked(), { kind: "question", message: "Sync Test" });
+		assert.deepEqual(harness.terminalWrites, ["\x07"]);
+		assert.equal(windows.length, 1);
+
+		const win = windows[0]!;
+		win.simulateGuestReady();
+
+		// 1. User selects Alpha in TUI -> Glimpse receives live state push
+		harness.getMounted()!.handleInput!("1");
+		assert.ok(win.sentJs.some((js) => js.includes('"singleSelected":"a"')));
+
+		// 2. User types Q2 in Glimpse -> TUI reflects it, then user clicks "Back to TUI" (close_window)
+		win.simulateGuestMessage({
+			v: 1,
+			type: "sync",
+			drafts: { q2: { textValue: "from glimpse" } },
+		});
+		win.simulateGuestMessage({ v: 1, type: "close_window" });
+		assert.equal(win.closeCount, 1);
+		// Closing Glimpse did NOT cancel the interview!
+		assert.ok(harness.getMounted());
+
+		// 3. Submit in TUI -> returns BOTH Q1 (from TUI) and Q2 (from Glimpse)!
+		harness.getMounted()!.handleInput!("\x13"); // Ctrl+S submit
+		const outcome = await promise;
+		assert.equal(outcome.action, "accept");
+		assert.equal(outcome.surface, "tui");
+		if (outcome.action === "accept") {
+			assert.equal(outcome.answers.q1?.type === "single" && outcome.answers.q1.selected, "a");
+			assert.equal(outcome.answers.q2?.type === "text" && outcome.answers.q2.value, "from glimpse");
+		}
+	});
+
+	it("settles atomically when Glimpse submits and tears down both surfaces on external AbortSignal", async () => {
+		const req = normalizeInterviewRequest({
+			title: "Race & Abort",
+			questions: [
+				{
+					id: "ok",
+					type: "confirm",
+					label: "OK",
+					question: "Ship?",
+				},
+			],
+		});
+
+		// Case A: Submit in Glimpse closes TUI and Glimpse cleanly
+		{
+			const harness = createFakeTuiCtx();
+			const { mod, windows } = createMockGlimpseModule();
+			const p = runInterview(req, harness.ctx, {
+				config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto", emitBell: false },
+				env: {},
+				platform: "darwin",
+				glimpseLoader: async () => mod,
+				pathExists: () => true,
+			});
+			await new Promise((r) => setTimeout(r, 15));
+			const win = windows[0]!;
+			win.simulateGuestReady();
+
+			// First try invalid submit (unanswered) -> must NOT settle, pushes validation error back
+			win.simulateGuestMessage({ v: 1, type: "submit", drafts: {} });
+			assert.ok(harness.getMounted());
+			assert.ok(win.sentJs.some((js) => js.includes("validationErrors")));
+
+			// Now submit valid confirm -> settles accept via glimpse and disposes both surfaces
+			win.simulateGuestMessage({ v: 1, type: "submit", drafts: { ok: { confirmed: true } } });
+			const out = await p;
+			assert.equal(out.action, "accept");
+			assert.equal(out.surface, "glimpse");
+			assert.equal(win.closeCount, 1);
+			assert.equal(harness.getMounted(), undefined);
+		}
+
+		// Case B: External AbortSignal tears down both TUI and Glimpse
+		{
+			const harness = createFakeTuiCtx();
+			const { mod, windows } = createMockGlimpseModule();
+			const ac = new AbortController();
+			const p = runInterview(req, harness.ctx, {
+				config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto", emitBell: false },
+				signal: ac.signal,
+				env: {},
+				platform: "darwin",
+				glimpseLoader: async () => mod,
+				pathExists: () => true,
+			});
+			await new Promise((r) => setTimeout(r, 15));
+			const win = windows[0]!;
+			ac.abort();
+			const out = await p;
+			assert.equal(out.action, "cancel");
+			assert.equal(out.reason, "Aborted");
+			assert.equal(win.closeCount, 1);
+			assert.equal(harness.getMounted(), undefined);
+		}
+	});
+
+	it("serializes concurrent interviews via FIFO InterviewQueue and aborts queued calls without disrupting active call", async () => {
+		const queue = new InterviewQueue();
+		const req = normalizeInterviewRequest({
+			title: "Q",
+			questions: [{ id: "a", type: "confirm", question: "Go?" }],
+		});
+
+		const h1 = createFakeTuiCtx();
+		const h2 = createFakeTuiCtx();
+		const h3 = createFakeTuiCtx();
+		const ac2 = new AbortController();
+
+		const p1 = runInterview(req, h1.ctx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "off", emitBell: false },
+			queue,
+		});
+		const p2 = runInterview(req, h2.ctx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "off", emitBell: false },
+			queue,
+			signal: ac2.signal,
+		});
+		const p3 = runInterview(req, h3.ctx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "off", emitBell: false },
+			queue,
+		});
+
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(h1.getMounted());
+		assert.equal(h2.getMounted(), undefined);
+		assert.equal(h3.getMounted(), undefined);
+		assert.equal(queue.pendingCount(), 2);
+
+		// Abort queued p2 -> resolves immediately while p1 stays open
+		ac2.abort();
+		const o2 = await p2;
+		assert.equal(o2.action, "cancel");
+		assert.equal(o2.reason, "Aborted while queued");
+		assert.ok(h1.getMounted());
+
+		// Complete p1 -> p3 mounts next
+		h1.getMounted()!.handleInput!("y");
+		const o1 = await p1;
+		assert.equal(o1.action, "accept");
+
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(h3.getMounted());
+		h3.getMounted()!.handleInput!("n");
+		const o3 = await p3;
+		assert.equal(o3.action, "accept");
+		assert.equal(queue.pendingCount(), 0);
+	});
+});
+
+describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 extension load", () => {
+	it("renders zero overflow, zero bold SGR, pure ASCII truncation, hardware CURSOR_MARKER, and pi-btw Safe Area shrink", () => {
+		const req = buildDemoInterviewRequest();
+		let model = createInitialModel(req, { glimpseAvailable: true });
+		let glimpseOpens = 0;
+
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 120, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+
+		let occluded = 0;
+		const comp = new InterviewTuiComponent({
+			tui: fakeTui,
+			theme: DARK_THEME,
+			initialModel: model,
+			callbacks: {
+				dispatch(msg) {
+					model = reduceInterview(model, msg);
+					comp.setModel(model);
+				},
+				onOpenGlimpse() {
+					glimpseOpens += 1;
+				},
+			},
+			getOccludedRightCols: () => occluded,
+		});
+		comp.focused = true;
+
+		// Check all tabs & states across narrow (60), medium (96), and wide (140) widths
+		for (const width of [60, 96, 140]) {
+			for (let tab = 0; tab <= req.questions.length; tab++) {
+				model = reduceInterview(model, { type: "focus_tab", tabIndex: tab });
+				comp.setModel(model);
+				const lines = comp.render(width);
+				assertVisualInvariants(lines, width, `tab=${tab} width=${width}`);
+			}
+		}
+
+		// Text tab focused -> emits CURSOR_MARKER
+		model = reduceInterview(model, { type: "focus_tab", tabIndex: 2 });
+		comp.setModel(model);
+		const textLinesFocused = comp.render(96);
+		assert.ok(textLinesFocused.some((l) => l.includes(CURSOR_MARKER)), "Focused text input must emit CURSOR_MARKER");
+
+		comp.focused = false;
+		const textLinesUnfocused = comp.render(96);
+		assert.equal(
+			textLinesUnfocused.some((l) => l.includes(CURSOR_MARKER)),
+			false,
+			"Unfocused text input must not emit CURSOR_MARKER",
+		);
+		comp.focused = true;
+
+		// Collapse bar (`Ctrl+]`) renders compact 3-line bar cleanly
+		comp.handleInput("\x1d");
+		assert.equal(model.collapsed, true);
+		const collapsedLines = comp.render(80);
+		assert.equal(collapsedLines.length, 3);
+		assertVisualInvariants(collapsedLines, 80, "collapsed");
+		comp.handleInput("\x1d");
+		assert.equal(model.collapsed, false);
+
+		// Glimpse shortcut (`Alt+G`) triggers handoff callback
+		comp.handleInput("\x1bg");
+		assert.equal(glimpseOpens, 1);
+
+		// Safe Area shrink when `pi-btw` right split pane occludes 44 cols on a 120-col terminal
+		occluded = 44;
+		const safeLines = comp.render(120);
+		assertVisualInvariants(safeLines, 120 - 44, "safe-area-shrunk");
+	});
+
+	it("wires tool registration, BTW_VIEWPORT_EVENT, renderCall/renderResult, and loads cleanly via Pi 1.8.0 discoverAndLoadExtensions", async () => {
+		const tools: Array<Record<string, unknown>> = [];
+		const commands: Array<{ name: string; opts: unknown }> = [];
+		const eventListeners = new Map<string, Array<(p: unknown) => void>>();
+
+		const fakeApi = {
+			events: {
+				on(ev: string, fn: (p: unknown) => void) {
+					const list = eventListeners.get(ev) ?? [];
+					list.push(fn);
+					eventListeners.set(ev, list);
+				},
+				emit() {},
+			},
+			on() {},
+			registerTool(tool: Record<string, unknown>) {
+				tools.push(tool);
+			},
+			registerCommand(name: string, opts: unknown) {
+				commands.push({ name, opts });
+			},
+		} as unknown as ExtensionAPI;
+
+		interviewExtension(fakeApi);
+		assert.equal(tools.length, 1);
+		assert.equal(tools[0]!.name, "interview");
+		assert.equal(tools[0]!.executionMode, "sequential");
+		assert.ok(tools[0]!.outputSchema);
+		assert.ok(typeof tools[0]!.promptSnippet === "string");
+		assert.ok(Array.isArray(tools[0]!.promptGuidelines));
+		assert.equal(commands.some((c) => c.name === "interview"), true);
+		assert.equal(eventListeners.has(BTW_VIEWPORT_EVENT), true);
+
+		// Verify renderCall and renderResult visual invariants
+		const demoReq = buildDemoInterviewRequest();
+		const renderCall = tools[0]!.renderCall as (a: unknown, t: Theme) => Component;
+		const callComp = renderCall(demoReq, DARK_THEME);
+		assertVisualInvariants(callComp.render(72), 72, "renderCall");
+
+		const renderResult = tools[0]!.renderResult as (
+			r: unknown,
+			o: { expanded: boolean },
+			t: Theme,
+		) => Component;
+		const sampleOutcome: InterviewOutcome = {
+			action: "accept",
+			surface: "tui",
+			answers: {
+				strategy: { type: "single", selected: "lru", selectedLabels: ["In-memory LRU"] },
+				checks: { type: "multi", selected: ["unit"], selectedLabels: ["Unit tests"], customText: "smoke" },
+				notes: { type: "text", value: "Keep zero-subprocess", note: "checked by git.test.ts" },
+				proceed: { type: "confirm", confirmed: true },
+			},
+			globalNote: "Ship clean",
+			elapsedMs: 420,
+		};
+		for (const expanded of [false, true]) {
+			const resComp = renderResult(
+				{ content: [{ type: "text", text: "ok" }], details: { request: demoReq, outcome: sampleOutcome } },
+				{ expanded },
+				DARK_THEME,
+			);
+			assertVisualInvariants(resComp.render(72), 72, `renderResult expanded=${expanded}`);
+		}
+
+		// Real Pi 1.8.0 extension loader verification!
+		const loaded = await discoverAndLoadExtensions([join(process.cwd(), "extensions/interview/index.ts")], process.cwd());
+		assert.equal(loaded.errors.length, 0, `Pi extension loader errors: ${JSON.stringify(loaded.errors)}`);
+		const interviewExt = loaded.extensions.find((ext) => ext.tools.has("interview"));
+		assert.ok(interviewExt, "Expected real Pi 1.8.0 loader to register the interview tool");
+		assert.ok(interviewExt.commands.has("interview"));
+	});
+});

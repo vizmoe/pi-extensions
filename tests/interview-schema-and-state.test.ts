@@ -1,0 +1,252 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+	buildAnswersFromDrafts,
+	formatInterviewResultForModel,
+	type InterviewOutcome,
+	normalizeInterviewRequest,
+	outcomeToStructuredContent,
+	prepareInterviewArguments,
+	validateDraftForSubmit,
+} from "../extensions/interview/schema.ts";
+import {
+	countAnsweredQuestions,
+	createInitialModel,
+	hydrateDraftSnapshot,
+	reduceInterview,
+	serializeDraftSnapshot,
+	submitTabIndex,
+} from "../extensions/interview/state.ts";
+
+describe("pi-interview schema normalization, validation, and three-action formatting", () => {
+	it("normalizes type aliases, bare string options, string recommended, and duplicate IDs via prepareArguments", () => {
+		const prepared = prepareInterviewArguments({
+			title: "Cache Strategy",
+			questions: [
+				{
+					id: "cache",
+					type: "single_select",
+					header: "Cache",
+					prompt: "Choose caching backend",
+					options: ["Memory", "Redis"],
+					recommended: "Redis",
+				},
+				{
+					id: "cache",
+					type: "multi_select",
+					question: "Choose layers",
+					options: [{ label: "HTTP", value: "http", description: "Edge cache" }, "DB"],
+					recommended: ["HTTP"],
+				},
+				{
+					id: "dry_run",
+					type: "boolean",
+					question: "Run dry-run first?",
+					defaultValue: true,
+				},
+				{
+					id: "empty_single",
+					type: "single",
+					question: "Fallback to text when options omitted",
+				},
+			],
+		});
+
+		assert.equal(prepared.questions.length, 4);
+		assert.equal(prepared.questions[0]!.type, "single");
+		assert.equal(prepared.questions[0]!.label, "Cache");
+		assert.deepEqual(prepared.questions[0]!.recommended, ["Redis"]);
+		assert.equal(prepared.questions[1]!.id, "cache_2");
+		assert.equal(prepared.questions[1]!.type, "multi");
+		assert.equal(prepared.questions[2]!.type, "confirm");
+		assert.equal(prepared.questions[2]!.defaultConfirm, true);
+		assert.equal(prepared.questions[3]!.type, "text");
+
+		const req = normalizeInterviewRequest(prepared);
+		assert.equal(req.questions[0]!.type, "single");
+		if (req.questions[0]!.type === "single") {
+			assert.equal(req.questions[0]!.recommended, "Redis");
+		}
+		if (req.questions[1]!.type === "multi") {
+			assert.deepEqual(req.questions[1]!.recommended, ["http"]);
+		}
+	});
+
+	it("validates required fields, multi min/max bounds, and formats accept/decline/cancel with structuredContent", () => {
+		const req = normalizeInterviewRequest({
+			title: "Release Plan",
+			questions: [
+				{
+					id: "target",
+					type: "single",
+					label: "Target",
+					question: "Where to release?",
+					options: [
+						{ label: "Staging", value: "stg" },
+						{ label: "Production", value: "prod" },
+					],
+				},
+				{
+					id: "checks",
+					type: "multi",
+					label: "Checks",
+					question: "Pick checks",
+					options: [
+						{ label: "Unit", value: "unit" },
+						{ label: "E2E", value: "e2e" },
+						{ label: "Canary", value: "canary" },
+					],
+					minSelections: 2,
+					maxSelections: 2,
+				},
+				{
+					id: "tag",
+					type: "text",
+					label: "Tag",
+					question: "Release tag",
+					required: true,
+				},
+				{
+					id: "notify",
+					type: "confirm",
+					label: "Notify",
+					question: "Post changelog?",
+					confirmLabel: "Post",
+					cancelLabel: "Skip",
+				},
+			],
+		});
+
+		let model = createInitialModel(req);
+		const initialErrors = validateDraftForSubmit(req, model.drafts);
+		assert.deepEqual(Object.keys(initialErrors).sort(), ["checks", "notify", "tag", "target"]);
+
+		// Answer via custom text for single, checked + custom for multi (total=2 meets min=2 & max=2), text, confirm
+		model = reduceInterview(model, { type: "set_custom_text", questionId: "target", text: "Canary cluster" });
+		model = reduceInterview(model, { type: "toggle_multi", questionId: "checks", value: "unit" });
+		model = reduceInterview(model, { type: "set_custom_text", questionId: "checks", text: "Smoke check" });
+		model = reduceInterview(model, { type: "set_text", questionId: "tag", value: "v2.4.0" });
+		model = reduceInterview(model, { type: "set_confirm", questionId: "notify", confirmed: true });
+		model = reduceInterview(model, { type: "set_question_note", questionId: "notify", note: "Only #releases" });
+		model = reduceInterview(model, { type: "set_global_note", note: "Keep rollback script ready" });
+
+		assert.deepEqual(validateDraftForSubmit(req, model.drafts), {});
+		const answers = buildAnswersFromDrafts(req, model.drafts);
+
+		const acceptOutcome: InterviewOutcome = {
+			action: "accept",
+			surface: "tui",
+			answers,
+			globalNote: model.globalNote,
+			elapsedMs: 1_234,
+		};
+		const text = formatInterviewResultForModel(req, acceptOutcome);
+		assert.match(text, /Interview accepted via tui: Release Plan/);
+		assert.match(text, /target \(Target\): Custom: Canary cluster/);
+		assert.match(text, /checks \(Checks\): Unit \+ Custom: Smoke check/);
+		assert.match(text, /tag \(Tag\): v2\.4\.0/);
+		assert.match(text, /notify \(Notify\): Post \(true\)/);
+		assert.match(text, /user note: Only #releases/);
+		assert.match(text, /global note: Keep rollback script ready/);
+
+		const structured = outcomeToStructuredContent(acceptOutcome) as Record<string, unknown>;
+		assert.equal(structured.action, "accept");
+		assert.equal(structured.surface, "tui");
+		assert.equal(structured.globalNote, "Keep rollback script ready");
+
+		const declineText = formatInterviewResultForModel(req, {
+			action: "decline",
+			surface: "glimpse",
+			reason: "Check CHANGELOG.md first",
+			elapsedMs: 500,
+		});
+		assert.match(declineText, /User declined/);
+		assert.match(declineText, /Check CHANGELOG\.md first/);
+
+		const cancelText = formatInterviewResultForModel(req, {
+			action: "cancel",
+			surface: "tui",
+			reason: "Cancelled with Esc",
+			elapsedMs: 200,
+		});
+		assert.match(cancelText, /was cancelled via tui/);
+	});
+});
+
+describe("pi-interview pure MVU reducer and draft snapshots", () => {
+	it("preserves drafts across collapse and Glimpse window close, jumps to first invalid tab on submit, and round-trips snapshots", () => {
+		const req = normalizeInterviewRequest({
+			title: "Arch Choice",
+			questions: [
+				{
+					id: "db",
+					type: "single",
+					label: "DB",
+					question: "Database?",
+					options: [
+						{ label: "SQLite", value: "sqlite" },
+						{ label: "Postgres", value: "pg" },
+					],
+					recommended: ["pg"],
+				},
+				{
+					id: "features",
+					type: "multi",
+					label: "Features",
+					question: "Pick up to 2",
+					options: [
+						{ label: "FTS", value: "fts" },
+						{ label: "JSONB", value: "jsonb" },
+						{ label: "Vector", value: "vec" },
+					],
+					maxSelections: 2,
+				},
+			],
+		});
+
+		let m = createInitialModel(req, { glimpseAvailable: true });
+		// Cursor focuses recommended option ("pg" at index 1) without prematurely marking answered
+		assert.equal(m.cursorByTab[0], 1);
+		assert.equal(countAnsweredQuestions(m), 0);
+
+		// Submit too early -> stays unsettled, jumps to tab 0, populates validationErrors
+		m = reduceInterview(m, { type: "focus_tab", tabIndex: submitTabIndex(req) });
+		m = reduceInterview(m, { type: "submit", surface: "tui" });
+		assert.equal(m.settled, undefined);
+		assert.equal(m.activeTab, 0);
+		assert.ok(m.validationErrors.db);
+		assert.ok(m.validationErrors.features);
+
+		// Pick Q1 with advance -> moves to Q2
+		m = reduceInterview(m, { type: "select_single", questionId: "db", value: "sqlite", advance: true });
+		assert.equal(m.activeTab, 1);
+		assert.equal(m.validationErrors.db, undefined);
+
+		// Toggle 3 multi items with maxSelections=2 -> 3rd is rejected with statusNote
+		m = reduceInterview(m, { type: "toggle_multi", questionId: "features", value: "fts" });
+		m = reduceInterview(m, { type: "toggle_multi", questionId: "features", value: "jsonb" });
+		m = reduceInterview(m, { type: "toggle_multi", questionId: "features", value: "vec" });
+		assert.deepEqual(m.drafts.features!.multiSelected, ["fts", "jsonb"]);
+		assert.match(m.statusNote ?? "", /At most 2/);
+
+		// Glimpse opens and closes -> drafts intact, NOT settled/cancelled!
+		m = reduceInterview(m, { type: "glimpse_status", state: "open" });
+		assert.equal(m.glimpseState, "open");
+		m = reduceInterview(m, { type: "glimpse_status", state: "closed" });
+		assert.equal(m.glimpseState, "closed");
+		assert.equal(m.settled, undefined);
+		assert.equal(m.drafts.db!.singleSelected, "sqlite");
+		assert.deepEqual(m.drafts.features!.multiSelected, ["fts", "jsonb"]);
+
+		// Snapshot serialization & hydration round-trip
+		const snap = serializeDraftSnapshot(m);
+		const fresh = createInitialModel(req, { glimpseAvailable: true });
+		const hydrated = hydrateDraftSnapshot(fresh, snap);
+		assert.equal(hydrated.drafts.db!.singleSelected, "sqlite");
+		assert.deepEqual(hydrated.drafts.features!.multiSelected, ["fts", "jsonb"]);
+
+		// Submit now succeeds cleanly
+		const settled = reduceInterview(hydrated, { type: "submit", surface: "tui" });
+		assert.deepEqual(settled.settled, { action: "accept", surface: "tui" });
+	});
+});

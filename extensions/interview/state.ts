@@ -1,0 +1,603 @@
+import {
+	buildAnswersFromDrafts,
+	createEmptyDraft,
+	type InterviewAction,
+	type InterviewQuestion,
+	type InterviewRequest,
+	type InterviewSurface,
+	isQuestionAnswered,
+	type QuestionDraft,
+	validateDraftForSubmit,
+} from "./schema.ts";
+
+export type InterviewInputMode = "navigate" | "custom" | "note" | "global_note" | "decline_reason";
+export type GlimpseSurfaceState = "unavailable" | "closed" | "open" | "error";
+
+export interface InterviewSettlement {
+	action: InterviewAction;
+	surface: InterviewSurface;
+	reason?: string;
+}
+
+export interface InterviewModel {
+	request: InterviewRequest;
+	/** 0..questions.length-1 = question tab; questions.length = Submit/Review tab. */
+	activeTab: number;
+	drafts: Record<string, QuestionDraft>;
+	globalNote: string;
+	declineReasonDraft: string;
+	cursorByTab: Record<number, number>;
+	inputMode: InterviewInputMode;
+	validationErrors: Record<string, string>;
+	collapsed: boolean;
+	glimpseState: GlimpseSurfaceState;
+	glimpseError?: string;
+	statusNote?: string;
+	settled?: InterviewSettlement;
+	/** Monotonic revision incremented on every state transition for host->guest sync deduplication. */
+	revision: number;
+}
+
+export interface SerializableDraftSnapshot {
+	version: 1;
+	activeTab: number;
+	drafts: Record<string, QuestionDraft>;
+	globalNote: string;
+}
+
+export type InterviewMsg =
+	| { type: "focus_tab"; tabIndex: number }
+	| { type: "next_tab" }
+	| { type: "prev_tab" }
+	| { type: "move_cursor"; delta: number }
+	| { type: "set_cursor"; index: number }
+	| { type: "select_single"; questionId: string; value: string | null; advance?: boolean }
+	| { type: "toggle_multi"; questionId: string; value: string }
+	| { type: "set_confirm"; questionId: string; confirmed: boolean; advance?: boolean }
+	| { type: "set_text"; questionId: string; value: string }
+	| { type: "set_custom_text"; questionId: string; text: string; enable?: boolean }
+	| { type: "set_question_note"; questionId: string; note: string }
+	| { type: "set_global_note"; note: string }
+	| { type: "set_decline_reason"; reason: string }
+	| { type: "enter_mode"; mode: InterviewInputMode }
+	| { type: "exit_mode" }
+	| { type: "toggle_collapse" }
+	| { type: "glimpse_status"; state: GlimpseSurfaceState; error?: string }
+	| { type: "set_status_note"; note?: string }
+	| {
+			type: "apply_external_draft";
+			drafts: Record<string, Partial<QuestionDraft>>;
+			globalNote?: string;
+			activeTab?: number;
+	  }
+	| { type: "submit"; surface: InterviewSurface }
+	| { type: "decline"; surface: InterviewSurface; reason?: string }
+	| { type: "cancel"; surface: InterviewSurface; reason?: string };
+
+export function submitTabIndex(request: InterviewRequest): number {
+	return request.questions.length;
+}
+
+export function totalTabs(request: InterviewRequest): number {
+	return request.questions.length + 1;
+}
+
+/** Number of navigable rows on a question tab (options + optional custom row). */
+export function optionRowCountForQuestion(question: InterviewQuestion): number {
+	if (question.type === "single" || question.type === "multi") {
+		return question.options.length + (question.allowCustom ? 1 : 0);
+	}
+	if (question.type === "confirm") {
+		return 2 + (question.allowCustom ? 1 : 0);
+	}
+	return 1;
+}
+
+export function initialCursorForQuestion(question: InterviewQuestion): number {
+	if (question.type === "single" && question.recommended) {
+		const idx = question.options.findIndex((o) => o.value === question.recommended);
+		return idx >= 0 ? idx : 0;
+	}
+	if (question.type === "multi" && question.recommended.length > 0) {
+		const idx = question.options.findIndex((o) => o.value === question.recommended[0]);
+		return idx >= 0 ? idx : 0;
+	}
+	if (question.type === "confirm" && question.defaultValue === false) {
+		return 1;
+	}
+	return 0;
+}
+
+export function createInitialModel(
+	request: InterviewRequest,
+	options: {
+		preselectRecommended?: boolean;
+		glimpseAvailable?: boolean;
+	} = {},
+): InterviewModel {
+	const drafts: Record<string, QuestionDraft> = {};
+	const cursorByTab: Record<number, number> = {};
+	const preselect = Boolean(options.preselectRecommended);
+
+	for (let i = 0; i < request.questions.length; i++) {
+		const q = request.questions[i]!;
+		drafts[q.id] = createEmptyDraft(q, preselect);
+		cursorByTab[i] = initialCursorForQuestion(q);
+	}
+	cursorByTab[submitTabIndex(request)] = 0;
+
+	return {
+		request,
+		activeTab: 0,
+		drafts,
+		globalNote: "",
+		declineReasonDraft: "",
+		cursorByTab,
+		inputMode: request.questions[0]?.type === "text" ? "custom" : "navigate",
+		validationErrors: {},
+		collapsed: false,
+		glimpseState: options.glimpseAvailable ? "closed" : "unavailable",
+		revision: 0,
+	};
+}
+
+export function serializeDraftSnapshot(model: InterviewModel): SerializableDraftSnapshot {
+	const drafts: Record<string, QuestionDraft> = {};
+	for (const q of model.request.questions) {
+		const d = model.drafts[q.id] ?? createEmptyDraft(q);
+		drafts[q.id] = {
+			singleSelected: d.singleSelected,
+			multiSelected: [...d.multiSelected],
+			textValue: d.textValue,
+			confirmed: d.confirmed,
+			customEnabled: d.customEnabled,
+			customText: d.customText,
+			note: d.note,
+		};
+	}
+	return {
+		version: 1,
+		activeTab: model.activeTab,
+		drafts,
+		globalNote: model.globalNote,
+	};
+}
+
+export function hydrateDraftSnapshot(model: InterviewModel, snapshot: SerializableDraftSnapshot): InterviewModel {
+	return reduceInterview(model, {
+		type: "apply_external_draft",
+		drafts: snapshot.drafts,
+		globalNote: snapshot.globalNote,
+		activeTab: snapshot.activeTab,
+	});
+}
+
+export function countAnsweredQuestions(model: InterviewModel): number {
+	let count = 0;
+	for (const q of model.request.questions) {
+		if (isQuestionAnswered(q, model.drafts[q.id])) count += 1;
+	}
+	return count;
+}
+
+function clampTab(request: InterviewRequest, tab: number): number {
+	return Math.max(0, Math.min(submitTabIndex(request), Math.floor(tab)));
+}
+
+function defaultInputModeForTab(request: InterviewRequest, tabIndex: number): InterviewInputMode {
+	const q = request.questions[tabIndex];
+	return q?.type === "text" ? "custom" : "navigate";
+}
+
+function sanitizeDraftPatch(question: InterviewQuestion, base: QuestionDraft, patch: Partial<QuestionDraft>): QuestionDraft {
+	const next: QuestionDraft = {
+		singleSelected: base.singleSelected,
+		multiSelected: [...base.multiSelected],
+		textValue: base.textValue,
+		confirmed: base.confirmed,
+		customEnabled: base.customEnabled,
+		customText: base.customText,
+		note: base.note,
+	};
+
+	if (question.type === "single") {
+		if (patch.singleSelected === null) {
+			next.singleSelected = null;
+		} else if (typeof patch.singleSelected === "string") {
+			if (question.options.some((o) => o.value === patch.singleSelected)) {
+				next.singleSelected = patch.singleSelected;
+			}
+		}
+		if (question.allowCustom && typeof patch.customText === "string") {
+			next.customText = patch.customText;
+			next.customEnabled = patch.customEnabled ?? patch.customText.trim().length > 0;
+			if (next.customText.trim().length > 0 && patch.singleSelected === undefined) {
+				next.singleSelected = null;
+			}
+		}
+	} else if (question.type === "multi") {
+		if (Array.isArray(patch.multiSelected)) {
+			const valid = new Set(question.options.map((o) => o.value));
+			const deduped = [...new Set(patch.multiSelected.filter((v) => typeof v === "string" && valid.has(v)))];
+			next.multiSelected =
+				question.maxSelections !== undefined ? deduped.slice(0, question.maxSelections) : deduped;
+		}
+		if (question.allowCustom && typeof patch.customText === "string") {
+			next.customText = patch.customText;
+			next.customEnabled = patch.customEnabled ?? patch.customText.trim().length > 0;
+		}
+	} else if (question.type === "text") {
+		if (typeof patch.textValue === "string") {
+			next.textValue = patch.textValue;
+		}
+	} else if (question.type === "confirm") {
+		if (patch.confirmed === true || patch.confirmed === false || patch.confirmed === null) {
+			next.confirmed = patch.confirmed;
+		}
+		if (question.allowCustom && typeof patch.customText === "string") {
+			next.customText = patch.customText;
+			next.customEnabled = patch.customEnabled ?? patch.customText.trim().length > 0;
+		}
+	}
+
+	if (typeof patch.note === "string") {
+		next.note = patch.note;
+	}
+	return next;
+}
+
+function clearValidationError(errors: Record<string, string>, questionId: string): Record<string, string> {
+	if (!(questionId in errors)) return errors;
+	const copy = { ...errors };
+	delete copy[questionId];
+	return copy;
+}
+
+/**
+ * Pure Model-View-Update (MVU) reducer for `pi-interview`.
+ * Every TUI event, Glimpse guest message, and controller lifecycle action passes through here.
+ */
+export function reduceInterview(model: InterviewModel, msg: InterviewMsg): InterviewModel {
+	if (model.settled) return model;
+
+	switch (msg.type) {
+		case "focus_tab": {
+			const nextTab = clampTab(model.request, msg.tabIndex);
+			return {
+				...model,
+				activeTab: nextTab,
+				inputMode: defaultInputModeForTab(model.request, nextTab),
+				collapsed: false,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "next_tab": {
+			const count = totalTabs(model.request);
+			const nextTab = (model.activeTab + 1) % count;
+			return {
+				...model,
+				activeTab: nextTab,
+				inputMode: defaultInputModeForTab(model.request, nextTab),
+				collapsed: false,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "prev_tab": {
+			const count = totalTabs(model.request);
+			const nextTab = (model.activeTab - 1 + count) % count;
+			return {
+				...model,
+				activeTab: nextTab,
+				inputMode: defaultInputModeForTab(model.request, nextTab),
+				collapsed: false,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "move_cursor": {
+			const q = model.request.questions[model.activeTab];
+			const rowCount = q ? optionRowCountForQuestion(q) : 3; // Submit tab: [Submit, Decline, Cancel]
+			if (rowCount <= 0) return model;
+			const cur = model.cursorByTab[model.activeTab] ?? 0;
+			const next = (cur + msg.delta + rowCount * 100) % rowCount;
+			return {
+				...model,
+				cursorByTab: { ...model.cursorByTab, [model.activeTab]: next },
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_cursor": {
+			const q = model.request.questions[model.activeTab];
+			const rowCount = q ? optionRowCountForQuestion(q) : 3;
+			const clamped = Math.max(0, Math.min(Math.max(0, rowCount - 1), Math.floor(msg.index)));
+			return {
+				...model,
+				cursorByTab: { ...model.cursorByTab, [model.activeTab]: clamped },
+				revision: model.revision + 1,
+			};
+		}
+
+		case "select_single": {
+			const qIdx = model.request.questions.findIndex((q) => q.id === msg.questionId);
+			if (qIdx === -1) return model;
+			const q = model.request.questions[qIdx]!;
+			if (q.type !== "single") return model;
+			if (msg.value !== null && !q.options.some((o) => o.value === msg.value)) return model;
+
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			const nextDraft: QuestionDraft = {
+				...prev,
+				singleSelected: msg.value,
+				customEnabled: msg.value === null ? prev.customEnabled : false,
+			};
+			const nextTab =
+				msg.advance && model.activeTab === qIdx
+					? Math.min(submitTabIndex(model.request), qIdx + 1)
+					: model.activeTab;
+
+			return {
+				...model,
+				activeTab: nextTab,
+				inputMode: nextTab !== model.activeTab ? defaultInputModeForTab(model.request, nextTab) : "navigate",
+				drafts: { ...model.drafts, [q.id]: nextDraft },
+				validationErrors: clearValidationError(model.validationErrors, q.id),
+				revision: model.revision + 1,
+			};
+		}
+
+		case "toggle_multi": {
+			const q = model.request.questions.find((item) => item.id === msg.questionId);
+			if (!q || q.type !== "multi") return model;
+			if (!q.options.some((o) => o.value === msg.value)) return model;
+
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			const exists = prev.multiSelected.includes(msg.value);
+			let nextSelected: string[];
+			let statusNote = model.statusNote;
+			if (exists) {
+				nextSelected = prev.multiSelected.filter((v) => v !== msg.value);
+			} else {
+				const customCount = q.allowCustom && prev.customText.trim().length > 0 ? 1 : 0;
+				if (q.maxSelections !== undefined && prev.multiSelected.length + customCount >= q.maxSelections) {
+					return {
+						...model,
+						statusNote: `At most ${q.maxSelections} selection(s) allowed for ${q.label}.`,
+						revision: model.revision + 1,
+					};
+				}
+				nextSelected = [...prev.multiSelected, msg.value];
+				statusNote = undefined;
+			}
+
+			return {
+				...model,
+				drafts: { ...model.drafts, [q.id]: { ...prev, multiSelected: nextSelected } },
+				validationErrors: clearValidationError(model.validationErrors, q.id),
+				statusNote,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_confirm": {
+			const qIdx = model.request.questions.findIndex((q) => q.id === msg.questionId);
+			if (qIdx === -1) return model;
+			const q = model.request.questions[qIdx]!;
+			if (q.type !== "confirm") return model;
+
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			const nextDraft: QuestionDraft = {
+				...prev,
+				confirmed: msg.confirmed,
+			};
+			const nextTab =
+				msg.advance && model.activeTab === qIdx
+					? Math.min(submitTabIndex(model.request), qIdx + 1)
+					: model.activeTab;
+
+			return {
+				...model,
+				activeTab: nextTab,
+				inputMode: nextTab !== model.activeTab ? defaultInputModeForTab(model.request, nextTab) : "navigate",
+				drafts: { ...model.drafts, [q.id]: nextDraft },
+				validationErrors: clearValidationError(model.validationErrors, q.id),
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_text": {
+			const q = model.request.questions.find((item) => item.id === msg.questionId);
+			if (!q || q.type !== "text") return model;
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			return {
+				...model,
+				drafts: { ...model.drafts, [q.id]: { ...prev, textValue: msg.value } },
+				validationErrors: clearValidationError(model.validationErrors, q.id),
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_custom_text": {
+			const q = model.request.questions.find((item) => item.id === msg.questionId);
+			if (!q || q.type === "text" || !q.allowCustom) return model;
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			const hasCustom = msg.text.trim().length > 0;
+			const nextDraft: QuestionDraft = {
+				...prev,
+				customText: msg.text,
+				customEnabled: msg.enable ?? hasCustom,
+				// In single-select, entering custom text supersedes any fixed option; in multi-select, custom merges with checked options!
+				singleSelected: q.type === "single" && hasCustom ? null : prev.singleSelected,
+			};
+			return {
+				...model,
+				drafts: { ...model.drafts, [q.id]: nextDraft },
+				validationErrors: clearValidationError(model.validationErrors, q.id),
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_question_note": {
+			const q = model.request.questions.find((item) => item.id === msg.questionId);
+			if (!q) return model;
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			return {
+				...model,
+				drafts: { ...model.drafts, [q.id]: { ...prev, note: msg.note } },
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_global_note": {
+			if (!model.request.allowGlobalNote) return model;
+			return {
+				...model,
+				globalNote: msg.note,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_decline_reason": {
+			return {
+				...model,
+				declineReasonDraft: msg.reason,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "enter_mode": {
+			return {
+				...model,
+				inputMode: msg.mode,
+				collapsed: false,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "exit_mode": {
+			const q = model.request.questions[model.activeTab];
+			const fallback: InterviewInputMode = q?.type === "text" && model.inputMode !== "custom" ? "custom" : "navigate";
+			return {
+				...model,
+				inputMode: fallback,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "toggle_collapse": {
+			return {
+				...model,
+				collapsed: !model.collapsed,
+				inputMode: !model.collapsed ? "navigate" : defaultInputModeForTab(model.request, model.activeTab),
+				revision: model.revision + 1,
+			};
+		}
+
+		case "glimpse_status": {
+			// Closing the Glimpse enhancement window NEVER cancels the interview; drafts remain live in TUI!
+			const note =
+				msg.state === "open"
+					? "Glimpse window open (synced with TUI)."
+					: msg.state === "closed" && model.glimpseState === "open"
+						? "Glimpse window closed; drafts kept in TUI."
+						: msg.state === "error" && msg.error
+							? `Glimpse unavailable: ${msg.error}`
+							: model.statusNote;
+			return {
+				...model,
+				glimpseState: msg.state,
+				glimpseError: msg.state === "error" ? msg.error : undefined,
+				statusNote: note,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "set_status_note": {
+			return {
+				...model,
+				statusNote: msg.note,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "apply_external_draft": {
+			const nextDrafts: Record<string, QuestionDraft> = { ...model.drafts };
+			for (const q of model.request.questions) {
+				const patch = msg.drafts[q.id];
+				if (!patch) continue;
+				const base = nextDrafts[q.id] ?? createEmptyDraft(q);
+				nextDrafts[q.id] = sanitizeDraftPatch(q, base, patch);
+			}
+			const nextGlobalNote =
+				model.request.allowGlobalNote && typeof msg.globalNote === "string" ? msg.globalNote : model.globalNote;
+			const nextTab =
+				typeof msg.activeTab === "number" ? clampTab(model.request, msg.activeTab) : model.activeTab;
+
+			return {
+				...model,
+				activeTab: nextTab,
+				drafts: nextDrafts,
+				globalNote: nextGlobalNote,
+				validationErrors: {},
+				revision: model.revision + 1,
+			};
+		}
+
+		case "submit": {
+			const errors = validateDraftForSubmit(model.request, model.drafts);
+			const invalidIds = Object.keys(errors);
+			if (invalidIds.length > 0) {
+				const firstInvalidIdx = model.request.questions.findIndex((q) => q.id === invalidIds[0]);
+				const targetTab = firstInvalidIdx >= 0 ? firstInvalidIdx : model.activeTab;
+				return {
+					...model,
+					activeTab: targetTab,
+					inputMode: defaultInputModeForTab(model.request, targetTab),
+					collapsed: false,
+					validationErrors: errors,
+					statusNote: errors[invalidIds[0]!] ?? "Please complete required questions.",
+					revision: model.revision + 1,
+				};
+			}
+
+			return {
+				...model,
+				validationErrors: {},
+				settled: { action: "accept", surface: msg.surface },
+				revision: model.revision + 1,
+			};
+		}
+
+		case "decline": {
+			const reason = (msg.reason ?? model.declineReasonDraft).trim();
+			return {
+				...model,
+				settled: {
+					action: "decline",
+					surface: msg.surface,
+					...(reason ? { reason } : {}),
+				},
+				revision: model.revision + 1,
+			};
+		}
+
+		case "cancel": {
+			const reason = msg.reason?.trim();
+			return {
+				...model,
+				settled: {
+					action: "cancel",
+					surface: msg.surface,
+					...(reason ? { reason } : {}),
+				},
+				revision: model.revision + 1,
+			};
+		}
+	}
+}
+
+export function extractAcceptedAnswers(model: InterviewModel) {
+	return buildAnswersFromDrafts(model.request, model.drafts);
+}

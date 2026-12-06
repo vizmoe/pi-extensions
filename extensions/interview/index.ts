@@ -1,0 +1,302 @@
+import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { type Component, sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	BTW_VIEWPORT_EVENT,
+	BTW_VIEWPORT_REQUEST_EVENT,
+	type BtwViewportPayload,
+} from "../shared/btw-protocol.ts";
+import { ICONS, iconGap, paintTone, renderSep } from "../shared/icons.ts";
+import {
+	DEFAULT_INTERVIEW_CONFIG,
+	type GlimpseMode,
+	type InterviewConfig,
+	loadInterviewConfig,
+	probeInterviewCapabilities,
+} from "./config.ts";
+import { InterviewQueue, runInterview } from "./controller.ts";
+import {
+	formatAnswerSummary,
+	formatInterviewResultForModel,
+	INTERVIEW_OUTPUT_SCHEMA,
+	INTERVIEW_PARAMS_SCHEMA,
+	type InterviewOutcome,
+	type InterviewRequest,
+	type InterviewToolParams,
+	normalizeInterviewRequest,
+	outcomeToStructuredContent,
+	prepareInterviewArguments,
+} from "./schema.ts";
+
+export interface InterviewToolDetails {
+	request: InterviewRequest;
+	outcome: InterviewOutcome;
+}
+
+function truncateAscii(text: string, maxCols: number): string {
+	if (maxCols <= 0) return "";
+	if (visibleWidth(text) <= maxCols) return text;
+	if (maxCols <= 3) return ".".repeat(maxCols);
+	return `${sliceByColumn(text, 0, maxCols - 3, true)}...`;
+}
+
+function styledIcon(theme: Theme, icon: string, color: Parameters<typeof paintTone>[1]): string {
+	return `${paintTone(theme, color, icon)}${iconGap(icon)}`;
+}
+
+function makeSimpleComponent(renderFn: (width: number) => string[]): Component {
+	return {
+		invalidate() {},
+		render(width: number): string[] {
+			const safeW = Math.max(16, width);
+			return renderFn(safeW).map((line) =>
+				visibleWidth(line) > safeW ? sliceByColumn(line, 0, safeW, true) : line,
+			);
+		},
+	};
+}
+
+export function buildDemoInterviewRequest(): InterviewRequest {
+	return normalizeInterviewRequest({
+		title: "Pi Interview Demo",
+		description: "Verify single-select, multi-select, text, confirm, custom answers, and optional Glimpse handoff.",
+		questions: [
+			{
+				id: "strategy",
+				type: "single",
+				label: "Strategy",
+				question: "Which caching layer should we add to the API client?",
+				options: [
+					{
+						label: "In-memory LRU",
+						value: "lru",
+						description: "Zero external dependencies; fast per-process cache.",
+						preview: "const cache = new Map<string, Entry>();\n// bounded LRU eviction",
+					},
+					{
+						label: "Disk JSON cache",
+						value: "disk",
+						description: "Survives restarts; slightly higher read/write latency.",
+					},
+				],
+				recommended: ["lru"],
+				allowCustom: true,
+			},
+			{
+				id: "checks",
+				type: "multi",
+				label: "Checks",
+				question: "Which verification checks should run before shipping?",
+				options: [
+					{ label: "Unit tests", value: "unit" },
+					{ label: "Integration tests", value: "integration" },
+					{ label: "Visual audit", value: "visual" },
+				],
+				recommended: ["unit"],
+				allowCustom: true,
+			},
+			{
+				id: "notes",
+				type: "text",
+				label: "Constraint",
+				question: "Any naming convention or hard constraint to preserve?",
+				placeholder: "e.g. keep zero-subprocess invariant",
+				required: false,
+			},
+			{
+				id: "proceed",
+				type: "confirm",
+				label: "Confirm",
+				question: "Proceed with implementation after reviewing these choices?",
+				confirmLabel: "Proceed",
+				cancelLabel: "Hold",
+				defaultConfirm: true,
+				allowCustom: true,
+			},
+		],
+	});
+}
+
+export default function interviewExtension(pi: ExtensionAPI): void {
+	let config: InterviewConfig = { ...DEFAULT_INTERVIEW_CONFIG };
+	const queue = new InterviewQueue();
+	let btwOccludedRightCols = 0;
+
+	pi.events.on(BTW_VIEWPORT_EVENT, (payload) => {
+		const vp = payload as Partial<BtwViewportPayload> | undefined;
+		if (!vp || vp.version !== 1) return;
+		btwOccludedRightCols =
+			vp.open && vp.mode === "split" && typeof vp.occludedRightCols === "number" && vp.occludedRightCols > 0
+				? Math.floor(vp.occludedRightCols)
+				: 0;
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		const cwd = ctx.sessionManager.getCwd() || ctx.cwd;
+		config = loadInterviewConfig(cwd, ctx.isProjectTrusted());
+		pi.events.emit(BTW_VIEWPORT_REQUEST_EVENT, { version: 1 });
+	});
+
+	pi.registerTool<typeof INTERVIEW_PARAMS_SCHEMA, InterviewToolDetails>({
+		name: "interview",
+		label: "Interview",
+		description:
+			"Ask the user a structured questionnaire (single-select, multi-select, text, confirm, plus custom free-text answers and notes) in a Terminal-first TUI with optional Glimpse native WebView progressive enhancement. Returns a Three-Action outcome: accept (with validated answers), decline (user refused/redirected), or cancel (aborted).",
+		promptSnippet:
+			"interview — Ask the user a batched structured questionnaire (single, multi, text, confirm, custom) when requirements are genuinely ambiguous.",
+		promptGuidelines: [
+			"Use `interview` only for material ambiguity, divergent architectural trade-offs, or irreversible choices — never ask what you can verify by reading project files.",
+			"Batch related questions into a single `interview` call (typically 1-4 questions) with concise labels, concrete trade-off descriptions, and a recommended choice when one clearly leads.",
+			"Always respect the three-action response: on `accept`, honor both selected options and any `customText`/`note`/`globalNote`; on `decline`, do not guess silently; on `cancel`, stop and let the user steer.",
+		],
+		executionMode: "sequential",
+		parameters: INTERVIEW_PARAMS_SCHEMA,
+		outputSchema: INTERVIEW_OUTPUT_SCHEMA,
+		prepareArguments: prepareInterviewArguments,
+
+		async execute(
+			_toolCallId: string,
+			params: InterviewToolParams,
+			signal: AbortSignal | undefined,
+			_onUpdate,
+			ctx,
+		): Promise<AgentToolResult<InterviewToolDetails>> {
+			const request = normalizeInterviewRequest(params);
+			if (!config.enabled) {
+				const outcome: InterviewOutcome = {
+					action: "decline",
+					surface: "noninteractive",
+					reason: "pi-interview is disabled by configuration.",
+					elapsedMs: 0,
+				};
+				return {
+					content: [{ type: "text", text: formatInterviewResultForModel(request, outcome) }],
+					details: { request, outcome },
+					structuredContent: outcomeToStructuredContent(outcome),
+				};
+			}
+
+			const outcome = await runInterview(request, ctx, {
+				config,
+				signal,
+				queue,
+				getOccludedRightCols: () => btwOccludedRightCols,
+			});
+
+			return {
+				content: [{ type: "text", text: formatInterviewResultForModel(request, outcome) }],
+				details: { request, outcome },
+				structuredContent: outcomeToStructuredContent(outcome),
+			};
+		},
+
+		renderCall(args: InterviewToolParams, theme: Theme): Component {
+			const request = normalizeInterviewRequest(args);
+			return makeSimpleComponent((width) => {
+				const sep = renderSep(theme);
+				const lead = `${styledIcon(theme, ICONS.progress, "accent")}${theme.fg("text", "interview")}`;
+				const count = theme.fg("dim", `${request.questions.length}q`);
+				const labels = request.questions.map((q) => q.label).join(", ");
+				const titleText = theme.fg("muted", truncateAscii(request.title, Math.max(8, Math.floor(width * 0.45))));
+				const base = `${lead}${sep}${titleText}${sep}${count}`;
+				const rem = width - visibleWidth(base) - visibleWidth(sep);
+				if (rem >= 10) {
+					return [`${base}${sep}${theme.fg("dim", truncateAscii(labels, rem))}`];
+				}
+				return [base];
+			});
+		},
+
+		renderResult(result: AgentToolResult<InterviewToolDetails>, options, theme: Theme): Component {
+			const details = result.details;
+			if (!details?.request || !details?.outcome) {
+				const fallback = result.content.find((c) => c.type === "text")?.text ?? "Interview finished.";
+				return makeSimpleComponent((width) => [theme.fg("muted", truncateAscii(fallback, width))]);
+			}
+
+			const { request, outcome } = details;
+			return makeSimpleComponent((width) => {
+				const sep = renderSep(theme);
+				const lines: string[] = [];
+
+				if (outcome.action === "accept") {
+					const head = `${styledIcon(theme, ICONS.clean, "success")}${theme.fg("success", "accepted")}${sep}${theme.fg("text", truncateAscii(request.title, Math.max(8, width - 28)))}${sep}${theme.fg("dim", outcome.surface)}`;
+					lines.push(head);
+					const maxVisible = options.expanded ? request.questions.length : Math.min(4, request.questions.length);
+					for (let i = 0; i < maxVisible; i++) {
+						const q = request.questions[i]!;
+						const ans = outcome.answers[q.id];
+						const prefix = `  ${theme.fg("muted", `${q.label}:`)} `;
+						const summary = formatAnswerSummary(q, ans);
+						lines.push(`${prefix}${theme.fg("text", truncateAscii(summary, Math.max(8, width - visibleWidth(prefix))))}`);
+						if (options.expanded && ans?.note) {
+							lines.push(`    ${theme.fg("dim", `note: ${truncateAscii(ans.note, Math.max(8, width - 10))}`)}`);
+						}
+					}
+					if (!options.expanded && request.questions.length > maxVisible) {
+						lines.push(theme.fg("dim", `  +${request.questions.length - maxVisible} more answer(s)`));
+					}
+					if (outcome.globalNote) {
+						lines.push(`  ${theme.fg("dim", `global note: ${truncateAscii(outcome.globalNote, Math.max(8, width - 15))}`)}`);
+					}
+				} else if (outcome.action === "decline") {
+					const head = `${styledIcon(theme, ICONS.warning, "amber")}${paintTone(theme, "amber", "declined")}${sep}${theme.fg("muted", truncateAscii(request.title, Math.max(8, width - 28)))}${sep}${theme.fg("dim", outcome.surface)}`;
+					lines.push(head);
+					if (outcome.reason) {
+						lines.push(`  ${theme.fg("muted", truncateAscii(outcome.reason, Math.max(8, width - 4)))}`);
+					}
+				} else {
+					const head = `${styledIcon(theme, ICONS.failed, "dim")}${theme.fg("dim", "cancelled")}${sep}${theme.fg("muted", truncateAscii(request.title, Math.max(8, width - 28)))}${sep}${theme.fg("dim", outcome.surface)}`;
+					lines.push(head);
+					if (outcome.reason) {
+						lines.push(`  ${theme.fg("dim", truncateAscii(outcome.reason, Math.max(8, width - 4)))}`);
+					}
+				}
+
+				return lines;
+			});
+		},
+	});
+
+	pi.registerCommand("interview", {
+		description: "Inspect pi-interview status, toggle Glimpse mode, or run interactive demo (/interview [status|glimpse <on-demand|auto|off>|demo])",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const sub = (tokens[0] ?? "status").toLowerCase();
+
+			if (sub === "glimpse") {
+				const next = tokens[1]?.toLowerCase() as GlimpseMode | undefined;
+				if (next !== "on-demand" && next !== "auto" && next !== "off") {
+					ctx.ui.notify("Usage: /interview glimpse <on-demand|auto|off>", "warning");
+					return;
+				}
+				config = { ...config, glimpse: next };
+				ctx.ui.notify(`pi-interview glimpse mode -> ${next}`, "info");
+				return;
+			}
+
+			if (sub === "demo") {
+				const demoReq = buildDemoInterviewRequest();
+				const outcome = await runInterview(demoReq, ctx, {
+					config,
+					queue,
+					getOccludedRightCols: () => btwOccludedRightCols,
+				});
+				ctx.ui.notify(formatInterviewResultForModel(demoReq, outcome), outcome.action === "accept" ? "info" : "warning");
+				return;
+			}
+
+			const caps = await probeInterviewCapabilities({
+				mode: ctx.mode,
+				hasUI: ctx.hasUI,
+				config,
+			});
+			const summary = [
+				`pi-interview (${config.enabled ? "enabled" : "disabled"})`,
+				`mode=${caps.mode} hasUI=${caps.hasUI} transport=${caps.recommendedTransport}`,
+				`glimpse=${config.glimpse} available=${caps.glimpseAvailable} (${caps.glimpseReason})`,
+				`safeAreaRightCols=${btwOccludedRightCols}`,
+			].join(" | ");
+			ctx.ui.notify(summary, "info");
+		},
+	});
+}

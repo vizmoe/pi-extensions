@@ -4,6 +4,15 @@ Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-wor
 
 1. **`statusline`** (`extensions/statusline/index.ts`): Minimalist responsive multi-line statusline with native Magpie + built-in provider quotas, TTFT/execution supervision, pure-TS `.git` reader, and `pi-subagents` + `pi-btw` unified cost attribution.
 2. **`pi-btw`** (`extensions/btw/index.ts`): Prefix-sharing session fork & promotable dual-workspace sidechain (`/btw`, `/side`) with execution-boundary read-only gating, mid-execution fork surgery, tree-anchored persistence & search, `pi-subagents` promotion with worktree conflict protection, multi-model debate, and Pi fullscreen split-pane interaction.
+3. **`pi-interview`** (`extensions/interview/index.ts`): Terminal-first structured elicitation tool (`interview`) supporting `single`, `multi`, `text`, `confirm`, mixed-initiative custom answers, per-question/global notes, three-action responses (`accept` / `decline` / `cancel`), RPC & non-interactive fallbacks, and optional [Glimpse](https://github.com/HazAT/glimpse) native WebView progressive enhancement.
+
+## `pi-interview` Highlights
+
+- **Tool-Boundary Form Elicitation & Three-Action Outcomes**: Registers `interview` (`executionMode: "sequential"`, TypeBox `parameters` + `outputSchema`, forgiving `prepareArguments`) returning explicit `accept` (validated `structuredContent`), `decline` (with optional user redirection reason), or `cancel`.
+- **Single-Source MVU State & Structured Concurrency**: Pure Model–View–Update reducer (`extensions/interview/state.ts`) drives both the Terminal-first TUI and optional Glimpse native WebView with live bidirectional draft sync; closing the Glimpse window returns drafts to TUI without cancelling, while submitting or aborting on either surface atomically tears down the sibling.
+- **Runtime Capability Negotiation**: Routes automatically across `TUI (+ optional dynamic glimpseui)` → `TUI only` → `RPC select/confirm/input fallback` → `noninteractive` (preseeded answers, defaults policy, or structured refusal), skipping local Glimpse automatically on SSH/headless sessions while keeping `extensions/` 100% free of direct `child_process` imports.
+- **Security & Host Coordination**: Escapes untrusted model text and enforces nonce-based CSP (`default-src 'none'`) + host-side message validation in Glimpse; coordinates with `pi-statusline` (`awaiting_input` / OSC 7501 `blocked: { kind: "question" }`), `pi-btw` Safe Area (`occludedRightCols`), and shared zero-bold Nerd Font design tokens.
+- **Slash Commands**: `/interview status`, `/interview glimpse <on-demand|auto|off>`, and `/interview demo`.
 
 ## `pi-btw` Highlights
 
