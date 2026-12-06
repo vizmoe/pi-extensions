@@ -1,10 +1,12 @@
-import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { OutputRateSnapshot, RoundUsageSnapshot, SessionUsageSnapshot } from "./types.ts";
+import type { OutputRateSnapshot, RoundUsageSnapshot, SessionUsageSnapshot, TtftSnapshot } from "./types.ts";
 
 type SessionReader = ExtensionContext["sessionManager"];
 
 const MIN_DURATION_MS = 20;
+const STALL_THRESHOLD_MS = 1_000;
+const STREAM_CONTEXT_THROTTLE_MS = 400;
 const MAX_SANE_ROUND_WALL_MS = 12 * 3_600_000;
 const COMPLETED_STOP_REASONS = new Set<string>(["stop", "toolUse", "length"]);
 
@@ -231,6 +233,15 @@ export function computeLatestOutputRate(
  */
 export class UsageTracker {
 	private activeStartMs: number | undefined;
+	private activeTurnStartMs: number | undefined;
+	private firstAnyTokenMs: number | undefined;
+	private firstVisibleTokenMs: number | undefined;
+	private lastDeltaMs: number | undefined;
+	private activeStallCount = 0;
+	private activeStallDurationMs = 0;
+	private liveTtft: TtftSnapshot | undefined;
+	private liveStreamContextTokens: number | undefined;
+	private lastStreamContextEmitMs = 0;
 	private liveRoundStartMs: number | undefined;
 	private liveRoundActiveUserId: string | undefined;
 	private readonly liveRoundDurations = new Map<string, number>();
@@ -241,16 +252,31 @@ export class UsageTracker {
 				sessionTotal: SessionUsageSnapshot;
 				lastRound: RoundUsageSnapshot | undefined;
 				outputRate: OutputRateSnapshot | undefined;
+				ttft: TtftSnapshot | undefined;
+				liveStreamContextTokens: number | undefined;
 		  }
 		| undefined;
 
 	reset(): void {
 		this.activeStartMs = undefined;
+		this.activeTurnStartMs = undefined;
+		this.resetActiveStream();
+		this.liveTtft = undefined;
 		this.liveRoundStartMs = undefined;
 		this.liveRoundActiveUserId = undefined;
 		this.liveRoundDurations.clear();
 		this.liveRate = undefined;
 		this.invalidate();
+	}
+
+	private resetActiveStream(): void {
+		this.firstAnyTokenMs = undefined;
+		this.firstVisibleTokenMs = undefined;
+		this.lastDeltaMs = undefined;
+		this.activeStallCount = 0;
+		this.activeStallDurationMs = 0;
+		this.liveStreamContextTokens = undefined;
+		this.lastStreamContextEmitMs = 0;
 	}
 
 	invalidate(): void {
@@ -264,7 +290,14 @@ export class UsageTracker {
 		this.invalidate();
 	}
 
+	onTurnStart(nowMs = performance.now()): void {
+		this.activeTurnStartMs = nowMs;
+		this.resetActiveStream();
+	}
+
 	onAgentSettled(branchEntries: readonly SessionEntry[], nowMs = performance.now()): void {
+		this.activeTurnStartMs = undefined;
+		this.liveStreamContextTokens = undefined;
 		if (this.liveRoundStartMs === undefined) return;
 		const elapsedMs = Math.max(0, Math.round(nowMs - this.liveRoundStartMs));
 		this.liveRoundStartMs = undefined;
@@ -280,15 +313,124 @@ export class UsageTracker {
 	onMessageStart(role: string, nowMs = performance.now()): void {
 		if (role === "assistant") {
 			this.activeStartMs = nowMs;
+			if (this.activeTurnStartMs === undefined) {
+				this.activeTurnStartMs = nowMs;
+			}
+			this.resetActiveStream();
 		}
+	}
+
+	/**
+	 * Track live TTFT, first visible text latency, mid-stream stalls (>=1s gaps),
+	 * and throttled streaming context token estimates during assistant streaming.
+	 * Returns `true` only when a statusline-visible metric changed.
+	 */
+	onMessageUpdate(event: AssistantMessageEvent, nowMs = performance.now()): boolean {
+		let changed = false;
+
+		if (
+			(event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") &&
+			typeof event.delta === "string" &&
+			event.delta.length > 0
+		) {
+			const startRef = this.activeTurnStartMs ?? this.activeStartMs;
+			if (this.firstAnyTokenMs === undefined && startRef !== undefined) {
+				this.firstAnyTokenMs = nowMs;
+				const ttftMs = Math.max(1, Math.round(nowMs - startRef));
+				this.liveTtft = {
+					ttftMs,
+					stallCount: 0,
+					stallDurationMs: 0,
+					modelId: event.partial?.model,
+				};
+				changed = true;
+			} else if (this.lastDeltaMs !== undefined) {
+				const gap = nowMs - this.lastDeltaMs;
+				if (gap >= STALL_THRESHOLD_MS) {
+					this.activeStallCount += 1;
+					this.activeStallDurationMs += Math.round(gap);
+					if (this.liveTtft) {
+						this.liveTtft = {
+							...this.liveTtft,
+							stallCount: this.activeStallCount,
+							stallDurationMs: this.activeStallDurationMs,
+						};
+						changed = true;
+					}
+				}
+			}
+
+			if (
+				(event.type === "text_delta" || event.type === "toolcall_delta") &&
+				this.firstVisibleTokenMs === undefined &&
+				startRef !== undefined
+			) {
+				this.firstVisibleTokenMs = nowMs;
+				if (this.firstAnyTokenMs !== undefined && nowMs > this.firstAnyTokenMs && this.liveTtft) {
+					const firstTextMs = Math.max(this.liveTtft.ttftMs + 1, Math.round(nowMs - startRef));
+					this.liveTtft = {
+						...this.liveTtft,
+						firstTextMs,
+					};
+				}
+			}
+
+			this.lastDeltaMs = nowMs;
+		}
+
+		// Absorb streaming context token estimates cleanly (throttled to avoid per-token churn)
+		const partialUsage = "partial" in event ? event.partial?.usage : undefined;
+		if (partialUsage) {
+			const total =
+				finiteNonNeg(partialUsage.totalTokens) ||
+				finiteNonNeg(partialUsage.input) +
+					finiteNonNeg(partialUsage.output) +
+					finiteNonNeg(partialUsage.cacheRead) +
+					finiteNonNeg(partialUsage.cacheWrite);
+			if (total > 0 && total !== this.liveStreamContextTokens) {
+				const isFirst = this.liveStreamContextTokens === undefined;
+				this.liveStreamContextTokens = total;
+				if (isFirst || nowMs - this.lastStreamContextEmitMs >= STREAM_CONTEXT_THROTTLE_MS) {
+					this.lastStreamContextEmitMs = nowMs;
+					changed = true;
+				}
+			}
+		}
+
+		if (changed) {
+			this.invalidate();
+		}
+		return changed;
 	}
 
 	onMessageEnd(message: { role: string }, nowMs = performance.now()): boolean {
 		if (message.role !== "assistant") return false;
 		const assistant = message as AssistantMessage;
+		const startRef = this.activeTurnStartMs ?? this.activeStartMs;
 		const measuredDuration =
 			this.activeStartMs !== undefined ? Math.max(0, Math.round(nowMs - this.activeStartMs)) : undefined;
+
+		// Non-streaming provider fallback: if no deltas arrived before message_end on a completed reply
+		if (this.firstAnyTokenMs === undefined && COMPLETED_STOP_REASONS.has(assistant.stopReason)) {
+			const fallbackTtft =
+				startRef !== undefined
+					? Math.max(1, Math.round(nowMs - startRef))
+					: finiteNonNeg(assistant.durationMs) > 0
+						? Math.round(finiteNonNeg(assistant.durationMs))
+						: undefined;
+			if (fallbackTtft !== undefined && fallbackTtft > 0) {
+				this.liveTtft = {
+					ttftMs: fallbackTtft,
+					stallCount: 0,
+					stallDurationMs: 0,
+					modelId: assistant.model,
+				};
+			}
+		}
+
 		this.activeStartMs = undefined;
+		this.activeTurnStartMs = undefined;
+		this.resetActiveStream();
 
 		const rate = outputRateFromAssistantMessage(assistant, measuredDuration);
 		if (rate) {
@@ -302,12 +444,18 @@ export class UsageTracker {
 		sessionTotal: SessionUsageSnapshot;
 		lastRound: RoundUsageSnapshot | undefined;
 		outputRate: OutputRateSnapshot | undefined;
+		ttft: TtftSnapshot | undefined;
+		liveStreamContextTokens: number | undefined;
 	} {
 		const entries = sessionManager.getEntries();
 		const sessionId = sessionManager.getSessionId();
 		const leafId = sessionManager.getLeafId() ?? "";
 		const liveDurSig = this.liveRoundStartMs !== undefined ? `live` : `${this.liveRoundDurations.size}`;
-		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveDurSig}`;
+		const ttftSig = this.liveTtft
+			? `${this.liveTtft.ttftMs}:${this.liveTtft.stallCount}:${this.liveTtft.stallDurationMs}`
+			: "";
+		const streamCtxSig = this.liveStreamContextTokens ?? 0;
+		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveDurSig}|${ttftSig}|${streamCtxSig}`;
 
 		if (this.cachedResult && this.cachedKey === key && this.liveRoundStartMs === undefined) {
 			return this.cachedResult;
@@ -335,6 +483,8 @@ export class UsageTracker {
 			sessionTotal: computeSessionUsage(entries),
 			lastRound,
 			outputRate: computeLatestOutputRate(branch, this.liveRate),
+			ttft: this.liveTtft,
+			liveStreamContextTokens: this.liveStreamContextTokens,
 		};
 		this.cachedKey = key;
 		this.cachedResult = result;

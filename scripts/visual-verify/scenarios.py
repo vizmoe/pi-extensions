@@ -5,6 +5,7 @@ Each scenario runs real Pi 1.8.0 in an isolated PTY and returns structured captu
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ from terminal import (
     make_temp_agent_dir,
     run_git,
     run_pi_pty,
+    run_pi_pty_session,
 )
 
 
@@ -308,15 +310,15 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
         footer_rows = sc.slice_rows(f0, f1)
         ctx.render_png(
             "s02_rich_session_active.png",
-            title="S02 · Full-Load Active Session (3-Zone Line 1 + Subagents + Session Tag)",
-            subtitle="pi 1.8.0 · 180×22 · High context 86.2% + billing + 68.4 tok/s + 2 active subagents",
+            title="S02 · Full-Load Active Session (Stratified 3-Row Default + 2 Subagents)",
+            subtitle="pi 1.8.0 · 180×22 · Row 1 Control · Row 2 Dedicated Telemetry · Row 3 Workspace · Rows 4-5 Subagents",
             rows=sc.slice_rows(t0, t1),
         )
         return {
             "footerLines": [sc.row_text(r) for r in range(f0, f1)],
             "exitCode": rc,
             "checks": audit_footer_grids([(180, footer_rows)], ctx.wide_icons, rc),
-            "notes": "High context 86.2% (red), high cache hit (green), 68.4 tok/s (green), session tag, 2 subagent rows",
+            "notes": "Stratified 3-row base (Control / dedicated Telemetry / Workspace) + high context 86.2% + 2 subagent rows",
         }
     finally:
         srv.close()
@@ -523,30 +525,30 @@ def _run_s08(ctx: RunContext) -> dict[str, Any]:
         common = ["--no-extensions", "--agent-dir", str(adir), "--session", str(rich_sess)]
         env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
 
-        s_bal, rc1 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, settle_sec=2.6)
-        s_cmp, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode compact\r")], settle_sec=2.4)
-        s_det, rc3 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode detailed\r")], settle_sec=2.4)
+        s_auto, rc1 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, settle_sec=2.6)
+        s_bal, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode balanced\r")], settle_sec=2.4)
+        s_cmp, rc3 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode compact\r")], settle_sec=2.4)
 
+        af0, af1 = find_footer_bounds(s_auto)
         bf0, bf1 = find_footer_bounds(s_bal)
         cf0, cf1 = find_footer_bounds(s_cmp)
-        df0, df1 = find_footer_bounds(s_det)
-        c_rows, b_rows, d_rows = s_cmp.slice_rows(cf0, cf1), s_bal.slice_rows(bf0, bf1), s_det.slice_rows(df0, df1)
+        c_rows, b_rows, a_rows = s_cmp.slice_rows(cf0, cf1), s_bal.slice_rows(bf0, bf1), s_auto.slice_rows(af0, af1)
         ctx.render_png(
             "s08_layout_modes.png",
-            title="S08 · Interactive Layout Modes (compact / balanced / detailed)",
+            title="S08 · Interactive Layout Modes (compact / balanced / auto 3-row)",
             subtitle="pi 1.8.0 · 140 cols · Live `/statusline mode` switching",
             sections=[
                 {"label": "1) compact (1 line via `/statusline mode compact`)", "rows": c_rows},
-                {"label": "2) balanced (2 lines · default)", "rows": b_rows},
-                {"label": "3) detailed (3 lines via `/statusline mode detailed`)", "rows": d_rows},
+                {"label": "2) balanced (2 lines via `/statusline mode balanced`)", "rows": b_rows},
+                {"label": "3) auto (3 stratified lines · default with dedicated Telemetry row)", "rows": a_rows},
             ],
         )
         rc = max(rc1, rc2, rc3)
         return {
-            "footerLines": [s_cmp.row_text(r) for r in range(cf0, cf1)] + [s_bal.row_text(r) for r in range(bf0, bf1)] + [s_det.row_text(r) for r in range(df0, df1)],
+            "footerLines": [s_cmp.row_text(r) for r in range(cf0, cf1)] + [s_bal.row_text(r) for r in range(bf0, bf1)] + [s_auto.row_text(r) for r in range(af0, af1)],
             "exitCode": rc,
-            "checks": audit_footer_grids([(140, c_rows), (140, b_rows), (140, d_rows)], ctx.wide_icons, rc),
-            "notes": "Live PTY stdin `/statusline mode compact` (1 line) & `detailed` (3 lines)",
+            "checks": audit_footer_grids([(140, c_rows), (140, b_rows), (140, a_rows)], ctx.wide_icons, rc),
+            "notes": "Live PTY stdin `/statusline mode compact` (1 line), `balanced` (2 lines), and `auto` default (3 stratified lines)",
         }
     finally:
         srv.close()
@@ -857,22 +859,194 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _run_s12(ctx: RunContext) -> dict[str, Any]:
+    """Live Pi 1.8.0 fullscreen E2E: real streaming TTFT on Row 2 + SGR mouse hover/click/OSC 52."""
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s12-"))
+    srv = MockMagpieServer(make_codex_payload(), chat_ttft_sec=0.35)
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        # Override models.json inside isolated temp agent dir to route streaming completions to MockMagpieServer
+        models_file = adir / "models.json"
+        if models_file.is_symlink() or models_file.exists():
+            models_file.unlink()
+        models_file.write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "magpie": {
+                            "api": "openai-completions",
+                            "apiKey": "mock-key",
+                            "baseUrl": f"{srv.url}/v1",
+                            "models": [
+                                {
+                                    "id": "codex/gpt-6.2-astra",
+                                    "name": "GPT-6.2 Astra (Mock Stream)",
+                                    "reasoning": True,
+                                    "contextWindow": 500000,
+                                    "maxTokens": 32768,
+                                    "input": ["text"],
+                                    "cost": {"input": 2.0, "output": 8.0, "cacheRead": 0.2, "cacheWrite": 0},
+                                }
+                            ],
+                        }
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        captured: dict[str, Any] = {
+            "r1": [],
+            "r2": [],
+            "r3": [],
+            "lines": [],
+            "ttft_ok": False,
+            "hover_underline_ok": False,
+            "click_effects_ok": False,
+            "osc52_ok": False,
+        }
+
+        def find_token_cell(screen: Any, f0: int, f1: int, needle: str) -> tuple[int, int] | None:
+            for r in range(f0, f1):
+                txt = screen.row_text(r)
+                idx = txt.find(needle)
+                if idx >= 0:
+                    return (idx + 1, r + 1)  # 1-based SGR mouse coordinates
+            return None
+
+        def sgr_move(col1: int, row1: int) -> str:
+            return f"\x1b[<35;{col1};{row1}M"
+
+        def sgr_left_click(col1: int, row1: int) -> str:
+            return f"\x1b[<0;{col1};{row1}M\x1b[<0;{col1};{row1}m"
+
+        def driver(screen: Any, send_and_drain: Any) -> None:
+            # 1) Send a live prompt so Pi executes a real streaming turn (turn_start -> 350ms TTFT -> deltas -> end)
+            send_and_drain("ping\r", 2.2)
+            f0, f1 = find_footer_bounds(screen)
+            captured["r1"] = screen.slice_rows(f0, f1)
+            row_texts_1 = [screen.row_text(r) for r in range(f0, f1)]
+            captured["lines"].extend([f"[stream] {t}" for t in row_texts_1])
+            captured["ttft_ok"] = any("ttft" in t for t in row_texts_1)
+
+            # 2) Hover over active thinking badge (`max` or `high`) via SGR motion event -> verify subtle underline (SGR 4)
+            before_think_label = None
+            think_pos = None
+            for cand in ("max", "xhi", "high", "med", "low", "min", "off"):
+                pos = find_token_cell(screen, f0, f1, cand)
+                if pos is not None:
+                    before_think_label = cand
+                    think_pos = pos
+                    break
+
+            if think_pos and before_think_label:
+                send_and_drain(sgr_move(*think_pos), 0.35)
+                f0, f1 = find_footer_bounds(screen)
+                captured["r2"] = screen.slice_rows(f0, f1)
+                captured["lines"].extend([f"[hover] {screen.row_text(r)}" for r in range(f0, f1)])
+                r_idx = think_pos[1] - 1
+                c_idx = think_pos[0] - 1
+                if 0 <= r_idx < screen.rows and 0 <= c_idx < screen.cols:
+                    captured["hover_underline_ok"] = bool(screen.grid[r_idx][c_idx].underline)
+
+                # 3) Direct manipulation clicks: thinking cycle, quota toggle (remaining% -> used% + [used%]), cwd copy (OSC 52 + [copied])
+                send_and_drain(sgr_left_click(*think_pos), 0.3)
+
+            f0, f1 = find_footer_bounds(screen)
+            quota_pos = find_token_cell(screen, f0, f1, "12%")
+            if quota_pos:
+                send_and_drain(sgr_left_click(*quota_pos), 0.25)
+
+            f0, f1 = find_footer_bounds(screen)
+            cwd_pos = find_token_cell(screen, f0, f1, "demo-project")
+            if cwd_pos:
+                send_and_drain(sgr_left_click(*cwd_pos), 0.25)
+
+            f0, f1 = find_footer_bounds(screen)
+            captured["r3"] = screen.slice_rows(f0, f1)
+            row_texts_3 = [screen.row_text(r) for r in range(f0, f1)]
+            captured["lines"].extend([f"[click] {t}" for t in row_texts_3])
+            joined_3 = "\n".join(row_texts_3)
+            after_think_changed = before_think_label is not None and (f" {before_think_label} " not in row_texts_3[0])
+            captured["click_effects_ok"] = after_think_changed and ("88%" in joined_3) and ("[used%]" in joined_3) and ("[copied]" in joined_3)
+            expected_b64 = base64.b64encode(str(demo_repo.resolve()).encode("utf-8")).decode("ascii")
+            captured["osc52_ok"] = any(f"52;c;{expected_b64}" in ev for ev in screen.osc_events)
+
+        _, rc = run_pi_pty_session(
+            str(ctx.repo_root),
+            str(demo_repo),
+            160,
+            24,
+            extra_args=["--tui-mode", "fullscreen", "--no-session", "--no-extensions", "--agent-dir", str(adir)],
+            env_overrides=env,
+            settle_sec=2.5,
+            driver=driver,
+        )
+
+        batches = [(160, captured["r1"]), (160, captured["r2"]), (160, captured["r3"])]
+        checks = audit_footer_grids(batches, ctx.wide_icons, rc)
+        checks.extend([
+            {
+                "id": "live_ttft",
+                "label": "Live TTFT rendered",
+                "ok": bool(captured["ttft_ok"]),
+                "detail": "Row 2 TTFT present" if captured["ttft_ok"] else "Missing ttft on Row 2",
+            },
+            {
+                "id": "fullscreen_hover",
+                "label": "Fullscreen hover SGR 4",
+                "ok": bool(captured["hover_underline_ok"]),
+                "detail": "underline active on hovered segment" if captured["hover_underline_ok"] else "Hover underline missing",
+            },
+            {
+                "id": "fullscreen_clicks",
+                "label": "Fullscreen clicks + OSC 52",
+                "ok": bool(captured["click_effects_ok"] and captured["osc52_ok"]),
+                "detail": "thinking cycled, quota used%, cwd [copied] + OSC 52" if (captured["click_effects_ok"] and captured["osc52_ok"]) else f"clicks={captured['click_effects_ok']} osc52={captured['osc52_ok']}",
+            },
+        ])
+
+        ctx.render_png(
+            "s12_ttft_fullscreen_interactive.png",
+            title="S12 · Live Streaming TTFT + Fullscreen Mouse Hover, Clicks & OSC 52 Copy",
+            subtitle="pi 1.8.0 --tui-mode fullscreen · 160 cols · Real SSE turn (~350ms TTFT) + live SGR mouse events",
+            sections=[
+                {"label": "1) After live streaming turn (Row 2 auto-expands: Last Round · live TTFT · tok/s · Session Total)", "rows": captured["r1"]},
+                {"label": "2) Fullscreen mouse hover over thinking badge (subtle underline SGR 4, zero bold)", "rows": captured["r2"]},
+                {"label": "3) After clicks: thinking cycled, quota `12%→88% [used%]`, cwd `[copied]` + OSC 52 clipboard", "rows": captured["r3"]},
+            ],
+        )
+        return {
+            "footerLines": captured["lines"],
+            "exitCode": rc,
+            "checks": checks,
+            "notes": "Real Pi 1.8.0 fullscreen E2E: SSE streaming TTFT on Row 2, SGR hover underline, thinking/quota/cwd click actions & OSC 52",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Scenario Registry & Smart File-Change Selection
 # ---------------------------------------------------------------------------
 
 SCENARIOS: list[ScenarioSpec] = [
     ScenarioSpec("S01", "s01_main_baseline", "Main Repo Baseline (Live Magpie)", "Live Magpie Codex + pi-extensions repo", ("quota", "baseline", "layout"), 160, False, _run_s01),
-    ScenarioSpec("S02", "s02_rich_session_active", "Full-Load Active Session", "3-zone Line 1 + high context + billing + 2 subagents", ("usage", "subagents", "layout"), 180, False, _run_s02),
+    ScenarioSpec("S02", "s02_rich_session_active", "Full-Load Active Session", "Stratified 3-row default + high context + billing + 2 subagents", ("usage", "subagents", "layout"), 180, False, _run_s02),
     ScenarioSpec("S03", "s03_magpie_group_routing", "Magpie Routing Group", "Dynamic group/* route attribution + peers", ("quota",), 160, False, _run_s03),
     ScenarioSpec("S04", "s04_git_worktree_comparison", "Git Worktree Comparison", "Main repo vs locked local-tracking worktree", ("git",), 160, True, _run_s04),
     ScenarioSpec("S05", "s05_git_conflict_detached", "Git Conflict & Detached HEAD", "Active MERGE conflict + detached short SHA", ("git",), 160, True, _run_s05),
     ScenarioSpec("S06", "s06_thinking_levels_7", "All 7 Thinking Effort Levels", "off → minimal → low → medium → high → xhigh → max", ("icons", "layout"), 140, True, _run_s06),
     ScenarioSpec("S07", "s07_semantic_colors_quota", "Banked Reset & Quota Semantics", ">7d blue / 48h..7d amber / <=48h red + used%", ("quota", "colors"), 160, True, _run_s07),
-    ScenarioSpec("S08", "s08_layout_modes", "Layout Modes (1 / 2 / 3 Lines)", "Live `/statusline mode` compact / balanced / detailed", ("layout", "usage"), 140, True, _run_s08),
+    ScenarioSpec("S08", "s08_layout_modes", "Layout Modes (1 / 2 / 3 Lines)", "Live `/statusline mode` compact / balanced / auto", ("layout", "usage"), 140, True, _run_s08),
     ScenarioSpec("S09", "s09_responsive_widths", "Responsive Width Degradation", "160 → 120 → 88 → 64 → 52 cols zero-overflow matrix", ("layout", "git", "usage"), 160, True, _run_s09),
     ScenarioSpec("S10", "s10_subagent_task_rows", "Dynamic Subagent Task Rows", "Cap 3 + +2 overflow + urgency sort + 30s retention", ("subagents",), 156, False, _run_s10),
     ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Line 2 schedules + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
+    ScenarioSpec("S12", "s12_ttft_fullscreen_interactive", "Live TTFT & Fullscreen Mouse", "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation", ("usage", "layout", "interactive"), 160, False, _run_s12),
 ]
 
 SCENARIO_BY_ID: dict[str, ScenarioSpec] = {s.id: s for s in SCENARIOS}
@@ -881,7 +1055,7 @@ FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
     ("extensions/statusline/git.ts", ("S04", "S05", "S09")),
     ("extensions/statusline/subagents.ts", ("S02", "S10", "S11")),
     ("extensions/statusline/quota/", ("S01", "S03", "S07")),
-    ("extensions/statusline/usage.ts", ("S02", "S08", "S09")),
+    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12")),
     # Core layout / icons / format / config / types / index affect the entire matrix (None = ALL)
     ("extensions/statusline/layout.ts", None),
     ("extensions/statusline/icons.ts", None),

@@ -115,7 +115,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Real Pi 1.8.0 PTY visual verification & HTML/Markdown report generator.",
     )
-    p.add_argument("--all", action="store_true", help="Run all 11 scenarios (S01–S11) regardless of git diff.")
+    p.add_argument("--all", action="store_true", help="Run all 12 scenarios (S01–S12) regardless of git diff.")
     p.add_argument("--scenario", "-s", type=str, default="", help="Comma-separated scenario IDs, e.g. S10,S11.")
     p.add_argument("--baseline", action="store_true", help="Save/update baseline images from this run.")
     p.add_argument("--workers", "-w", type=int, default=4, help="Parallel worker count (default: 4).")

@@ -114,6 +114,7 @@ class TerminalScreen:
         self.underline = False
         self.inverse = False
         self.wrap_pending = False
+        self.osc_events: list[str] = []
 
     def _blank_row(self) -> list[Cell]:
         return [Cell() for _ in range(self.cols)]
@@ -235,14 +236,18 @@ class TerminalScreen:
                     continue
                 elif nxt == "]":
                     j = i + 2
+                    end_body = j
                     while j < n:
                         if text[j] == "\x07":
+                            end_body = j
                             j += 1
                             break
                         if text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                            end_body = j
                             j += 2
                             break
                         j += 1
+                    self.osc_events.append(text[i + 2 : end_body])
                     i = j
                     continue
                 elif nxt in ("_", "P", "^", "X"):
@@ -497,6 +502,98 @@ def run_pi_pty(
     return screen, os.waitstatus_to_exitcode(status)
 
 
+def run_pi_pty_session(
+    repo_root: str,
+    cwd: str,
+    cols: int,
+    rows: int,
+    extra_args: list[str] | None = None,
+    env_overrides: dict[str, str] | None = None,
+    settle_sec: float = 2.6,
+    driver: Any = None,
+) -> tuple[TerminalScreen, int]:
+    """
+    Launch real Pi in a PTY and drive an interactive sequence of writes/snapshots via `driver(screen, send_and_drain)`.
+    `screen` is fed incrementally so the driver can locate exact rendered coordinates for SGR mouse events.
+    """
+    args = ["pi", "-e", repo_root] + (extra_args or [])
+    env = dict(os.environ)
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    if env_overrides:
+        env.update(env_overrides)
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.execvpe("pi", args, env)
+
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    screen = TerminalScreen(cols, rows)
+
+    def drain_for(duration: float) -> None:
+        end = time.time() + duration
+        buf = bytearray()
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], min(0.08, max(0.01, end - time.time())))
+            if r:
+                try:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                except OSError:
+                    break
+        if buf:
+            screen.feed(buf.decode("utf-8", errors="replace"))
+
+    def send_and_drain(data: str, wait_sec: float) -> None:
+        if data:
+            os.write(fd, data.encode("utf-8"))
+        drain_for(wait_sec)
+
+    drain_for(settle_sec)
+    if driver is not None:
+        driver(screen, send_and_drain)
+
+    try:
+        os.write(fd, b"\x03\x03")
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if not r:
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    os.close(fd)
+                    return screen, os.waitstatus_to_exitcode(status)
+                continue
+            try:
+                if not os.read(fd, 65536):
+                    break
+            except OSError:
+                break
+    except OSError:
+        pass
+
+    for sig in (None, signal.SIGTERM, signal.SIGKILL):
+        if sig is not None:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        deadline = time.time() + 0.8
+        while time.time() < deadline:
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                os.close(fd)
+                return screen, os.waitstatus_to_exitcode(status)
+            time.sleep(0.04)
+
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    return screen, os.waitstatus_to_exitcode(status)
+
+
 def find_footer_bounds(screen: TerminalScreen) -> tuple[int, int]:
     """Locate the statusline footer rows right below the bottom horizontal rule `───`."""
     non_empty = screen.non_empty_rows()
@@ -672,13 +769,16 @@ class _ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 class MockMagpieServer:
-    """Thread-safe ephemeral HTTP server serving deterministic `/v1/magpie/quotas` payloads."""
+    """Thread-safe ephemeral HTTP server serving `/v1/magpie/quotas` and optional deterministic SSE `/v1/chat/completions`."""
 
-    def __init__(self, payload: dict[str, Any]) -> None:
+    def __init__(self, payload: dict[str, Any], chat_ttft_sec: float | None = None) -> None:
         self.payload = payload
+        self.chat_ttft_sec = chat_ttft_sec
         parent = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self) -> None:
                 if self.path.startswith("/v1/magpie/quotas"):
                     body = json.dumps(parent.payload).encode("utf-8")
@@ -689,7 +789,67 @@ class MockMagpieServer:
                     self.wfile.write(body)
                 else:
                     self.send_response(404)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if parent.chat_ttft_sec is not None and self.path.startswith("/v1/chat/completions"):
+                    try:
+                        req_body = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        req_body = {}
+                    model_id = str(req_body.get("model") or "codex/gpt-6.2-astra")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    time.sleep(max(0.05, parent.chat_ttft_sec))
+                    chunks = [
+                        {
+                            "id": "chatcmpl-vv-1",
+                            "object": "chat.completion.chunk",
+                            "created": 1796512000,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Pong! "}, "finish_reason": None}],
+                        },
+                        {
+                            "id": "chatcmpl-vv-1",
+                            "object": "chat.completion.chunk",
+                            "created": 1796512000,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"content": "Statusline telemetry verified."}, "finish_reason": None}],
+                        },
+                        {
+                            "id": "chatcmpl-vv-1",
+                            "object": "chat.completion.chunk",
+                            "created": 1796512000,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "usage": {
+                                "prompt_tokens": 24800,
+                                "completion_tokens": 184,
+                                "total_tokens": 24984,
+                                "prompt_tokens_details": {"cached_tokens": 18200},
+                            },
+                        },
+                    ]
+                    for idx, ch in enumerate(chunks):
+                        if idx == 1:
+                            time.sleep(0.08)
+                        frame = f"data: {json.dumps(ch)}\n\n".encode("utf-8")
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def log_message(self, format: str, *args: Any) -> None:
                 pass

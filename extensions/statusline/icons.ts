@@ -24,6 +24,7 @@ export const ICONS = {
 	route: "\uF074", // nf-fa-random
 	resetCard: "\uF19C", // nf-fa-bank
 	speed: "\uF0E7", // nf-fa-bolt
+	ttft: "\uF251", // nf-fa-hourglass_start
 	lastRound: "\uF1DA", // nf-fa-history
 	tokenIn: "\uF431", // nf-oct-arrow_up
 	tokenOut: "\uF433", // nf-oct-arrow_down
@@ -83,6 +84,7 @@ const WIDE_ICONS: ReadonlySet<string> = new Set([
 	ICONS.route,
 	ICONS.resetCard,
 	ICONS.speed,
+	ICONS.ttft,
 	ICONS.lastRound,
 	ICONS.tokenIn,
 	ICONS.tokenOut,
@@ -244,6 +246,14 @@ export function outputRateTone(tokensPerSecond: number): SemanticTone {
 	if (tokensPerSecond >= 60) return "success";
 	if (tokensPerSecond < 15) return "amber";
 	return "text";
+}
+
+/** Time-to-First-Token semantics: snappy <1.5s (green), normal 1.5–4s (text), slow 4–10s (amber), severe >=10s (red). */
+export function ttftTone(ttftMs: number): SemanticTone {
+	if (ttftMs < 1_500) return "success";
+	if (ttftMs < 4_000) return "text";
+	if (ttftMs < 10_000) return "amber";
+	return "error";
 }
 
 /** Spend semantics for single-round or cumulative session cost. */

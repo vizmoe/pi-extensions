@@ -10,6 +10,7 @@ import {
 	formatPercent,
 	formatResetCountdown,
 	formatTokensPerSecond,
+	formatTtft,
 } from "../extensions/statusline/format.ts";
 
 describe("formatters", () => {
@@ -63,6 +64,15 @@ describe("formatters", () => {
 		assert.equal(formatDurationCompact(24_400), "24s");
 		assert.equal(formatDurationCompact(74_000), "1m14s");
 		assert.equal(formatDurationCompact(3_900_000), "1h05m");
+
+		assert.equal(formatTtft(0), "");
+		assert.equal(formatTtft(-10), "");
+		assert.equal(formatTtft(420), "420ms");
+		assert.equal(formatTtft(999), "999ms");
+		assert.equal(formatTtft(1_000), "1s");
+		assert.equal(formatTtft(1_420), "1.4s");
+		assert.equal(formatTtft(12_400), "12s");
+		assert.equal(formatTtft(64_000), "1m04s");
 	});
 
 	it("formats cwd and avoids redundant magpie/vendor/model prefixes", () => {

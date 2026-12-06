@@ -96,6 +96,14 @@ export function formatDurationCompact(durationMs: number): string {
 	return formatElapsed(0, durationMs);
 }
 
+/** Compact Time-to-First-Token formatting: 420ms, 1.4s, 9.8s, 12s, 1m04s. */
+export function formatTtft(ttftMs: number): string {
+	if (!Number.isFinite(ttftMs) || ttftMs <= 0) return "";
+	const rounded = Math.round(ttftMs);
+	if (rounded < 1_000) return `${Math.max(1, rounded)}ms`;
+	return formatDurationCompact(rounded);
+}
+
 /** Shorten workspace path cleanly for minimalist display. */
 export function formatCwd(cwd: string, mode: "full" | "compact", home = homedir()): string {
 	if (!cwd) return "";

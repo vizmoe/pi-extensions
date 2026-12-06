@@ -12,6 +12,7 @@ import {
 	formatPercent,
 	formatResetCountdown,
 	formatTokensPerSecond,
+	formatTtft,
 	sanitizeStatusText,
 } from "./format.ts";
 import {
@@ -34,12 +35,17 @@ import {
 	THINKING_LABELS,
 	thinkingIcon,
 	thinkingThemeColor,
+	ttftTone,
 } from "./icons.ts";
 import { isActiveSubagentState } from "./subagents.ts";
 import type {
+	FooterHitBox,
+	FooterHitTargetId,
+	FooterInteractionState,
 	ModelSnapshot,
 	QuotaSnapshot,
 	QuotaWindow,
+	RenderedStatuslineLayout,
 	StatuslineConfig,
 	StatusSnapshot,
 	SubagentTaskItem,
@@ -49,13 +55,27 @@ type DetailTier = "full" | "compact" | "minimal";
 type RowZone = "left" | "center" | "right";
 
 export interface RenderedSegment {
-	id: string;
+	id: FooterHitTargetId;
 	/** Lower number = higher importance (1 = critical, 9 = auxiliary). */
 	priority: number;
 	zone: RowZone;
 	/** Whether the segment can be dropped completely when space is exhausted. */
 	droppable: boolean;
 	variants: Record<DetailTier, string>;
+}
+
+export function hitBoxKey(id: FooterHitTargetId, payloadId?: string): string {
+	return payloadId ? `${id}:${payloadId}` : id;
+}
+
+/** Hit-test zero-based footer-local `(x, y)` coordinates against rendered hit-boxes. */
+export function findHitBox(hitBoxes: readonly FooterHitBox[], x: number, y: number): FooterHitBox | undefined {
+	for (const box of hitBoxes) {
+		if (box.row === y && x >= box.startCol && x < box.endCol) {
+			return box;
+		}
+	}
+	return undefined;
 }
 
 const TIER_ORDER: readonly DetailTier[] = ["full", "compact", "minimal"];
@@ -353,6 +373,51 @@ function buildTokensPerSecondSegment(
 			full: `${icon}${gap}${paintTone(theme, rateTone, numPart)} ${theme.fg("dim", unitPart)}`,
 			compact: `${icon}${gap}${paintTone(theme, rateTone, compactNum)}${theme.fg("dim", compactUnit)}`,
 			minimal: `${icon}${gap}${paintTone(theme, rateTone, rawNum)}${theme.fg("dim", "t/s")}`,
+		},
+	};
+}
+
+function buildTtftSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["ttft"],
+	zone: RowZone = "left",
+): RenderedSegment | undefined {
+	if (!cfg.enabled || !snap.ttft) return undefined;
+	const { ttftMs, stallCount, stallDurationMs } = snap.ttft;
+	const val = formatTtft(ttftMs);
+	if (!val) return undefined;
+
+	const tone = ttftTone(ttftMs);
+	const iconTone = tone === "text" ? "mdLink" : tone;
+	const icon = paintTone(theme, iconTone, ICONS.ttft);
+	const gap = iconGap(ICONS.ttft);
+	const valText = paintTone(theme, tone, val);
+	const unitFull = theme.fg("dim", "ttft");
+
+	// Management by Exception: surface mid-stream stall cue only when stalls occurred
+	let stallFull = "";
+	let stallCompact = "";
+	if (stallCount > 0 && stallDurationMs > 0) {
+		const stallDur = formatDurationCompact(stallDurationMs);
+		if (stallDur) {
+			const warnIcon = paintTone(theme, "amber", ICONS.warning);
+			const warnGap = iconGap(ICONS.warning);
+			const countPrefix = stallCount > 1 ? `${stallCount}x ` : "";
+			stallFull = `${renderSep(theme)}${warnIcon}${warnGap}${paintTone(theme, "amber", `${countPrefix}${stallDur}`)}`;
+			stallCompact = ` ${warnIcon}${warnGap}${paintTone(theme, "amber", stallDur)}`;
+		}
+	}
+
+	return {
+		id: "ttft",
+		priority: 5,
+		zone,
+		droppable: true,
+		variants: {
+			full: `${icon}${gap}${valText} ${unitFull}${stallFull}`,
+			compact: `${icon}${gap}${valText}${stallCompact}`,
+			minimal: `${icon}${gap}${valText}`,
 		},
 	};
 }
@@ -784,11 +849,13 @@ function renderSubagentTaskRow(
 	totalWidth: number,
 	totalCount: number,
 	hiddenItems: readonly SubagentTaskItem[],
-): string {
-	if (totalWidth <= 0) return "";
+	rowIndex: number,
+	interaction?: FooterInteractionState,
+): { line: string; hitBox?: FooterHitBox } {
+	if (totalWidth <= 0) return { line: "" };
 	const outerPad = totalWidth >= 40 ? 1 : 0;
 	const innerWidth = totalWidth - outerPad * 2;
-	if (innerWidth <= 0) return "";
+	if (innerWidth <= 0) return { line: "" };
 
 	const active = isActiveSubagentState(item.state);
 	const sep = renderSep(theme);
@@ -888,9 +955,12 @@ function renderSubagentTaskRow(
 		}
 	}
 
-	const headStr = `${paintTone(theme, leadTone, ICONS.subagent)}${iconGap(ICONS.subagent)}${statePrefix}${identityText}`;
+	const rowKey = hitBoxKey("subagent_row", item.id);
+	const rowHovered = Boolean(interaction?.interactive && interaction.hoveredKey === rowKey);
+	const rawHeadStr = `${paintTone(theme, leadTone, ICONS.subagent)}${iconGap(ICONS.subagent)}${statePrefix}${identityText}`;
+	const headStr = rowHovered ? theme.style(rawHeadStr, { underline: true }) : rawHeadStr;
 	const headW = visibleWidth(headStr);
-	const headSep = (endsWithWideIcon(headStr) ? " " : "") + sep;
+	const headSep = (endsWithWideIcon(rawHeadStr) ? " " : "") + sep;
 	const headSepW = visibleWidth(headSep);
 
 	// 3. Live action / progress / alert text
@@ -981,7 +1051,19 @@ function renderSubagentTaskRow(
 				: truncateToWidth(`${finalLeft} ${rightStr}`, innerWidth, "...");
 
 	const padded = outerPad > 0 ? `${" ".repeat(outerPad)}${innerLine}` : innerLine;
-	return truncateToWidth(padded, totalWidth, "...");
+	const line = truncateToWidth(padded, totalWidth, "...");
+	const lineW = visibleWidth(line);
+	const hitBox: FooterHitBox | undefined =
+		lineW > outerPad
+			? {
+					id: "subagent_row",
+					row: rowIndex,
+					startCol: outerPad,
+					endCol: Math.min(totalWidth, lineW),
+					payloadId: item.id,
+				}
+			: undefined;
+	return { line, hitBox };
 }
 
 function renderSubagentTaskRows(
@@ -989,13 +1071,18 @@ function renderSubagentTaskRows(
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["subagents"],
 	width: number,
-): string[] {
-	if (!cfg.enabled || snap.subagents.items.length === 0) return [];
+	startRowIndex: number,
+	interaction?: FooterInteractionState,
+): { lines: string[]; hitBoxes: FooterHitBox[] } {
+	if (!cfg.enabled || snap.subagents.items.length === 0) return { lines: [], hitBoxes: [] };
 	const cap = Math.max(1, cfg.maxVisible);
 	const visible = snap.subagents.items.slice(0, cap);
 	const hidden = snap.subagents.items.slice(cap);
-	return visible.map((item, idx) =>
-		renderSubagentTaskRow(
+	const lines: string[] = [];
+	const hitBoxes: FooterHitBox[] = [];
+	for (let idx = 0; idx < visible.length; idx++) {
+		const item = visible[idx]!;
+		const rendered = renderSubagentTaskRow(
 			theme,
 			item,
 			snap.model,
@@ -1003,8 +1090,15 @@ function renderSubagentTaskRows(
 			width,
 			snap.subagents.items.length,
 			idx === visible.length - 1 ? hidden : [],
-		),
-	);
+			startRowIndex + lines.length,
+			interaction,
+		);
+		if (rendered.line.length > 0) {
+			lines.push(rendered.line);
+			if (rendered.hitBox) hitBoxes.push(rendered.hitBox);
+		}
+	}
+	return { lines, hitBoxes };
 }
 
 function buildExtensionStatusesSegment(
@@ -1091,29 +1185,88 @@ function measureZones(
 	return lw + cw + rw;
 }
 
-function renderZone(items: readonly ActiveItem[], sep: string): string {
-	let out = "";
-	for (let i = 0; i < items.length; i++) {
-		const text = items[i]!.seg.variants[TIER_ORDER[items[i]!.tierIdx]!];
-		out += text;
-		if (i < items.length - 1) {
-			out += (endsWithWideIcon(text) ? " " : "") + sep;
-		}
-	}
-	return out;
+interface ZoneSpan {
+	id: FooterHitTargetId;
+	relStart: number;
+	relEnd: number;
 }
 
-function packRow(theme: Theme, segments: readonly RenderedSegment[], totalWidth: number): string {
-	if (segments.length === 0 || totalWidth <= 0) return "";
+interface ZoneRenderResult {
+	text: string;
+	width: number;
+	spans: ZoneSpan[];
+}
+
+function applyFlashToSegment(
+	theme: Theme,
+	seg: RenderedSegment,
+	interaction?: FooterInteractionState,
+): RenderedSegment {
+	const flashText = interaction?.flash?.[seg.id];
+	if (!flashText) return seg;
+	const badge = theme.fg("accent", `[${flashText}]`);
+	const append = (v: string): string => `${v}${endsWithWideIcon(v) ? "  " : " "}${badge}`;
+	return {
+		...seg,
+		variants: {
+			full: append(seg.variants.full),
+			compact: append(seg.variants.compact),
+			minimal: append(seg.variants.minimal),
+		},
+	};
+}
+
+function renderZoneWithSpans(
+	theme: Theme,
+	items: readonly ActiveItem[],
+	sep: string,
+	sepWidth: number,
+	interaction?: FooterInteractionState,
+): ZoneRenderResult {
+	let out = "";
+	let cursor = 0;
+	const spans: ZoneSpan[] = [];
+	for (let i = 0; i < items.length; i++) {
+		const item = items[i]!;
+		const raw = item.seg.variants[TIER_ORDER[item.tierIdx]!];
+		const w = visibleWidth(raw);
+		const hovered = Boolean(interaction?.interactive && interaction.hoveredKey === item.seg.id);
+		const styled = hovered ? theme.style(raw, { underline: true }) : raw;
+		if (w > 0) {
+			spans.push({ id: item.seg.id, relStart: cursor, relEnd: cursor + w });
+		}
+		out += styled;
+		cursor += w;
+		if (i < items.length - 1) {
+			const extra = endsWithWideIcon(raw) ? 1 : 0;
+			out += (extra ? " " : "") + sep;
+			cursor += extra + sepWidth;
+		}
+	}
+	return { text: out, width: cursor, spans };
+}
+
+function packRow(
+	theme: Theme,
+	segments: readonly RenderedSegment[],
+	totalWidth: number,
+	rowIndex: number,
+	interaction?: FooterInteractionState,
+): { line: string; hitBoxes: FooterHitBox[] } {
+	if (segments.length === 0 || totalWidth <= 0) return { line: "", hitBoxes: [] };
 
 	// Subtle 1-cell outer horizontal padding prevents leftmost icons from touching the terminal edge
 	const outerPad = totalWidth >= 40 ? 1 : 0;
 	const innerWidth = totalWidth - outerPad * 2;
-	if (innerWidth <= 0) return "";
+	if (innerWidth <= 0) return { line: "", hitBoxes: [] };
 
-	let left: ActiveItem[] = segments.filter((s) => s.zone === "left").map((seg) => ({ seg, tierIdx: 0 }));
-	let center: ActiveItem[] = segments.filter((s) => s.zone === "center").map((seg) => ({ seg, tierIdx: 0 }));
-	let right: ActiveItem[] = segments.filter((s) => s.zone === "right").map((seg) => ({ seg, tierIdx: 0 }));
+	const prepared = interaction?.flash
+		? segments.map((s) => applyFlashToSegment(theme, s, interaction))
+		: segments;
+
+	let left: ActiveItem[] = prepared.filter((s) => s.zone === "left").map((seg) => ({ seg, tierIdx: 0 }));
+	let center: ActiveItem[] = prepared.filter((s) => s.zone === "center").map((seg) => ({ seg, tierIdx: 0 }));
+	let right: ActiveItem[] = prepared.filter((s) => s.zone === "right").map((seg) => ({ seg, tierIdx: 0 }));
 
 	const sep = renderSep(theme);
 	const sepW = visibleWidth(sep);
@@ -1163,52 +1316,88 @@ function packRow(theme: Theme, segments: readonly RenderedSegment[], totalWidth:
 		}
 	}
 
-	const leftStr = renderZone(left, sep);
-	const centerStr = renderZone(center, sep);
-	const rightStr = renderZone(right, sep);
+	const leftRendered = renderZoneWithSpans(theme, left, sep, sepW, interaction);
+	const centerRendered = renderZoneWithSpans(theme, center, sep, sepW, interaction);
+	const rightRendered = renderZoneWithSpans(theme, right, sep, sepW, interaction);
 
-	const lw = visibleWidth(leftStr);
-	const cw = visibleWidth(centerStr);
-	const rw = visibleWidth(rightStr);
+	const leftStr = leftRendered.text;
+	const centerStr = centerRendered.text;
+	const rightStr = rightRendered.text;
+
+	const lw = leftRendered.width;
+	const cw = centerRendered.width;
+	const rw = rightRendered.width;
 
 	const minGapAfterLeft = MIN_ZONE_GAP + (endsWithWideIcon(leftStr) ? 1 : 0);
 	const minGapAfterCenter = MIN_ZONE_GAP + (endsWithWideIcon(centerStr) ? 1 : 0);
 
 	let innerLine = "";
+	let leftOffset = 0;
+	let centerOffset = 0;
+	let rightOffset = 0;
+
 	if (lw > 0 && cw > 0 && rw > 0) {
 		// 3-zone alignment: guarantee minimum visual gaps (accounting for trailing wide icons), then split slack symmetrically
 		const extraSlack = Math.max(0, innerWidth - lw - cw - rw - minGapAfterLeft - minGapAfterCenter);
 		const extra1 = Math.floor(extraSlack / 2);
 		const extra2 = extraSlack - extra1;
-		innerLine =
-			leftStr +
-			" ".repeat(minGapAfterLeft + extra1) +
-			centerStr +
-			" ".repeat(minGapAfterCenter + extra2) +
-			rightStr;
+		const gap1 = minGapAfterLeft + extra1;
+		const gap2 = minGapAfterCenter + extra2;
+		leftOffset = 0;
+		centerOffset = lw + gap1;
+		rightOffset = centerOffset + cw + gap2;
+		innerLine = leftStr + " ".repeat(gap1) + centerStr + " ".repeat(gap2) + rightStr;
 	} else if (lw > 0 && cw > 0) {
 		const idealCenterStart = Math.floor((innerWidth - cw) / 2);
 		const gap = Math.max(minGapAfterLeft, idealCenterStart - lw);
+		leftOffset = 0;
+		centerOffset = lw + gap;
 		innerLine = leftStr + " ".repeat(gap) + centerStr;
 	} else if (cw > 0 && rw > 0) {
 		const idealCenterStart = Math.floor((innerWidth - cw) / 2);
 		const maxCenterStart = innerWidth - rw - minGapAfterCenter - cw;
 		const centerStart = Math.max(0, Math.min(maxCenterStart, idealCenterStart));
 		const gap2 = Math.max(minGapAfterCenter, innerWidth - centerStart - cw - rw);
+		centerOffset = centerStart;
+		rightOffset = centerStart + cw + gap2;
 		innerLine = " ".repeat(centerStart) + centerStr + " ".repeat(gap2) + rightStr;
 	} else if (lw > 0 && rw > 0) {
 		const gap = Math.max(minGapAfterLeft, innerWidth - lw - rw);
+		leftOffset = 0;
+		rightOffset = lw + gap;
 		innerLine = leftStr + " ".repeat(gap) + rightStr;
 	} else if (cw > 0) {
 		const padLeft = Math.max(0, Math.floor((innerWidth - cw) / 2));
+		centerOffset = padLeft;
 		innerLine = " ".repeat(padLeft) + centerStr;
+	} else if (rw > 0) {
+		const padLeft = Math.max(0, innerWidth - rw);
+		rightOffset = padLeft;
+		innerLine = " ".repeat(padLeft) + rightStr;
 	} else {
-		innerLine = leftStr || rightStr;
+		leftOffset = 0;
+		innerLine = leftStr;
 	}
 
-	if (!innerLine) return "";
+	if (!innerLine) return { line: "", hitBoxes: [] };
 	const padded = outerPad > 0 ? `${" ".repeat(outerPad)}${innerLine}` : innerLine;
-	return truncateToWidth(padded, totalWidth, "…");
+	const line = truncateToWidth(padded, totalWidth, "...");
+
+	const hitBoxes: FooterHitBox[] = [];
+	const pushZoneSpans = (spans: readonly ZoneSpan[], zoneOffset: number) => {
+		for (const span of spans) {
+			const startCol = outerPad + zoneOffset + span.relStart;
+			const endCol = Math.min(totalWidth, outerPad + zoneOffset + span.relEnd);
+			if (startCol < endCol) {
+				hitBoxes.push({ id: span.id, row: rowIndex, startCol, endCol });
+			}
+		}
+	};
+	if (lw > 0) pushZoneSpans(leftRendered.spans, leftOffset);
+	if (cw > 0) pushZoneSpans(centerRendered.spans, centerOffset);
+	if (rw > 0) pushZoneSpans(rightRendered.spans, rightOffset);
+
+	return { line, hitBoxes };
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,23 +1405,26 @@ function packRow(theme: Theme, segments: readonly RenderedSegment[], totalWidth:
 // ---------------------------------------------------------------------------
 
 /**
- * Render the complete minimalist multi-line statusline for the given terminal width.
- * Every returned line is guaranteed to satisfy `visibleWidth(line) <= width`.
+ * Render the complete minimalist multi-line statusline alongside exact cell-level hit-boxes
+ * for fullscreen direct manipulation. Every returned line satisfies `visibleWidth(line) <= width`.
  */
-export function renderStatusline(
+export function renderStatuslineWithLayout(
 	theme: Theme,
 	snap: StatusSnapshot,
 	config: StatuslineConfig,
 	width: number,
-): string[] {
-	if (width <= 0) return [];
+	interaction?: FooterInteractionState,
+): RenderedStatuslineLayout {
+	if (width <= 0) return { lines: [], hitBoxes: [] };
 
 	const effectiveMaxLines =
 		config.layout === "compact"
 			? 1
-			: config.layout === "detailed"
-				? Math.max(3, config.maxLines)
-				: config.maxLines;
+			: config.layout === "balanced"
+				? Math.min(2, config.maxLines)
+				: config.layout === "detailed"
+					? Math.max(3, config.maxLines)
+					: config.maxLines;
 
 	const model = buildModelSegment(theme, snap);
 	const thinking = buildThinkingSegment(theme, snap);
@@ -1247,8 +1439,9 @@ export function renderStatusline(
 	if (effectiveMaxLines <= 1) {
 		// Single-line compact mode: inline compact subagent summary on the same line
 		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "center");
-		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
+		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
+		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		const subagentsInline = buildSubagentInlineSegment(theme, snap, config.subagents, "right");
 		rows.push(
@@ -1257,8 +1450,9 @@ export function renderStatusline(
 				thinking,
 				context,
 				lastRound,
-				sessionTotal,
+				ttft,
 				tps,
+				sessionTotal,
 				quota,
 				git,
 				subagentsInline,
@@ -1267,44 +1461,72 @@ export function renderStatusline(
 				extensions,
 			].filter((s): s is RenderedSegment => s !== undefined),
 		);
-	} else if (config.layout === "detailed" || (config.layout === "auto" && effectiveMaxLines >= 3 && width < 78)) {
-		// 3-line base mode + dynamic subagent task rows below
+	} else if (effectiveMaxLines >= 3) {
+		// Stratified 3-line base mode (default `auto` & `detailed`) + dynamic subagent task rows below.
+		// Row 1 (Control & Capacity):   [Left] Model · Thinking · Context   [Right] Quota
+		// Row 2 (Telemetry & Spend):    [Left] Last Round · TTFT · tok/s    [Right] Session Total
+		//                               (auto-collapses cleanly when all telemetry segments are absent!)
+		// Row 3 (Workspace & Schedule): [Left] Dir · Git                    [Right] Schedules · Extensions
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "left");
-		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "left");
+		const ttft = buildTtftSegment(theme, snap, config.ttft, "left");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
+		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "right");
 
 		rows.push([model, thinking, context, quota].filter((s): s is RenderedSegment => s !== undefined));
-		rows.push([lastRound, sessionTotal, tps].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([lastRound, ttft, tps, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
 		rows.push([cwd, git, schedules, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	} else {
-		// Balanced 2-line base mode (default) + dynamic subagent task rows below (0 when idle, 1..maxVisible when active)
-		// Line 1: [Left] Model · Thinking · Context   [Center] Last Round · Session Total · tok/s   [Right] Quota
+		// Balanced 2-line base mode (`layout: "balanced"` or explicit `maxLines: 2`) + dynamic subagent task rows below
+		// Line 1: [Left] Model · Thinking · Context   [Center] Last Round · TTFT · tok/s · Session Total   [Right] Quota
 		// Line 2: [Left] Dir · Git                    [Right] Schedules · Extensions
 		const lastRound = buildLastRoundSegment(theme, snap, config.lastRound, "center");
-		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
+		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
+		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 
 		rows.push(
-			[model, thinking, context, lastRound, sessionTotal, tps, quota].filter(
+			[model, thinking, context, lastRound, ttft, tps, sessionTotal, quota].filter(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);
 		rows.push([cwd, git, schedules, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	}
 
-	const rendered: string[] = [];
+	const baseLines: string[] = [];
+	const hitBoxes: FooterHitBox[] = [];
 	for (const row of rows) {
 		if (row.length === 0) continue;
-		const line = packRow(theme, row, width);
-		if (line.length > 0) rendered.push(line);
+		if (baseLines.length >= effectiveMaxLines) break;
+		const packed = packRow(theme, row, width, baseLines.length, interaction);
+		if (packed.line.length > 0) {
+			baseLines.push(packed.line);
+			hitBoxes.push(...packed.hitBoxes);
+		}
 	}
 
-	const baseLines = rendered.slice(0, effectiveMaxLines);
-	if (effectiveMaxLines <= 1) return baseLines;
+	if (effectiveMaxLines <= 1) {
+		return { lines: baseLines, hitBoxes };
+	}
 
 	// Append dynamic per-task subagent rows (0 when idle, capped at config.subagents.maxVisible)
-	const subagentRows = renderSubagentTaskRows(theme, snap, config.subagents, width);
-	return [...baseLines, ...subagentRows];
+	const subagentResult = renderSubagentTaskRows(theme, snap, config.subagents, width, baseLines.length, interaction);
+	return {
+		lines: [...baseLines, ...subagentResult.lines],
+		hitBoxes: [...hitBoxes, ...subagentResult.hitBoxes],
+	};
+}
+
+/**
+ * Render the complete minimalist multi-line statusline for the given terminal width.
+ * Every returned line is guaranteed to satisfy `visibleWidth(line) <= width`.
+ */
+export function renderStatusline(
+	theme: Theme,
+	snap: StatusSnapshot,
+	config: StatuslineConfig,
+	width: number,
+): string[] {
+	return renderStatuslineWithLayout(theme, snap, config, width).lines;
 }

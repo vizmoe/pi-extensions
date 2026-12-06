@@ -5,16 +5,19 @@ Minimalist, zero-subprocess, responsive multi-line statusline extension for [Pi 
 ## Features
 
 - **Model & Thinking Effort**: Active model (smart Magpie `vendor/model` display) with Pi native `thinking*` themed effort badge (`off` → `max`).
-- **Context Window**: Dynamic severity color (`<60%` / `60–79%` / `≥80%`), micro progress bar, percentage, and `used/window` token readout.
+- **Context Window**: Dynamic severity color (`<60%` / `60–79%` / `≥80%`), micro progress bar, percentage, `used/window` token readout, and live streaming context updates during active assistant generation.
 - **Native Quota & Reset Countdown**:
   - **Magpie native support**: Reads live quotas over Magpie's local gateway `GET /v1/magpie/quotas` with automatic `~/.config/magpie/quotas.json` + `served.json` fallback, `fs.watch` instant updates, multi-pool filtering (`agy-cli` / `antigravity`), and `group/*` last-served routing attribution.
-  - **Pi built-in providers**: Direct in-process HTTP fetch using Pi's `ModelRegistry` auth for `openai-codex`, `anthropic` (OAuth), `github-copilot`, `opencode-go`, `kimi-coding`, `zai`, `zai-coding-cn`, `minimax`, `minimax-cn`, `xai` (OAuth), `deepseek`, `openrouter`, `moonshotai`, `moonshotai-cn`, `mistral`, `vercel-ai-gateway`, `command-code`, and `baseten`, backed by a cross-process shared cache + singleflight fetch lease and DECSET 1004 focus-in revalidation (`stale-while-revalidate`).
+  - **Pi built-in providers**: Direct in-process HTTP fetch using Pi's `ModelRegistry` auth for `openai-codex`, `anthropic` (OAuth), `github-copilot`, `opencode-go`, `kimi-coding`, `zai`, `zai-coding-cn`, `minimax`, `minimax-cn`, `xai` (OAuth), `deepseek`, `openrouter`, `moonshotai`, `moonshotai-cn`, `mistral`, `vercel-ai-gateway`, `command-code`, and `baseten`, backed by a cross-process shared cache + singleflight fetch lease and focus-in revalidation (`stale-while-revalidate`).
   - Live auto-ticking reset countdown (`4d13h`, `3h15m`, `42m`) that triggers an automatic refresh when a window expires.
-- **Output Rate (`tokens_per_second`)**: Average output tokens/sec of the latest completed assistant response using Pi 1.8's monotonic `AssistantMessage.durationMs` (with live `performance.now()` fallback).
-- **Last Round & Session Total**: Branch-aware last-round tokens (input/output/cache), cost, and critical-path execution duration (plus LLM inference breakdown in `/statusline info`), alongside cumulative session spend matching Pi 1.8's full session accounting (`assistant`, `toolResult`, `usage`, `compaction`, `branch_summary`).
+- **Dedicated Telemetry & Spend Row (Auto-Collapsing)**:
+  - **Last Round & Session Total**: Branch-aware last-round tokens (input/output/cache), cost, and critical-path execution duration on Row 2 Left, paired with cumulative session spend on Row 2 Right matching Pi 1.8's full session accounting (`assistant`, `toolResult`, `usage`, `compaction`, `branch_summary`). Row 2 auto-collapses on fresh idle sessions so new sessions stay 2 lines until the first turn runs.
+  - **TTFT & Stall Detection**: Measures monotonic Time-to-First-Token (`turn_start` → first non-empty thinking/text/toolcall delta), tracks first visible text latency (`firstTextMs`), detects mid-stream silent stalls (`≥1s`, shown only on exception), and colors TTFT semantically (`<1.5s` green, `1.5–4s` neutral, `4–10s` amber, `≥10s` red).
+  - **Output Rate (`tokens_per_second`)**: Average output tokens/sec of the latest completed assistant response using Pi 1.8's monotonic `AssistantMessage.durationMs` (with live `performance.now()` fallback).
+- **Fullscreen Direct Manipulation (`tui.mode === "fullscreen"`)**: Non-focus-stealing hover underline (zero bold SGR), wheel scrolling (`thinking` effort, `quota` `%` toggle), left/right clicks with transient in-place feedback (`[copied]`, `[sync]`, `[used%]`), OSC 52 path copy (zero subprocesses), quick model/context pickers, and subagent/telemetry detail inspection.
 - **Zero-Subprocess Git Status**: Pure TypeScript `.git` reader — parses `.git/HEAD`, worktree `.git` pointers, packed/loose refs, binary `.git/index` (v2/v3/v4, SHA-1/SHA-256), loose & packfile v2 objects, `.gitignore` rules, staged/unstaged/untracked/conflicted counts, ahead/behind, and rebase/merge state with `fs.watch` auto-refresh. Zero `child_process` calls.
 - **Subagents & Schedules**: Live per-task rows (capped at `maxVisible: 3` with total + per-state overflow rollup, zero idle clutter) via `pi-subagents` EventBus, direct `<asyncDir>` `fs.watch`, and in-process RPC reconciliation; displays heterogeneous model overrides (exception-only), scheduled-run badges (`schedules`), schedule origin markers, single-tool hang durations, and deadline/wrap-up/budget pressure alerts.
-- **Minimalist Responsive Multi-Line Layout**: Colored BMP Nerd Font icons (guaranteed `visibleWidth === 1`), transparent background, 1/2/3-line modes (`auto`, `compact`, `balanced`, `detailed`), and priority-based graceful degradation (`full → compact → minimal → drop`) with zero line overflow.
+- **Minimalist Responsive Multi-Line Layout**: Colored BMP Nerd Font icons (guaranteed `visibleWidth === 1`), transparent background, stratified 3-line default (`auto` / `detailed`), dense 2-line (`balanced`), and 1-line (`compact`) modes with priority-based graceful degradation (`full → compact → minimal → drop`) and zero line overflow.
 
 ## Installation
 
@@ -44,7 +47,7 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
   "statusline": {
     "enabled": true,
     "layout": "auto",
-    "maxLines": 2,
+    "maxLines": 3,
     "showCwd": true,
     "showExtensionStatuses": true,
     "context": { "enabled": true, "showBar": false, "barWidth": 5, "showAutoCompact": true },
@@ -59,6 +62,7 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
       "builtinRefreshSec": 180
     },
     "tokensPerSecond": { "enabled": true },
+    "ttft": { "enabled": true },
     "lastRound": { "enabled": true, "showCache": true, "showDuration": true },
     "sessionTotal": { "enabled": true, "showTokens": true },
     "git": { "enabled": true, "showAheadBehind": true, "showUntracked": true, "showWorktree": true, "refreshSec": 15 },
@@ -73,7 +77,7 @@ Run real Pi 1.8.0 PTY visual regression checks rendered at 2x Retina via macOS C
 
 ```bash
 npm run verify:visual            # Run affected scenarios based on git diff
-npm run verify:visual:all        # Run the full S01–S11 matrix in parallel
+npm run verify:visual:all        # Run the full S01–S12 matrix in parallel
 npm run verify:visual:baseline   # Refresh saved baseline images after intentional visual changes
 ```
 

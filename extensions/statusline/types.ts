@@ -28,6 +28,9 @@ export interface StatuslineConfig {
 	tokensPerSecond: {
 		enabled: boolean;
 	};
+	ttft: {
+		enabled: boolean;
+	};
 	lastRound: {
 		enabled: boolean;
 		showCache: boolean;
@@ -88,6 +91,18 @@ export interface OutputRateSnapshot {
 	tokensPerSecond: number;
 	outputTokens: number;
 	durationMs: number;
+	modelId?: string;
+}
+
+export interface TtftSnapshot {
+	/** Monotonic ms from turn_start (or message_start fallback) to first non-empty delta. */
+	ttftMs: number;
+	/** Monotonic ms to first visible text/toolcall delta when thinking preceded visible output. */
+	firstTextMs?: number;
+	/** Number of mid-stream silent pauses >= 1000ms after output began. */
+	stallCount: number;
+	/** Cumulative duration (ms) of all mid-stream stalls in this turn. */
+	stallDurationMs: number;
 	modelId?: string;
 }
 
@@ -222,9 +237,52 @@ export interface StatusSnapshot {
 	context?: ContextSnapshot;
 	quota?: QuotaSnapshot;
 	outputRate?: OutputRateSnapshot;
+	ttft?: TtftSnapshot;
 	lastRound?: RoundUsageSnapshot;
 	sessionTotal: SessionUsageSnapshot;
 	git: GitStatusSnapshot;
 	subagents: SubagentSnapshot;
 	extensionStatuses: ReadonlyArray<readonly [string, string]>;
+}
+
+export type FooterHitTargetId =
+	| "model"
+	| "thinking"
+	| "context"
+	| "quota"
+	| "last_round"
+	| "ttft"
+	| "tokens_per_second"
+	| "session_total"
+	| "cwd"
+	| "git"
+	| "schedules"
+	| "extensions"
+	| "subagents"
+	| "subagent_row";
+
+export interface FooterHitBox {
+	id: FooterHitTargetId;
+	/** Zero-based row index inside the rendered footer lines array. */
+	row: number;
+	/** Inclusive start column in terminal cells (zero-based). */
+	startCol: number;
+	/** Exclusive end column in terminal cells (zero-based). */
+	endCol: number;
+	/** Optional payload identifier (e.g. subagent item id for `subagent_row`). */
+	payloadId?: string;
+}
+
+export interface FooterInteractionState {
+	/** Active only when Pi runs in fullscreen viewport mode (`tui.mode === "fullscreen"`). */
+	interactive: boolean;
+	/** Currently hovered hit-box key (`id` or `subagent_row:<payloadId>`). */
+	hoveredKey?: string;
+	/** Transient in-place feedback text keyed by hit-box key (e.g. `cwd -> "copied"`). */
+	flash?: Readonly<Record<string, string>>;
+}
+
+export interface RenderedStatuslineLayout {
+	lines: string[];
+	hitBoxes: FooterHitBox[];
 }

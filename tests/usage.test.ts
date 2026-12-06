@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
 	computeLastRoundUsage,
@@ -237,5 +238,105 @@ describe("usage accounting & tokens_per_second", () => {
 		const liveStats = tracker.read(fakeSm);
 		assert.equal(liveStats.lastRound?.durationMs, 24_200);
 		assert.equal(liveStats.lastRound?.inferenceMs, 6_000);
+	});
+
+	it("tracks streaming TTFT, first visible text latency after thinking, mid-stream stalls (>=1s), and throttled streaming context tokens", () => {
+		const tracker = new UsageTracker();
+		const entries: SessionEntry[] = [userEntry("u1")];
+		const fakeSm = {
+			getEntries: () => entries,
+			getBranch: () => entries,
+			getSessionId: () => "sess-ttft",
+			getLeafId: () => "u1",
+		} as unknown as Parameters<UsageTracker["read"]>[0];
+
+		const makePartial = (tokens: number): AssistantMessage =>
+			({
+				role: "assistant",
+				content: [],
+				api: "openai-responses",
+				provider: "magpie",
+				model: "codex/gpt-6.2-astra",
+				usage: makeUsage(tokens, 0, 0, 0, 0),
+				stopReason: "stop",
+				timestamp: Date.now(),
+			}) as AssistantMessage;
+
+		tracker.onTurnStart(1_000);
+		tracker.onMessageStart("assistant", 1_050);
+
+		// Empty delta must not trigger TTFT
+		const emptyDelta: AssistantMessageEvent = {
+			type: "thinking_delta",
+			contentIndex: 0,
+			delta: "",
+			partial: makePartial(0),
+		};
+		assert.equal(tracker.onMessageUpdate(emptyDelta, 1_200), false);
+		assert.equal(tracker.read(fakeSm).ttft, undefined);
+
+		// First non-empty thinking delta at +420ms -> sets TTFT and live streaming context
+		const thinkDelta: AssistantMessageEvent = {
+			type: "thinking_delta",
+			contentIndex: 0,
+			delta: "Analyzing",
+			partial: makePartial(42_000),
+		};
+		assert.equal(tracker.onMessageUpdate(thinkDelta, 1_420), true);
+		const afterFirst = tracker.read(fakeSm);
+		assert.equal(afterFirst.ttft?.ttftMs, 420);
+		assert.equal(afterFirst.ttft?.firstTextMs, undefined);
+		assert.equal(afterFirst.ttft?.stallCount, 0);
+		assert.equal(afterFirst.liveStreamContextTokens, 42_000);
+
+		// Rapid next token (+100ms, within throttle) -> no stall, throttled context update returns false
+		assert.equal(
+			tracker.onMessageUpdate(
+				{ type: "thinking_delta", contentIndex: 0, delta: " more", partial: makePartial(42_100) },
+				1_520,
+			),
+			false,
+		);
+
+		// Visible text delta arrives after a 1.6s silent stall -> records stall AND firstTextMs
+		assert.equal(
+			tracker.onMessageUpdate(
+				{ type: "text_delta", contentIndex: 1, delta: "Done.", partial: makePartial(43_000) },
+				3_120,
+			),
+			true,
+		);
+		const afterStall = tracker.read(fakeSm);
+		assert.equal(afterStall.ttft?.ttftMs, 420);
+		assert.equal(afterStall.ttft?.firstTextMs, 2_120);
+		assert.equal(afterStall.ttft?.stallCount, 1);
+		assert.equal(afterStall.ttft?.stallDurationMs, 1_600);
+		assert.equal(afterStall.liveStreamContextTokens, 43_000);
+
+		// Completing message clears liveStreamContextTokens while retaining TTFT snapshot
+		const finalMsg = makePartial(43_500);
+		finalMsg.usage = makeUsage(43_000, 500, 0, 0, 0.04);
+		assert.equal(tracker.onMessageEnd(finalMsg, 4_000), true);
+		const afterEnd = tracker.read(fakeSm);
+		assert.equal(afterEnd.ttft?.ttftMs, 420);
+		assert.equal(afterEnd.ttft?.stallCount, 1);
+		assert.equal(afterEnd.liveStreamContextTokens, undefined);
+
+		// Aborted turn with no deltas does not wipe prior TTFT
+		tracker.onTurnStart(5_000);
+		tracker.onMessageStart("assistant", 5_010);
+		const abortedMsg = makePartial(0);
+		abortedMsg.stopReason = "aborted";
+		tracker.onMessageEnd(abortedMsg, 5_500);
+		assert.equal(tracker.read(fakeSm).ttft?.ttftMs, 420);
+
+		// Non-streaming completed reply falls back to message duration for TTFT
+		tracker.onTurnStart(6_000);
+		tracker.onMessageStart("assistant", 6_000);
+		const nonStreamMsg = makePartial(100);
+		nonStreamMsg.usage = makeUsage(100, 50, 0, 0, 0.01);
+		tracker.onMessageEnd(nonStreamMsg, 6_850);
+		assert.equal(tracker.read(fakeSm).ttft?.ttftMs, 850);
+		assert.equal(tracker.read(fakeSm).ttft?.stallCount, 0);
 	});
 });

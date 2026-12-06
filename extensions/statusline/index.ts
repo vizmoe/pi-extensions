@@ -1,20 +1,38 @@
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
 	ReadonlyFooterDataProvider,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
-import type { Component, TUI } from "@earendil-works/pi-tui";
+import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { loadStatuslineConfig, readAutoCompactEnabled } from "./config.ts";
-import { formatCost, formatDurationCompact, formatResetCountdown, formatTokensPerSecond } from "./format.ts";
+import {
+	formatCost,
+	formatDurationCompact,
+	formatResetCountdown,
+	formatTokensPerSecond,
+	formatTtft,
+} from "./format.ts";
 import { EMPTY_GIT_SNAPSHOT, GitStatusMonitor } from "./git.ts";
-import { renderStatusline, subagentUsesDifferentModel } from "./layout.ts";
+import { findHitBox, hitBoxKey, renderStatuslineWithLayout, subagentUsesDifferentModel } from "./layout.ts";
 import { QuotaManager } from "./quota/index.ts";
 import { isActiveSubagentState, SubagentTracker } from "./subagents.ts";
-import type { LayoutMode, QuotaDisplayMode, StatuslineConfig, StatusSnapshot } from "./types.ts";
+import type {
+	FooterHitBox,
+	FooterInteractionState,
+	LayoutMode,
+	QuotaDisplayMode,
+	StatuslineConfig,
+	StatusSnapshot,
+} from "./types.ts";
 import { UsageTracker } from "./usage.ts";
 
 const FILE_MUTATING_TOOLS = new Set(["write", "edit", "bash", "powershell", "codemode"]);
+const THINKING_CYCLE: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const LAYOUT_CLICK_CYCLE: readonly LayoutMode[] = ["auto", "balanced", "compact"];
+const FLASH_DURATION_MS = 1_200;
+const HOVER_IDLE_CLEAR_MS = 3_000;
 
 export default function statuslineExtension(pi: ExtensionAPI): void {
 	let activeCtx: ExtensionContext | undefined;
@@ -47,6 +65,142 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let unsubInput: (() => void) | undefined;
 	let lastInputAtMs = Date.now();
 	let exitFocusCleanupBound = false;
+	let hoveredKey: string | undefined;
+	let hoverClearTimer: ReturnType<typeof setTimeout> | undefined;
+	const activeFlashes = new Map<string, string>();
+	const flashTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+	const clearHoverTimer = () => {
+		if (hoverClearTimer) {
+			clearTimeout(hoverClearTimer);
+			hoverClearTimer = undefined;
+		}
+	};
+
+	const clearInteractionTimers = () => {
+		clearHoverTimer();
+		hoveredKey = undefined;
+		for (const timer of flashTimers.values()) clearTimeout(timer);
+		flashTimers.clear();
+		activeFlashes.clear();
+	};
+
+	const triggerFlash = (key: string, label: string, durationMs = FLASH_DURATION_MS) => {
+		const prev = flashTimers.get(key);
+		if (prev) clearTimeout(prev);
+		activeFlashes.set(key, label);
+		const timer = setTimeout(() => {
+			activeFlashes.delete(key);
+			flashTimers.delete(key);
+			bumpAndRender();
+		}, durationMs);
+		timer.unref?.();
+		flashTimers.set(key, timer);
+		bumpAndRender();
+	};
+
+	const copyViaOsc52 = (tui: TUI, text: string): boolean => {
+		try {
+			const b64 = Buffer.from(text, "utf8").toString("base64");
+			tui.terminal.write(`\x1b]52;c;${b64}\x07`);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	const cycleThinking = (delta: 1 | -1): ThinkingLevel | undefined => {
+		const before = activeCtx?.thinkingLevel ?? pi.getThinkingLevel();
+		const startIdx = Math.max(0, THINKING_CYCLE.indexOf(before));
+		for (let step = 1; step <= THINKING_CYCLE.length; step++) {
+			const idx = (startIdx + delta * step + THINKING_CYCLE.length * 2) % THINKING_CYCLE.length;
+			const candidate = THINKING_CYCLE[idx]!;
+			if (candidate === before) break;
+			pi.setThinkingLevel(candidate);
+			const after = pi.getThinkingLevel();
+			if (after !== before) return after;
+		}
+		return undefined;
+	};
+
+	const formatTelemetrySummary = (ctx: ExtensionContext): string => {
+		const u = usageTracker.read(ctx.sessionManager);
+		const parts: string[] = [];
+		if (u.lastRound) {
+			const dur = u.lastRound.durationMs
+				? ` ${formatDurationCompact(u.lastRound.durationMs)}${
+						u.lastRound.inferenceMs && Math.abs(u.lastRound.durationMs - u.lastRound.inferenceMs) >= 500
+							? ` (${formatDurationCompact(u.lastRound.inferenceMs)} llm)`
+							: ""
+					}`
+				: "";
+			parts.push(`Last: ${formatCost(u.lastRound.cost)}${dur}`);
+		}
+		if (u.ttft) {
+			const tParts = [formatTtft(u.ttft.ttftMs)];
+			if (u.ttft.firstTextMs && u.ttft.firstTextMs > u.ttft.ttftMs) {
+				tParts.push(`1st text ${formatTtft(u.ttft.firstTextMs)}`);
+			}
+			if (u.ttft.stallCount > 0) {
+				tParts.push(
+					`${u.ttft.stallCount} stall${u.ttft.stallCount === 1 ? "" : "s"} (${formatDurationCompact(u.ttft.stallDurationMs)})`,
+				);
+			}
+			parts.push(`TTFT: ${tParts.join(", ")}`);
+		}
+		const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
+		parts.push(`Rate: ${tps}`);
+		parts.push(`Total: ${formatCost(u.sessionTotal.cost)}`);
+		return parts.join(" | ");
+	};
+
+	const formatGitSummary = (): string => {
+		const g = gitMonitor?.getSnapshot();
+		if (!g?.isRepo) return "Git: not a git repo";
+		const wtNote = g.isWorktree
+			? ` [wt:${g.mainRepoName ?? g.worktreeName ?? "?"}${g.worktreeLocked ? ", locked" : ""}${g.linkedWorktreeCount > 1 ? `, ${g.linkedWorktreeCount} total` : ""}]`
+			: g.linkedWorktreeCount > 0
+				? ` [${g.linkedWorktreeCount} wt]`
+				: "";
+		return `Git: ${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`;
+	};
+
+	const showInfoNotification = (ctx: ExtensionContext): void => {
+		const nowMs = Date.now();
+		const q = quotaManager?.getSnapshot();
+		const qSummary = q
+			? `${q.source}:${q.providerLabel} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, nowMs)})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}${q.resetCards ? ` resets=${q.resetCards}${q.resetCardExpiresAtMs ? ` (${formatResetCountdown(q.resetCardExpiresAtMs, nowMs)})` : ""}` : ""}`
+			: "none";
+		const gSummary = formatGitSummary().replace(/^Git: /, "");
+		const telemetry = formatTelemetrySummary(ctx);
+		const sub = subagents.getSnapshot(nowMs);
+		let subSummary = "";
+		if (sub.items.length > 0) {
+			const retainedCount = sub.items.length - sub.activeCount;
+			const parentModel = ctx.model
+				? {
+						provider: ctx.model.provider,
+						id: ctx.model.id,
+						reasoning: Boolean(ctx.model.reasoning),
+						thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
+						availableProviderCount: 1,
+					}
+				: undefined;
+			const activeBrief = sub.items
+				.filter((item) => isActiveSubagentState(item.state))
+				.map((item) => {
+					const diffModel = subagentUsesDifferentModel(item.model, parentModel) ? `@${item.model}` : "";
+					return `${item.agent}${diffModel}(${item.state})`;
+				})
+				.join(", ");
+			subSummary = ` | Subagents: ${sub.activeCount} active${retainedCount > 0 ? `, ${retainedCount} recent` : ""}${activeBrief ? ` [${activeBrief}]` : ""}`;
+		}
+		const sc = sub.schedules;
+		const schedSummary = sc
+			? ` | Schedules: ${sc.activeCount} active${sc.pausedCount > 0 ? `, ${sc.pausedCount} paused` : ""}${sc.nextRunAtMs ? ` (next: ${sc.nextName ?? "run"} in ${formatResetCountdown(sc.nextRunAtMs, nowMs)})` : ""}`
+			: "";
+		ctx.ui.notify(`Quota: ${qSummary} | Git: ${gSummary} | ${telemetry}${subSummary}${schedSummary}`, "info");
+	};
 
 	const disableFocusReporting = () => {
 		if (unsubInput) {
@@ -189,6 +343,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	function teardownRuntime(): void {
 		disableFocusReporting();
+		clearInteractionTimers();
 		clearSubagentTicker();
 		clearSubagentExpiryTimer();
 		clearCountdownTimer();
@@ -222,40 +377,49 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			dispose(): void;
 		} => {
 			activeTui = tui;
+			const isFullscreen = tui.mode === "fullscreen";
 			let cachedWidth = -1;
 			let cachedKey = "";
 			let cachedLines: string[] = [];
+			let cachedHitBoxes: FooterHitBox[] = [];
 
-			// Enable DECSET 1004 focus reporting so idle sessions revalidate quota immediately on focus-in
+			// Enable DECSET 1004 focus reporting ONLY in regular mode.
+			// In fullscreen mode, Pi's AltScreenTUI owns DECSET 1004 and consumes \x1b[I/\x1b[O] directly;
+			// emitting 1004l on dispose would disable Pi's own focus tracking.
 			disableFocusReporting();
+			clearInteractionTimers();
 			lastInputAtMs = Date.now();
-			try {
-				tui.terminal.write("\x1b[?1004h");
-				focusReportingTui = tui;
-				if (!exitFocusCleanupBound) {
-					exitFocusCleanupBound = true;
-					process.once("exit", disableFocusReporting);
+			if (!isFullscreen) {
+				try {
+					tui.terminal.write("\x1b[?1004h");
+					focusReportingTui = tui;
+					if (!exitFocusCleanupBound) {
+						exitFocusCleanupBound = true;
+						process.once("exit", disableFocusReporting);
+					}
+				} catch {
+					// Terminal does not support direct writes; idle-resume input fallback still works
 				}
-			} catch {
-				// Terminal does not support direct writes; idle-resume input fallback still works
 			}
 			unsubInput = tui.addInputListener((data) => {
 				let sawFocusIn = false;
 				let sawFocusOut = false;
 				let stripped = data;
-				if (stripped.includes("\x1b[I")) {
-					sawFocusIn = true;
-					stripped = stripped.replaceAll("\x1b[I", "");
-				}
-				if (stripped.includes("\x1b[O")) {
-					sawFocusOut = true;
-					stripped = stripped.replaceAll("\x1b[O", "");
-				}
-				if (sawFocusIn) {
-					lastInputAtMs = Date.now();
-					quotaManager?.setFocused(true);
-				} else if (sawFocusOut) {
-					quotaManager?.setFocused(false);
+				if (!isFullscreen) {
+					if (stripped.includes("\x1b[I")) {
+						sawFocusIn = true;
+						stripped = stripped.replaceAll("\x1b[I", "");
+					}
+					if (stripped.includes("\x1b[O")) {
+						sawFocusOut = true;
+						stripped = stripped.replaceAll("\x1b[O", "");
+					}
+					if (sawFocusIn) {
+						lastInputAtMs = Date.now();
+						quotaManager?.setFocused(true);
+					} else if (sawFocusOut) {
+						quotaManager?.setFocused(false);
+					}
 				}
 				if (stripped.length > 0) {
 					const now = Date.now();
@@ -263,6 +427,12 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 						quotaManager?.notifyFocusGained(now);
 					}
 					lastInputAtMs = now;
+					// Clear any lingering hover signifier once the user types in the editor
+					if (hoveredKey !== undefined) {
+						hoveredKey = undefined;
+						clearHoverTimer();
+						bumpAndRender();
+					}
 				}
 				if (sawFocusIn || sawFocusOut) {
 					return stripped.length === 0 ? { consume: true } : { data: stripped };
@@ -297,6 +467,18 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 							}
 						: gitSnap;
 
+				const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
+				const baseTokens = contextUsage?.tokens ?? null;
+				const liveStreamTokens = usage.liveStreamContextTokens;
+				const effectiveTokens =
+					liveStreamTokens !== undefined && (baseTokens === null || liveStreamTokens > baseTokens)
+						? liveStreamTokens
+						: baseTokens;
+				const effectivePercent =
+					effectiveTokens !== null && contextWindow > 0
+						? (effectiveTokens / contextWindow) * 100
+						: (contextUsage?.percent ?? null);
+
 				return {
 					nowMs,
 					cwd: effectiveCwd,
@@ -310,23 +492,18 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 								availableProviderCount: footerData.getAvailableProviderCount(),
 							}
 						: undefined,
-					context: contextUsage
-						? {
-								tokens: contextUsage.tokens,
-								contextWindow: contextUsage.contextWindow,
-								percent: contextUsage.percent,
-								autoCompactEnabled,
-							}
-						: model?.contextWindow
+					context:
+						contextUsage || contextWindow > 0
 							? {
-									tokens: null,
-									contextWindow: model.contextWindow,
-									percent: null,
+									tokens: effectiveTokens,
+									contextWindow,
+									percent: effectivePercent,
 									autoCompactEnabled,
 								}
 							: undefined,
 					quota: quotaManager?.getSnapshot(),
 					outputRate: usage.outputRate,
+					ttft: usage.ttft,
 					lastRound: usage.lastRound,
 					sessionTotal: usage.sessionTotal,
 					git: effectiveGit,
@@ -335,37 +512,303 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				};
 			};
 
+			const handleHitClick = (hit: FooterHitBox, event: TuiMouseEvent): void => {
+				const liveCtx = activeCtx ?? ctx;
+				const isRight = event.button === "right";
+				const isShiftLeft = event.button === "left" && event.shift;
+
+				switch (hit.id) {
+					case "thinking": {
+						if (isRight) {
+							cycleThinking(-1);
+						} else {
+							cycleThinking(1);
+						}
+						bumpAndRender();
+						break;
+					}
+					case "quota": {
+						if (isRight || isShiftLeft) {
+							triggerFlash("quota", "sync");
+							void quotaManager?.refresh(true, true).then(() => bumpAndRender());
+						} else {
+							const nextMode: QuotaDisplayMode = config.quota.display === "remaining" ? "used" : "remaining";
+							config = { ...config, quota: { ...config.quota, display: nextMode } };
+							triggerFlash("quota", nextMode === "used" ? "used%" : "left%");
+						}
+						break;
+					}
+					case "git": {
+						if (isRight) {
+							liveCtx.ui.notify(formatGitSummary(), "info");
+						} else {
+							triggerFlash("git", "sync");
+							void gitMonitor?.refresh().then(() => bumpAndRender());
+						}
+						break;
+					}
+					case "cwd": {
+						const effectiveCwd = liveCtx.sessionManager.getCwd() || liveCtx.cwd;
+						if (effectiveCwd && copyViaOsc52(tui, effectiveCwd)) {
+							triggerFlash("cwd", "copied");
+						} else if (effectiveCwd) {
+							liveCtx.ui.notify(effectiveCwd, "info");
+						}
+						break;
+					}
+					case "last_round":
+					case "ttft":
+					case "tokens_per_second":
+					case "session_total": {
+						if (isRight) {
+							liveCtx.ui.notify(formatTelemetrySummary(liveCtx), "info");
+						} else {
+							const curIdx = LAYOUT_CLICK_CYCLE.indexOf(config.layout);
+							const nextMode = LAYOUT_CLICK_CYCLE[(curIdx + 1) % LAYOUT_CLICK_CYCLE.length]!;
+							applyMode(liveCtx, nextMode);
+						}
+						break;
+					}
+					case "model": {
+						if (isRight) {
+							showInfoNotification(liveCtx);
+							break;
+						}
+						void (async () => {
+							const available = liveCtx.modelRegistry.getAvailable();
+							if (available.length === 0) {
+								liveCtx.ui.notify("No available models configured", "warning");
+								return;
+							}
+							const currentKey = liveCtx.model ? `${liveCtx.model.provider}/${liveCtx.model.id}` : "";
+							const labels = available.map((m) => {
+								const key = `${m.provider}/${m.id}`;
+								return key === currentKey ? `* ${key}` : `  ${key}`;
+							});
+							const chosen = await liveCtx.ui.select("Switch model", labels);
+							if (!chosen) return;
+							const idx = labels.indexOf(chosen);
+							const target = idx >= 0 ? available[idx] : undefined;
+							if (!target) return;
+							const ok = await pi.setModel(target);
+							if (!ok) {
+								liveCtx.ui.notify(`Unable to switch to ${target.provider}/${target.id}`, "warning");
+							}
+						})();
+						break;
+					}
+					case "context": {
+						if (isRight) {
+							showInfoNotification(liveCtx);
+							break;
+						}
+						void (async () => {
+							const choice = await liveCtx.ui.select("Context", [
+								"Compact context now",
+								"Show statusline info",
+							]);
+							if (!choice) return;
+							if (choice.startsWith("Compact")) {
+								if (!liveCtx.isIdle()) {
+									liveCtx.ui.notify("Wait until the current turn finishes before compacting", "warning");
+									return;
+								}
+								liveCtx.compact({
+									onComplete: () => {
+										usageTracker.invalidate();
+										bumpAndRender();
+										liveCtx.ui.notify("Context compacted", "info");
+									},
+									onError: (err) => {
+										liveCtx.ui.notify(`Compaction failed: ${err.message}`, "error");
+									},
+								});
+							} else {
+								showInfoNotification(liveCtx);
+							}
+						})();
+						break;
+					}
+					case "schedules": {
+						subagents.refresh();
+						const nowMs = Date.now();
+						const sc = subagents.getSnapshot(nowMs).schedules;
+						if (sc) {
+							const nextInfo = sc.nextRunAtMs
+								? ` · next: ${sc.nextName ?? "run"} in ${formatResetCountdown(sc.nextRunAtMs, nowMs)}`
+								: "";
+							liveCtx.ui.notify(
+								`Schedules: ${sc.activeCount} active${sc.pausedCount > 0 ? `, ${sc.pausedCount} paused` : ""}${nextInfo}`,
+								"info",
+							);
+						} else {
+							liveCtx.ui.notify("Schedules: none configured", "info");
+						}
+						bumpAndRender();
+						break;
+					}
+					case "subagent_row": {
+						const nowMs = Date.now();
+						const item = subagents.getSnapshot(nowMs).items.find((i) => i.id === hit.payloadId);
+						if (!item) break;
+						const parts: string[] = [
+							`${item.agent}${item.label && item.label.toLowerCase() !== item.agent.toLowerCase() ? ` (${item.label})` : ""}`,
+						];
+						if (item.model) parts.push(`model=${item.model}`);
+						parts.push(item.phase ? `${item.state} [${item.phase}]` : item.state);
+						if (item.task) parts.push(item.task);
+						if (item.progressText) parts.push(item.progressText);
+						if (item.currentTool) {
+							parts.push(`tool: ${item.currentTool}${item.currentToolArgs ? ` ${item.currentToolArgs}` : ""}`);
+						}
+						if (item.scheduleOrigin) parts.push(`sched: ${item.scheduleOrigin}`);
+						if (item.budgetAlert) parts.push(item.budgetAlert.label);
+						if (item.statusNote) parts.push(item.statusNote);
+						liveCtx.ui.notify(parts.join(" · "), item.state === "failed" || item.state === "attention" ? "warning" : "info");
+						break;
+					}
+					case "subagents": {
+						const sub = subagents.getSnapshot(Date.now());
+						const brief = sub.items
+							.slice(0, 5)
+							.map((i) => `${i.label ?? i.agent}(${i.state}${i.model ? `@${i.model}` : ""})`)
+							.join(", ");
+						liveCtx.ui.notify(`Subagents (${sub.activeCount} active): ${brief || "none"}`, "info");
+						break;
+					}
+					case "extensions": {
+						const entries = filterExtensionStatuses(footerData.getExtensionStatuses());
+						if (entries.length > 0) {
+							liveCtx.ui.notify(entries.map(([k, v]) => `${k}: ${v}`).join(" | "), "info");
+						}
+						break;
+					}
+				}
+			};
+
+			const handleMouse = (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
+				if (!isFullscreen) return undefined;
+
+				const now = Date.now();
+				if (now - lastInputAtMs >= 15_000) {
+					quotaManager?.notifyFocusGained(now);
+				}
+				lastInputAtMs = now;
+
+				const hit = findHitBox(cachedHitBoxes, event.x, event.y);
+
+				if (event.type === "move") {
+					const nextKey = hit ? hitBoxKey(hit.id, hit.payloadId) : undefined;
+					if (nextKey !== undefined) {
+						clearHoverTimer();
+						hoverClearTimer = setTimeout(() => {
+							hoverClearTimer = undefined;
+							if (hoveredKey !== undefined) {
+								hoveredKey = undefined;
+								bumpAndRender();
+							}
+						}, HOVER_IDLE_CLEAR_MS);
+						hoverClearTimer.unref?.();
+					} else {
+						clearHoverTimer();
+					}
+					if (nextKey === hoveredKey) {
+						return nextKey ? { handled: true, render: false } : undefined;
+					}
+					hoveredKey = nextKey;
+					return { handled: true, render: true };
+				}
+
+				if (event.type === "wheel") {
+					if (!hit) return undefined;
+					if (hit.id === "thinking") {
+						const delta: 1 | -1 = (event.wheelDelta ?? 1) < 0 ? 1 : -1;
+						cycleThinking(delta);
+						bumpAndRender();
+						return { handled: true, render: true };
+					}
+					if (hit.id === "quota") {
+						const nextMode: QuotaDisplayMode = config.quota.display === "remaining" ? "used" : "remaining";
+						config = { ...config, quota: { ...config.quota, display: nextMode } };
+						triggerFlash("quota", nextMode === "used" ? "used%" : "left%");
+						return { handled: true, render: true };
+					}
+					return undefined;
+				}
+
+				if (event.type === "press") {
+					if (!hit || (event.button !== "left" && event.button !== "right")) return undefined;
+					// Claim press over interactive hit-boxes so right-click does not trigger fallback paste
+					// and Pi's AltScreenTUI synthesizes a matching `click` on release without stealing focus.
+					return { handled: true, render: false };
+				}
+
+				if (event.type === "release") {
+					return hit ? { handled: true, render: false } : undefined;
+				}
+
+				if (event.type === "click") {
+					if (!hit || (event.button !== "left" && event.button !== "right")) return undefined;
+					const clickedKey = hitBoxKey(hit.id, hit.payloadId);
+					if (hoveredKey !== undefined && hoveredKey !== clickedKey) {
+						hoveredKey = undefined;
+						clearHoverTimer();
+					}
+					handleHitClick(hit, event);
+					return { handled: true, render: true };
+				}
+
+				return undefined;
+			};
+
 			return {
 				invalidate() {
 					cachedWidth = -1;
 					cachedKey = "";
 					cachedLines = [];
+					cachedHitBoxes = [];
 				},
 				render(width: number): string[] {
 					const extStatuses = footerData.getExtensionStatuses();
 					let extSig = "";
 					for (const [k, v] of extStatuses) extSig += `${k}=${v};`;
 
+					let flashSig = "";
+					for (const [k, v] of activeFlashes) flashSig += `${k}=${v};`;
+
 					const leafId = ctx.sessionManager.getLeafId() ?? "";
 					const entryCount = ctx.sessionManager.getEntries().length;
 					const modelSig = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
 					const thinkSig = ctx.thinkingLevel ?? pi.getThinkingLevel();
 					const branchSig = footerData.getGitBranch() ?? "";
-					const renderKey = `${stateVersion}|${leafId}|${entryCount}|${modelSig}|${thinkSig}|${branchSig}|${extSig}`;
+					const hoverSig = isFullscreen ? (hoveredKey ?? "") : "";
+					const renderKey = `${stateVersion}|${leafId}|${entryCount}|${modelSig}|${thinkSig}|${branchSig}|${extSig}|${hoverSig}|${flashSig}`;
 
 					if (cachedWidth === width && cachedKey === renderKey && cachedLines.length > 0) {
 						return cachedLines;
 					}
 
 					const snap = buildSnapshot();
+					const flashRecord: Record<string, string> | undefined =
+						activeFlashes.size > 0 ? Object.fromEntries(activeFlashes) : undefined;
+					const interaction: FooterInteractionState | undefined = isFullscreen
+						? { interactive: true, hoveredKey, flash: flashRecord }
+						: flashRecord
+							? { interactive: false, flash: flashRecord }
+							: undefined;
+
+					const layout = renderStatuslineWithLayout(theme, snap, config, width, interaction);
 					cachedWidth = width;
 					cachedKey = renderKey;
-					cachedLines = renderStatusline(theme, snap, config, width);
+					cachedLines = layout.lines;
+					cachedHitBoxes = layout.hitBoxes;
 					return cachedLines;
 				},
+				handleMouse,
 				dispose() {
 					unsubBranch();
 					disableFocusReporting();
+					clearInteractionTimers();
 					if (activeTui === tui) activeTui = undefined;
 				},
 			};
@@ -453,8 +896,20 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		bumpAndRender();
 	});
 
+	pi.on("turn_start", (_event, ctx) => {
+		activeCtx = ctx;
+		usageTracker.onTurnStart();
+	});
+
 	pi.on("message_start", (event) => {
 		usageTracker.onMessageStart(event.message.role);
+	});
+
+	pi.on("message_update", (event, ctx) => {
+		activeCtx = ctx;
+		if (usageTracker.onMessageUpdate(event.assistantMessageEvent)) {
+			bumpAndRender();
+		}
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -545,7 +1000,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		config = {
 			...config,
 			layout: mode,
-			maxLines: mode === "compact" ? 1 : mode === "detailed" ? 3 : 2,
+			maxLines: mode === "compact" ? 1 : mode === "balanced" ? 2 : 3,
 		};
 		bumpAndRender();
 		ctx.ui.notify(`Statusline layout: ${mode} (max ${config.maxLines} line${config.maxLines === 1 ? "" : "s"})`, "info");
@@ -618,59 +1073,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			}
 
 			if (sub === "info") {
-				const q = quotaManager?.getSnapshot();
-				const g = gitMonitor?.getSnapshot();
-				const u = usageTracker.read(ctx.sessionManager);
-				const qSummary = q
-					? `${q.source}:${q.providerLabel} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, Date.now())})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}${q.resetCards ? ` resets=${q.resetCards}${q.resetCardExpiresAtMs ? ` (${formatResetCountdown(q.resetCardExpiresAtMs, Date.now())})` : ""}` : ""}`
-					: "none";
-				const wtNote = g?.isWorktree
-					? ` [wt:${g.mainRepoName ?? g.worktreeName ?? "?"}${g.worktreeLocked ? ", locked" : ""}${g.linkedWorktreeCount > 1 ? `, ${g.linkedWorktreeCount} total` : ""}]`
-					: g && g.linkedWorktreeCount > 0
-						? ` [${g.linkedWorktreeCount} wt]`
-						: "";
-				const gSummary = g?.isRepo
-					? `${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`
-					: "not a git repo";
-				const tps = u.outputRate ? formatTokensPerSecond(u.outputRate.tokensPerSecond) : "n/a";
-				const lastDur = u.lastRound?.durationMs
-					? ` | Last: ${formatDurationCompact(u.lastRound.durationMs)}${
-							u.lastRound.inferenceMs && Math.abs(u.lastRound.durationMs - u.lastRound.inferenceMs) >= 500
-								? ` (${formatDurationCompact(u.lastRound.inferenceMs)} llm)`
-								: ""
-						}`
-					: "";
-				const nowMs = Date.now();
-				const sub = subagents.getSnapshot(nowMs);
-				let subSummary = "";
-				if (sub.items.length > 0) {
-					const retainedCount = sub.items.length - sub.activeCount;
-					const parentModel = ctx.model
-						? {
-								provider: ctx.model.provider,
-								id: ctx.model.id,
-								reasoning: Boolean(ctx.model.reasoning),
-								thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
-								availableProviderCount: 1,
-							}
-						: undefined;
-					const activeBrief = sub.items
-						.filter((item) => isActiveSubagentState(item.state))
-						.map((item) => {
-							const diffModel = subagentUsesDifferentModel(item.model, parentModel) ? `@${item.model}` : "";
-							return `${item.agent}${diffModel}(${item.state})`;
-						})
-						.join(", ");
-					subSummary = ` | Subagents: ${sub.activeCount} active${retainedCount > 0 ? `, ${retainedCount} recent` : ""}${activeBrief ? ` [${activeBrief}]` : ""}`;
-				}
-				const sc = sub.schedules;
-				const schedSummary = sc
-					? ` | Schedules: ${sc.activeCount} active${sc.pausedCount > 0 ? `, ${sc.pausedCount} paused` : ""}${sc.nextRunAtMs ? ` (next: ${sc.nextName ?? "run"} in ${formatResetCountdown(sc.nextRunAtMs, nowMs)})` : ""}`
-					: "";
-				ctx.ui.notify(
-					`Quota: ${qSummary} | Git: ${gSummary} | Rate: ${tps}${lastDur} | Total: ${formatCost(u.sessionTotal.cost)}${subSummary}${schedSummary}`,
-					"info",
-				);
+				showInfoNotification(ctx);
 				return;
 			}
 

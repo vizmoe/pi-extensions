@@ -6,7 +6,7 @@ import type { LayoutMode, QuotaDisplayMode, StatuslineConfig } from "./types.ts"
 export const DEFAULT_CONFIG: StatuslineConfig = {
 	enabled: true,
 	layout: "auto",
-	maxLines: 2,
+	maxLines: 3,
 	showCwd: true,
 	showExtensionStatuses: true,
 	context: {
@@ -26,6 +26,9 @@ export const DEFAULT_CONFIG: StatuslineConfig = {
 		builtinRefreshSec: 180,
 	},
 	tokensPerSecond: {
+		enabled: true,
+	},
+	ttft: {
 		enabled: true,
 	},
 	lastRound: {
@@ -89,13 +92,14 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 	const ctxObj = { ...asRecord(g.context), ...asRecord(p.context) };
 	const quotaObj = { ...asRecord(g.quota), ...asRecord(p.quota) };
 	const tpsObj = { ...asRecord(g.tokensPerSecond), ...asRecord(p.tokensPerSecond) };
+	const ttftObj = { ...asRecord(g.ttft), ...asRecord(p.ttft) };
 	const lastObj = { ...asRecord(g.lastRound), ...asRecord(p.lastRound) };
 	const sessObj = { ...asRecord(g.sessionTotal), ...asRecord(p.sessionTotal) };
 	const gitObj = { ...asRecord(g.git), ...asRecord(p.git) };
 	const subObj = { ...asRecord(g.subagents), ...asRecord(p.subagents) };
 
 	const layout = asLayoutMode(merged.layout, DEFAULT_CONFIG.layout);
-	const defaultMaxLines = layout === "compact" ? 1 : layout === "detailed" ? 3 : DEFAULT_CONFIG.maxLines;
+	const defaultMaxLines = layout === "compact" ? 1 : layout === "balanced" ? 2 : DEFAULT_CONFIG.maxLines;
 
 	return {
 		enabled: asBool(merged.enabled, DEFAULT_CONFIG.enabled),
@@ -121,6 +125,9 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 		},
 		tokensPerSecond: {
 			enabled: asBool(tpsObj.enabled, DEFAULT_CONFIG.tokensPerSecond.enabled),
+		},
+		ttft: {
+			enabled: asBool(ttftObj.enabled, DEFAULT_CONFIG.ttft.enabled),
 		},
 		lastRound: {
 			enabled: asBool(lastObj.enabled, DEFAULT_CONFIG.lastRound.enabled),
