@@ -20,7 +20,8 @@
   "pi": {
     "extensions": [
       "./extensions/statusline/index.ts",
-      "./extensions/btw/index.ts"
+      "./extensions/btw/index.ts",
+      "./extensions/interview/index.ts"
     ]
   },
   "scripts": {

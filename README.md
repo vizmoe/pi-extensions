@@ -4,6 +4,15 @@ Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-wor
 
 1. **`statusline`** (`extensions/statusline/index.ts`): Minimalist responsive multi-line statusline with native Magpie + built-in provider quotas, TTFT/execution supervision, pure-TS `.git` reader, and `pi-subagents` + `pi-btw` unified cost attribution.
 2. **`pi-btw`** (`extensions/btw/index.ts`): Prefix-sharing session fork & promotable dual-workspace sidechain (`/btw`, `/side`) with execution-boundary read-only gating, mid-execution fork surgery, tree-anchored persistence & search, `pi-subagents` promotion with worktree conflict protection, multi-model debate, and Pi fullscreen split-pane interaction.
+3. **`pi-interview`** (`extensions/interview/index.ts`): Terminal-first structured elicitation tool (`interview`) supporting `single`, `multi`, `text`, `confirm`, mixed-initiative custom answers, per-question/global notes, three-action responses (`accept` / `decline` / `cancel`), RPC & non-interactive fallbacks, and optional [Glimpse](https://github.com/HazAT/glimpse) native WebView progressive enhancement.
+
+## `pi-interview` Highlights
+
+- **Tool-Boundary Form Elicitation & Three-Action Outcomes**: Registers `interview` (`executionMode: "sequential"`, TypeBox `parameters` + `outputSchema`, forgiving `prepareArguments`) supporting `single`, `multi`, `text`, `confirm`, and read-only `info` panels, returning explicit `accept` (validated `structuredContent` + attached `ImageContent`), `decline`, or `cancel`.
+- **Rich Media & Multimodal Attachments**: Supports offline-rendered `markdown`, `code`, colored `diff`, comparison `table`, `chart` (TUI fractional bars + Glimpse/Web SVG), `mermaid` (`lovely-mermaid` Unicode diagrams in TUI + offline SVG in Glimpse/Web), local/`data:` `image`, and `<iframe sandbox="">` `html` blocks; users can paste (`Cmd+V`), drag-and-drop, or pick images in Glimpse/Web to return multimodal `ImageContent` directly to the model.
+- **Tri-Surface MVU & Structured Concurrency**: Single pure Model–View–Update reducer (`extensions/interview/state.ts`) keeps Terminal-first TUI, optional floating/no-Dock [Glimpse](https://github.com/HazAT/glimpse) native WebView, and optional pure-Node loopback HTTP/SSE Web UI (`127.0.0.1` + bearer token + SSH tunnel hint + `/snapshot` offline HTML export) in live sync; closing Glimpse preserves drafts in TUI, while submitting or aborting on any surface atomically tears down all siblings.
+- **Security & Host Coordination**: Enforces nonce-based CSP, host-side payload/MIME sanitization, loopback `Host` header rejection, `extensions/` zero direct subprocesses, OSC 7501 `blocked: { kind: "question" }` (`pi-statusline` `awaiting_input`), and shared zero-bold Nerd Font design tokens.
+- **Slash Commands**: `/interview status`, `/interview resume`, `/interview snapshot [path]`, `/interview glimpse <auto|on-demand|off>`, `/interview float <on|off>`, `/interview nodock <on|off>`, `/interview web <on-demand|auto|always|off>`, and `/interview demo`.
 
 ## `pi-btw` Highlights
 
