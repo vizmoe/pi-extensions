@@ -12,7 +12,6 @@ import {
 } from "./schema.ts";
 
 const RPC_OTHER_OPTION = "Other (custom answer)...";
-const RPC_DECLINE_OPTION = "Decline interview";
 const RPC_DONE_OPTION = "Done (continue)";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -214,20 +213,10 @@ export async function runRpcInterviewFallback(
 				choices.push(rendered);
 			}
 			if (q.allowCustom) choices.push(RPC_OTHER_OPTION);
-			choices.push(RPC_DECLINE_OPTION);
 
 			const picked = await ui.select(header, choices, dialogOpts);
 			if (picked === undefined) {
 				return { action: "cancel", surface: "rpc", reason: "Cancelled in RPC dialog", elapsedMs: elapsedMs() };
-			}
-			if (picked === RPC_DECLINE_OPTION) {
-				const reason = await ui.input("Optional reason for declining:", "Leave blank to skip", dialogOpts);
-				return {
-					action: "decline",
-					surface: "rpc",
-					...(reason?.trim() ? { reason: reason.trim() } : {}),
-					elapsedMs: elapsedMs(),
-				};
 			}
 			if (picked === RPC_OTHER_OPTION) {
 				const custom = await ui.input(
@@ -268,20 +257,10 @@ export async function runRpcInterviewFallback(
 					choices.push(customLabel);
 				}
 				choices.push(RPC_DONE_OPTION);
-				choices.push(RPC_DECLINE_OPTION);
 
 				const picked = await ui.select(header, choices, dialogOpts);
 				if (picked === undefined) {
 					return { action: "cancel", surface: "rpc", reason: "Cancelled in RPC dialog", elapsedMs: elapsedMs() };
-				}
-				if (picked === RPC_DECLINE_OPTION) {
-					const reason = await ui.input("Optional reason for declining:", "Leave blank to skip", dialogOpts);
-					return {
-						action: "decline",
-						surface: "rpc",
-						...(reason?.trim() ? { reason: reason.trim() } : {}),
-						elapsedMs: elapsedMs(),
-					};
 				}
 				if (picked === RPC_DONE_OPTION) {
 					const total = selected.size + (customText.trim() ? 1 : 0);
@@ -323,19 +302,10 @@ export async function runRpcInterviewFallback(
 				}
 				draft.confirmed = ok;
 			} else {
-				const choices = [q.confirmLabel, q.cancelLabel, RPC_OTHER_OPTION, RPC_DECLINE_OPTION];
+				const choices = [q.confirmLabel, q.cancelLabel, RPC_OTHER_OPTION];
 				const picked = await ui.select(header, choices, dialogOpts);
 				if (picked === undefined) {
 					return { action: "cancel", surface: "rpc", reason: "Cancelled in RPC dialog", elapsedMs: elapsedMs() };
-				}
-				if (picked === RPC_DECLINE_OPTION) {
-					const reason = await ui.input("Optional reason for declining:", "Leave blank to skip", dialogOpts);
-					return {
-						action: "decline",
-						surface: "rpc",
-						...(reason?.trim() ? { reason: reason.trim() } : {}),
-						elapsedMs: elapsedMs(),
-					};
 				}
 				if (picked === RPC_OTHER_OPTION) {
 					const custom = await ui.input(

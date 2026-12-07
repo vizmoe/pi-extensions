@@ -10,7 +10,7 @@ import {
 	validateDraftForSubmit,
 } from "./schema.ts";
 
-export type InterviewInputMode = "navigate" | "custom" | "note" | "global_note" | "decline_reason";
+export type InterviewInputMode = "navigate" | "custom" | "note" | "global_note";
 export type GlimpseSurfaceState = "unavailable" | "closed" | "open" | "error";
 
 export interface InterviewSettlement {
@@ -25,11 +25,12 @@ export interface InterviewModel {
 	activeTab: number;
 	drafts: Record<string, QuestionDraft>;
 	globalNote: string;
-	declineReasonDraft: string;
 	cursorByTab: Record<number, number>;
 	inputMode: InterviewInputMode;
 	validationErrors: Record<string, string>;
 	collapsed: boolean;
+	/** Armed by first Esc when unsaved answers exist; second Esc confirms cancellation. */
+	pendingCancelConfirm: boolean;
 	glimpseState: GlimpseSurfaceState;
 	glimpseError?: string;
 	statusNote?: string;
@@ -58,10 +59,10 @@ export type InterviewMsg =
 	| { type: "set_custom_text"; questionId: string; text: string; enable?: boolean }
 	| { type: "set_question_note"; questionId: string; note: string }
 	| { type: "set_global_note"; note: string }
-	| { type: "set_decline_reason"; reason: string }
 	| { type: "enter_mode"; mode: InterviewInputMode }
 	| { type: "exit_mode" }
 	| { type: "toggle_collapse" }
+	| { type: "arm_cancel_confirm" }
 	| { type: "glimpse_status"; state: GlimpseSurfaceState; error?: string }
 	| { type: "set_status_note"; note?: string }
 	| {
@@ -80,6 +81,12 @@ export function submitTabIndex(request: InterviewRequest): number {
 
 export function totalTabs(request: InterviewRequest): number {
 	return request.questions.length + 1;
+}
+
+/** Deterministic fingerprint used to match a re-opened questionnaire with a saved cancelled draft. */
+export function requestFingerprint(request: InterviewRequest): string {
+	const parts = [request.title, ...request.questions.map((q) => `${q.id}:${q.type}:${q.question}`)];
+	return parts.join("|");
 }
 
 /** Number of navigable rows on a question tab (options + optional custom row). */
@@ -131,14 +138,32 @@ export function createInitialModel(
 		activeTab: 0,
 		drafts,
 		globalNote: "",
-		declineReasonDraft: "",
 		cursorByTab,
 		inputMode: request.questions[0]?.type === "text" ? "custom" : "navigate",
 		validationErrors: {},
 		collapsed: false,
+		pendingCancelConfirm: false,
 		glimpseState: options.glimpseAvailable ? "closed" : "unavailable",
 		revision: 0,
 	};
+}
+
+export function hasAnyDraftContent(model: InterviewModel): boolean {
+	if (model.globalNote.trim().length > 0) return true;
+	for (const q of model.request.questions) {
+		const d = model.drafts[q.id];
+		if (!d) continue;
+		if (d.singleSelected !== null) return true;
+		if (d.multiSelected.length > 0) return true;
+		if (d.confirmed !== null) return true;
+		if (d.customText.trim().length > 0) return true;
+		if (d.note.trim().length > 0) return true;
+		if (q.type === "text") {
+			const baseline = (q.defaultValue ?? "").trim();
+			if (d.textValue.trim().length > 0 && d.textValue.trim() !== baseline) return true;
+		}
+	}
+	return false;
 }
 
 export function serializeDraftSnapshot(model: InterviewModel): SerializableDraftSnapshot {
@@ -164,12 +189,16 @@ export function serializeDraftSnapshot(model: InterviewModel): SerializableDraft
 }
 
 export function hydrateDraftSnapshot(model: InterviewModel, snapshot: SerializableDraftSnapshot): InterviewModel {
-	return reduceInterview(model, {
+	const hydrated = reduceInterview(model, {
 		type: "apply_external_draft",
 		drafts: snapshot.drafts,
 		globalNote: snapshot.globalNote,
 		activeTab: snapshot.activeTab,
 	});
+	return {
+		...hydrated,
+		inputMode: defaultInputModeForTab(hydrated.request, hydrated.activeTab),
+	};
 }
 
 export function countAnsweredQuestions(model: InterviewModel): number {
@@ -253,6 +282,13 @@ function clearValidationError(errors: Record<string, string>, questionId: string
 	return copy;
 }
 
+function clearCancelArm(model: InterviewModel): Pick<InterviewModel, "pendingCancelConfirm" | "statusNote"> {
+	if (!model.pendingCancelConfirm) {
+		return { pendingCancelConfirm: false, statusNote: model.statusNote };
+	}
+	return { pendingCancelConfirm: false, statusNote: undefined };
+}
+
 /**
  * Pure Model-View-Update (MVU) reducer for `pi-interview`.
  * Every TUI event, Glimpse guest message, and controller lifecycle action passes through here.
@@ -265,6 +301,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const nextTab = clampTab(model.request, msg.tabIndex);
 			return {
 				...model,
+				...clearCancelArm(model),
 				activeTab: nextTab,
 				inputMode: defaultInputModeForTab(model.request, nextTab),
 				collapsed: false,
@@ -277,6 +314,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const nextTab = (model.activeTab + 1) % count;
 			return {
 				...model,
+				...clearCancelArm(model),
 				activeTab: nextTab,
 				inputMode: defaultInputModeForTab(model.request, nextTab),
 				collapsed: false,
@@ -289,6 +327,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const nextTab = (model.activeTab - 1 + count) % count;
 			return {
 				...model,
+				...clearCancelArm(model),
 				activeTab: nextTab,
 				inputMode: defaultInputModeForTab(model.request, nextTab),
 				collapsed: false,
@@ -298,12 +337,13 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "move_cursor": {
 			const q = model.request.questions[model.activeTab];
-			const rowCount = q ? optionRowCountForQuestion(q) : 3; // Submit tab: [Submit, Decline, Cancel]
+			const rowCount = q ? optionRowCountForQuestion(q) : 2; // Submit tab: [Submit, Cancel]
 			if (rowCount <= 0) return model;
 			const cur = model.cursorByTab[model.activeTab] ?? 0;
 			const next = (cur + msg.delta + rowCount * 100) % rowCount;
 			return {
 				...model,
+				...clearCancelArm(model),
 				cursorByTab: { ...model.cursorByTab, [model.activeTab]: next },
 				revision: model.revision + 1,
 			};
@@ -311,10 +351,11 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "set_cursor": {
 			const q = model.request.questions[model.activeTab];
-			const rowCount = q ? optionRowCountForQuestion(q) : 3;
+			const rowCount = q ? optionRowCountForQuestion(q) : 2;
 			const clamped = Math.max(0, Math.min(Math.max(0, rowCount - 1), Math.floor(msg.index)));
 			return {
 				...model,
+				...clearCancelArm(model),
 				cursorByTab: { ...model.cursorByTab, [model.activeTab]: clamped },
 				revision: model.revision + 1,
 			};
@@ -340,6 +381,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 			return {
 				...model,
+				...clearCancelArm(model),
 				activeTab: nextTab,
 				inputMode: nextTab !== model.activeTab ? defaultInputModeForTab(model.request, nextTab) : "navigate",
 				drafts: { ...model.drafts, [q.id]: nextDraft },
@@ -356,7 +398,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
 			const exists = prev.multiSelected.includes(msg.value);
 			let nextSelected: string[];
-			let statusNote = model.statusNote;
+			let statusNote = model.pendingCancelConfirm ? undefined : model.statusNote;
 			if (exists) {
 				nextSelected = prev.multiSelected.filter((v) => v !== msg.value);
 			} else {
@@ -364,6 +406,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				if (q.maxSelections !== undefined && prev.multiSelected.length + customCount >= q.maxSelections) {
 					return {
 						...model,
+						pendingCancelConfirm: false,
 						statusNote: `At most ${q.maxSelections} selection(s) allowed for ${q.label}.`,
 						revision: model.revision + 1,
 					};
@@ -374,6 +417,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 			return {
 				...model,
+				pendingCancelConfirm: false,
 				drafts: { ...model.drafts, [q.id]: { ...prev, multiSelected: nextSelected } },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
 				statusNote,
@@ -399,6 +443,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 			return {
 				...model,
+				...clearCancelArm(model),
 				activeTab: nextTab,
 				inputMode: nextTab !== model.activeTab ? defaultInputModeForTab(model.request, nextTab) : "navigate",
 				drafts: { ...model.drafts, [q.id]: nextDraft },
@@ -413,6 +458,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
 			return {
 				...model,
+				...clearCancelArm(model),
 				drafts: { ...model.drafts, [q.id]: { ...prev, textValue: msg.value } },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
 				revision: model.revision + 1,
@@ -428,11 +474,11 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				...prev,
 				customText: msg.text,
 				customEnabled: msg.enable ?? hasCustom,
-				// In single-select, entering custom text supersedes any fixed option; in multi-select, custom merges with checked options!
 				singleSelected: q.type === "single" && hasCustom ? null : prev.singleSelected,
 			};
 			return {
 				...model,
+				...clearCancelArm(model),
 				drafts: { ...model.drafts, [q.id]: nextDraft },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
 				revision: model.revision + 1,
@@ -445,6 +491,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
 			return {
 				...model,
+				...clearCancelArm(model),
 				drafts: { ...model.drafts, [q.id]: { ...prev, note: msg.note } },
 				revision: model.revision + 1,
 			};
@@ -454,15 +501,8 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			if (!model.request.allowGlobalNote) return model;
 			return {
 				...model,
+				...clearCancelArm(model),
 				globalNote: msg.note,
-				revision: model.revision + 1,
-			};
-		}
-
-		case "set_decline_reason": {
-			return {
-				...model,
-				declineReasonDraft: msg.reason,
 				revision: model.revision + 1,
 			};
 		}
@@ -470,6 +510,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 		case "enter_mode": {
 			return {
 				...model,
+				...clearCancelArm(model),
 				inputMode: msg.mode,
 				collapsed: false,
 				revision: model.revision + 1,
@@ -481,6 +522,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const fallback: InterviewInputMode = q?.type === "text" && model.inputMode !== "custom" ? "custom" : "navigate";
 			return {
 				...model,
+				...clearCancelArm(model),
 				inputMode: fallback,
 				revision: model.revision + 1,
 			};
@@ -489,14 +531,23 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 		case "toggle_collapse": {
 			return {
 				...model,
+				...clearCancelArm(model),
 				collapsed: !model.collapsed,
 				inputMode: !model.collapsed ? "navigate" : defaultInputModeForTab(model.request, model.activeTab),
 				revision: model.revision + 1,
 			};
 		}
 
+		case "arm_cancel_confirm": {
+			return {
+				...model,
+				pendingCancelConfirm: true,
+				statusNote: "Unsaved answers -- press Esc again to cancel (draft saved for /interview resume).",
+				revision: model.revision + 1,
+			};
+		}
+
 		case "glimpse_status": {
-			// Closing the Glimpse enhancement window NEVER cancels the interview; drafts remain live in TUI!
 			const note =
 				msg.state === "open"
 					? "Glimpse window open (synced with TUI)."
@@ -537,6 +588,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 			return {
 				...model,
+				...clearCancelArm(model),
 				activeTab: nextTab,
 				drafts: nextDrafts,
 				globalNote: nextGlobalNote,
@@ -553,6 +605,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				const targetTab = firstInvalidIdx >= 0 ? firstInvalidIdx : model.activeTab;
 				return {
 					...model,
+					pendingCancelConfirm: false,
 					activeTab: targetTab,
 					inputMode: defaultInputModeForTab(model.request, targetTab),
 					collapsed: false,
@@ -564,6 +617,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 			return {
 				...model,
+				pendingCancelConfirm: false,
 				validationErrors: {},
 				settled: { action: "accept", surface: msg.surface },
 				revision: model.revision + 1,
@@ -571,9 +625,10 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 		}
 
 		case "decline": {
-			const reason = (msg.reason ?? model.declineReasonDraft).trim();
+			const reason = msg.reason?.trim();
 			return {
 				...model,
+				pendingCancelConfirm: false,
 				settled: {
 					action: "decline",
 					surface: msg.surface,
@@ -587,6 +642,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const reason = msg.reason?.trim();
 			return {
 				...model,
+				pendingCancelConfirm: false,
 				settled: {
 					action: "cancel",
 					surface: msg.surface,

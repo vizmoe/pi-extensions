@@ -12,7 +12,7 @@ Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-wor
 - **Single-Source MVU State & Structured Concurrency**: Pure Model–View–Update reducer (`extensions/interview/state.ts`) drives both the Terminal-first TUI and optional Glimpse native WebView with live bidirectional draft sync; closing the Glimpse window returns drafts to TUI without cancelling, while submitting or aborting on either surface atomically tears down the sibling.
 - **Runtime Capability Negotiation**: Routes automatically across `TUI (+ optional dynamic glimpseui)` → `TUI only` → `RPC select/confirm/input fallback` → `noninteractive` (preseeded answers, defaults policy, or structured refusal), skipping local Glimpse automatically on SSH/headless sessions while keeping `extensions/` 100% free of direct `child_process` imports.
 - **Security & Host Coordination**: Escapes untrusted model text and enforces nonce-based CSP (`default-src 'none'`) + host-side message validation in Glimpse; coordinates with `pi-statusline` (`awaiting_input` / OSC 7501 `blocked: { kind: "question" }`), `pi-btw` Safe Area (`occludedRightCols`), and shared zero-bold Nerd Font design tokens.
-- **Slash Commands**: `/interview status`, `/interview glimpse <on-demand|auto|off>`, and `/interview demo`.
+- **Slash Commands**: `/interview status`, `/interview resume`, `/interview glimpse <on-demand|auto|off>`, and `/interview demo`.
 
 ## `pi-btw` Highlights
 

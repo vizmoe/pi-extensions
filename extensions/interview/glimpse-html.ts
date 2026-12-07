@@ -544,7 +544,6 @@ footer {
     </div>
     <div class="foot-right">
       <button type="button" class="btn btn-dim" data-action="cancel">Cancel</button>
-      <button type="button" class="btn btn-warn" data-action="toggle_decline">Decline</button>
       <button type="button" class="btn btn-primary" data-action="submit">Submit</button>
     </div>
   </footer>
@@ -553,8 +552,6 @@ footer {
 (function () {
   "use strict";
   let state = ${initialPayload};
-  let declineOpen = false;
-  let declineReason = "";
   const noteOpen = Object.create(null);
 
   function sendToHost(msg) {
@@ -772,23 +769,6 @@ footer {
       root.appendChild(gCard);
     }
 
-    if (declineOpen) {
-      const dBox = el("section", "decline-box");
-      dBox.appendChild(el("label", "field-label", "Decline interview (optional reason for the agent)"));
-      const dInput = document.createElement("input");
-      dInput.type = "text";
-      dInput.value = declineReason;
-      dInput.placeholder = "Why are you declining? (e.g. 'Check package.json instead')";
-      dInput.dataset.field = "decline_reason";
-      dInput.dataset.focusKey = "decline_reason";
-      dBox.appendChild(dInput);
-      const confirmDecline = el("button", "btn btn-warn", "Confirm Decline");
-      confirmDecline.type = "button";
-      confirmDecline.dataset.action = "confirm_decline";
-      dBox.appendChild(confirmDecline);
-      root.appendChild(dBox);
-    }
-
     if (focusKey) {
       const nextEl = root.querySelector('[data-focus-key="' + focusKey.replace(/"/g, "") + '"]');
       if (nextEl) {
@@ -859,17 +839,6 @@ footer {
       return;
     }
 
-    if (action === "toggle_decline") {
-      declineOpen = !declineOpen;
-      render();
-      return;
-    }
-
-    if (action === "confirm_decline") {
-      sendToHost({ v: 1, type: "decline", reason: declineReason });
-      return;
-    }
-
     if (action === "submit") {
       sendToHost({
         v: 1,
@@ -889,10 +858,6 @@ footer {
     if (field === "global_note") {
       state.globalNote = target.value;
       syncToHost();
-      return;
-    }
-    if (field === "decline_reason") {
-      declineReason = target.value;
       return;
     }
     if (!qid) return;

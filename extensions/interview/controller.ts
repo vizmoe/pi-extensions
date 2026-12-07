@@ -10,9 +10,13 @@ import type { InterviewOutcome, InterviewRequest } from "./schema.ts";
 import {
 	createInitialModel,
 	extractAcceptedAnswers,
+	hasAnyDraftContent,
+	hydrateDraftSnapshot,
 	type InterviewModel,
 	type InterviewMsg,
 	reduceInterview,
+	type SerializableDraftSnapshot,
+	serializeDraftSnapshot,
 } from "./state.ts";
 import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "./rpc-fallback.ts";
 import { InterviewTuiComponent } from "./tui-surface.ts";
@@ -81,6 +85,9 @@ export interface RunInterviewOptions {
 	config: InterviewConfig;
 	signal?: AbortSignal;
 	queue?: InterviewQueue;
+	initialDraft?: SerializableDraftSnapshot;
+	onDraftSaved?: (request: InterviewRequest, snapshot: SerializableDraftSnapshot, hasContent: boolean) => void;
+	onDraftCleared?: (request: InterviewRequest) => void;
 	getOccludedRightCols?: () => number;
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
@@ -200,6 +207,15 @@ async function runTuiWithOptionalGlimpse(
 		preselectRecommended: options.config.preselectRecommended,
 		glimpseAvailable: caps.glimpseAvailable,
 	});
+	if (options.initialDraft) {
+		model = hydrateDraftSnapshot(model, options.initialDraft);
+		if (hasAnyDraftContent(model)) {
+			model = reduceInterview(model, {
+				type: "set_status_note",
+				note: "Restored previous draft from cancelled interview.",
+			});
+		}
+	}
 
 	let activeTui: InterviewTuiComponent | undefined;
 	let activeGlimpse: GlimpseSurface | undefined;
@@ -215,6 +231,11 @@ async function runTuiWithOptionalGlimpse(
 	const settle = (outcome: InterviewOutcome): void => {
 		if (settled) return;
 		settled = true;
+		if (outcome.action === "accept") {
+			options.onDraftCleared?.(request);
+		} else if (outcome.action === "cancel") {
+			options.onDraftSaved?.(request, serializeDraftSnapshot(model), hasAnyDraftContent(model));
+		}
 		teardownChildren();
 		const done = doneFn;
 		doneFn = undefined;

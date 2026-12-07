@@ -2,7 +2,11 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
 	CURSOR_MARKER,
+	decodePrintableKey,
 	type Focusable,
+	isKeyRelease,
+	Key,
+	matchesKey,
 	renderFakeCursor,
 	sliceByColumn,
 	type TUI,
@@ -20,6 +24,7 @@ import {
 } from "./schema.ts";
 import {
 	countAnsweredQuestions,
+	hasAnyDraftContent,
 	type InterviewModel,
 	type InterviewMsg,
 	submitTabIndex,
@@ -99,54 +104,73 @@ function styledIcon(theme: Theme, icon: string, color: Parameters<typeof paintTo
 	return `${paintTone(theme, color, icon)}${iconGap(icon)}`;
 }
 
-function sanitizePrintable(data: string): string {
+/** Extract printable text from Kitty CSI-u, modifyOtherKeys, bracketed paste, or legacy UTF-8 input. */
+function extractPrintableInput(data: string): string {
 	let text = data;
 	if (text.startsWith("\x1b[200~") && text.endsWith("\x1b[201~")) {
 		text = text.slice(6, -6);
+		return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+	}
+	const decoded = decodePrintableKey(text);
+	if (decoded !== undefined) {
+		return decoded.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
 	}
 	if (text.startsWith("\x1b")) return "";
 	return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
 }
 
+function extractSingleKeyChar(data: string): string | undefined {
+	const decoded = decodePrintableKey(data);
+	if (decoded !== undefined) return decoded.length === 1 ? decoded : undefined;
+	if (data.length === 1 && !data.startsWith("\x1b") && data.charCodeAt(0) >= 32) return data;
+	return undefined;
+}
+
 function isEnterKey(data: string): boolean {
-	return data === "\r" || data === "\n" || data === "\x1b[13u";
+	return matchesKey(data, Key.enter) || data === "\r" || data === "\n";
 }
 
 function isNewlineModifierKey(data: string): boolean {
-	return data === "\x1b\r" || data === "\x1b[13;2u" || data === "\x1b[13;3u";
+	return matchesKey(data, Key.shift("enter")) || matchesKey(data, Key.alt("enter")) || data === "\x1b\r";
 }
 
 function isEscapeKey(data: string): boolean {
-	return data === "\x1b" || data === "\x1b[27u";
+	return matchesKey(data, Key.escape) || data === "\x1b";
 }
 
 function isSubmitShortcut(data: string): boolean {
-	// Ctrl+Enter (Kitty / CSI-u) or Ctrl+S
-	return data === "\x1b[13;5u" || data === "\x13";
+	return matchesKey(data, Key.ctrl("enter")) || matchesKey(data, Key.ctrl("s")) || data === "\x13";
 }
 
 function isGlimpseShortcut(data: string): boolean {
-	// Alt+G (legacy ESC+g or CSI-u)
-	return data === "\x1bg" || data === "\x1b[103;3u";
+	return matchesKey(data, Key.alt("g")) || data === "\x1bg";
 }
 
 function isCollapseShortcut(data: string): boolean {
-	// Ctrl+] (0x1d) or CSI-u
-	return data === "\x1d" || data === "\x1b[93;5u";
+	return matchesKey(data, Key.ctrl("]")) || data === "\x1d";
+}
+
+function isPrevTabShortcut(data: string): boolean {
+	return matchesKey(data, Key.shift("tab")) || matchesKey(data, Key.alt("left"));
+}
+
+function isNextTabShortcut(data: string): boolean {
+	return matchesKey(data, Key.tab) || matchesKey(data, Key.alt("right"));
 }
 
 /**
  * Terminal-first interactive questionnaire component for `pi-interview`.
  *
  * Follows repository visual & behavioral invariants:
+ * - Uses `pi-tui` `matchesKey` / `decodePrintableKey` for full Kitty protocol (flags 7) + legacy compatibility
+ * - `capturesViewportInput = false` so PageUp/PageDown continue scrolling conversation transcript
  * - Zero bold SGR codes, calibrated Nerd Font icon spacing (`extensions/shared/icons.ts`), pure ASCII `...`
  * - Zero line overflow at any width, honoring `pi-btw` Safe Area (`occludedRightCols`)
  * - Pure View over the canonical MVU `InterviewModel` (all mutations flow through `dispatch`)
- * - Hardware IME `CURSOR_MARKER` + fake cursor when actively editing text/custom/note/decline inputs
  */
 export class InterviewTuiComponent implements Component, Focusable {
 	focused = false;
-	capturesViewportInput = true;
+	capturesViewportInput = false;
 
 	private model: InterviewModel;
 	private readonly tui: TUI;
@@ -209,9 +233,6 @@ export class InterviewTuiComponent implements Component, Focusable {
 		if (m.inputMode === "global_note") {
 			return { value: m.globalNote, multiline: true };
 		}
-		if (m.inputMode === "decline_reason") {
-			return { value: m.declineReasonDraft, multiline: false };
-		}
 		const q = this.activeQuestion();
 		if (!q) return undefined;
 		const draft = m.drafts[q.id] ?? createEmptyDraft(q);
@@ -228,10 +249,6 @@ export class InterviewTuiComponent implements Component, Focusable {
 		const m = this.model;
 		if (m.inputMode === "global_note") {
 			this.callbacks.dispatch({ type: "set_global_note", note: nextValue });
-			return;
-		}
-		if (m.inputMode === "decline_reason") {
-			this.callbacks.dispatch({ type: "set_decline_reason", reason: nextValue });
 			return;
 		}
 		const q = this.activeQuestion();
@@ -268,6 +285,14 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 	}
 
+	private requestEscapeCancel(): void {
+		if (hasAnyDraftContent(this.model) && !this.model.pendingCancelConfirm) {
+			this.callbacks.dispatch({ type: "arm_cancel_confirm" });
+			return;
+		}
+		this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled with Esc" });
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type === "wheel") {
 			const delta = event.wheelDelta ?? 0;
@@ -301,6 +326,12 @@ export class InterviewTuiComponent implements Component, Focusable {
 			case "glimpse":
 				this.callbacks.onOpenGlimpse();
 				break;
+			case "prev_tab":
+				this.callbacks.dispatch({ type: "prev_tab" });
+				break;
+			case "next_tab":
+				this.callbacks.dispatch({ type: "next_tab" });
+				break;
 			case "tab":
 				if (hit.index !== undefined) {
 					this.callbacks.dispatch({ type: "focus_tab", tabIndex: hit.index });
@@ -316,8 +347,6 @@ export class InterviewTuiComponent implements Component, Focusable {
 				if (hit.index === 0) {
 					this.callbacks.dispatch({ type: "submit", surface: "tui" });
 				} else if (hit.index === 1) {
-					this.callbacks.dispatch({ type: "enter_mode", mode: "decline_reason" });
-				} else if (hit.index === 2) {
 					this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled in TUI" });
 				}
 				break;
@@ -382,9 +411,9 @@ export class InterviewTuiComponent implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
-		if (!data) return;
+		if (!data || isKeyRelease(data)) return;
 
-		if (data === "\x03") {
+		if (matchesKey(data, Key.ctrl("c")) || data === "\x03") {
 			this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Aborted with Ctrl+C" });
 			return;
 		}
@@ -405,22 +434,24 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 
 		if (this.model.collapsed) {
-			if (isEnterKey(data) || data === " ") {
+			const keyChar = extractSingleKeyChar(data);
+			if (isEnterKey(data) || matchesKey(data, Key.space)) {
 				this.callbacks.dispatch({ type: "toggle_collapse" });
 			} else if (isEscapeKey(data)) {
-				this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled with Esc" });
-			} else if (data === "g" || data === "G") {
+				this.requestEscapeCancel();
+			} else if (keyChar === "g" || keyChar === "G") {
 				this.callbacks.onOpenGlimpse();
 			}
 			return;
 		}
 
-		if (data === "\t") {
-			this.callbacks.dispatch({ type: "next_tab" });
+		// Tab / Shift+Tab / Alt+Left / Alt+Right switch questions on EVERY tab, including text inputs!
+		if (isPrevTabShortcut(data)) {
+			this.callbacks.dispatch({ type: "prev_tab" });
 			return;
 		}
-		if (data === "\x1b[Z") {
-			this.callbacks.dispatch({ type: "prev_tab" });
+		if (isNextTabShortcut(data)) {
+			this.callbacks.dispatch({ type: "next_tab" });
 			return;
 		}
 
@@ -430,66 +461,68 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 
 		if (isEscapeKey(data)) {
-			this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled with Esc" });
+			this.requestEscapeCancel();
 			return;
 		}
 
-		if (data === "g" || data === "G") {
+		const keyChar = extractSingleKeyChar(data);
+
+		if (keyChar === "g" || keyChar === "G") {
 			this.callbacks.onOpenGlimpse();
 			return;
 		}
 
-		if (data === "\x1b[D" || data === "h") {
+		if (matchesKey(data, Key.left) || keyChar === "h") {
 			this.callbacks.dispatch({ type: "prev_tab" });
 			return;
 		}
-		if (data === "\x1b[C" || data === "l") {
+		if (matchesKey(data, Key.right) || keyChar === "l") {
 			this.callbacks.dispatch({ type: "next_tab" });
 			return;
 		}
-		if (data === "\x1b[A" || data === "k") {
+		if (matchesKey(data, Key.up) || keyChar === "k") {
 			this.callbacks.dispatch({ type: "move_cursor", delta: -1 });
 			return;
 		}
-		if (data === "\x1b[B" || data === "j") {
+		if (matchesKey(data, Key.down) || keyChar === "j") {
 			this.callbacks.dispatch({ type: "move_cursor", delta: 1 });
 			return;
 		}
 
 		if (this.isOnSubmitTab()) {
-			this.handleSubmitTabInput(data);
+			this.handleSubmitTabInput(data, keyChar);
 			return;
 		}
 
 		const q = this.activeQuestion();
 		if (!q) return;
 
-		if (data === "n" && q.type !== "confirm") {
+		if (keyChar === "n" && q.type !== "confirm") {
 			this.callbacks.dispatch({ type: "enter_mode", mode: "note" });
 			return;
 		}
 
 		if (q.type === "confirm") {
-			if (data === "y" || data === "Y") {
+			if (keyChar === "y" || keyChar === "Y") {
 				this.activateQuestionRow(q, 0);
 				return;
 			}
-			if (data === "n" || data === "N") {
+			if (keyChar === "n" || keyChar === "N") {
 				this.activateQuestionRow(q, 1);
 				return;
 			}
-			if (data === "o" || data === "O") {
+			if (keyChar === "o" || keyChar === "O") {
 				if (q.allowCustom) this.callbacks.dispatch({ type: "enter_mode", mode: "custom" });
 				return;
 			}
-			if (data === "m" || data === "M") {
+			if (keyChar === "m" || keyChar === "M") {
 				this.callbacks.dispatch({ type: "enter_mode", mode: "note" });
 				return;
 			}
 		}
 
-		if (data >= "1" && data <= "9") {
-			const idx = Number(data) - 1;
+		if (keyChar && keyChar >= "1" && keyChar <= "9") {
+			const idx = Number(keyChar) - 1;
 			if (q.type === "single" || q.type === "multi") {
 				if (idx < q.options.length) {
 					this.callbacks.dispatch({ type: "set_cursor", index: idx });
@@ -510,7 +543,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		const cur = this.model.cursorByTab[this.model.activeTab] ?? 0;
 
-		if (data === " ") {
+		if (matchesKey(data, Key.space)) {
 			if (q.type === "multi") {
 				this.activateQuestionRow(q, cur);
 				return;
@@ -545,31 +578,25 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 	}
 
-	private handleSubmitTabInput(data: string): void {
+	private handleSubmitTabInput(data: string, keyChar: string | undefined): void {
 		const cur = this.model.cursorByTab[this.model.activeTab] ?? 0;
-		if (data === "n" || data === "N") {
+		if (keyChar === "n" || keyChar === "N") {
 			if (this.model.request.allowGlobalNote) {
 				this.callbacks.dispatch({ type: "enter_mode", mode: "global_note" });
 			}
 			return;
 		}
-		if (data === "s" || data === "S" || data === "1") {
+		if (keyChar === "s" || keyChar === "S" || keyChar === "1") {
 			this.callbacks.dispatch({ type: "submit", surface: "tui" });
 			return;
 		}
-		if (data === "d" || data === "D" || data === "2") {
-			this.callbacks.dispatch({ type: "enter_mode", mode: "decline_reason" });
-			return;
-		}
-		if (data === "3") {
+		if (keyChar === "2") {
 			this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled in TUI" });
 			return;
 		}
-		if (isEnterKey(data) || data === " ") {
+		if (isEnterKey(data) || matchesKey(data, Key.space)) {
 			if (cur === 0) {
 				this.callbacks.dispatch({ type: "submit", surface: "tui" });
-			} else if (cur === 1) {
-				this.callbacks.dispatch({ type: "enter_mode", mode: "decline_reason" });
 			} else {
 				this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled in TUI" });
 			}
@@ -587,7 +614,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		if (isEscapeKey(data)) {
 			if (q?.type === "text" && mode === "custom") {
-				this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled with Esc" });
+				this.requestEscapeCancel();
 			} else {
 				this.callbacks.dispatch({ type: "exit_mode" });
 			}
@@ -602,10 +629,6 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 
 		if (isEnterKey(data)) {
-			if (mode === "decline_reason") {
-				this.callbacks.dispatch({ type: "decline", surface: "tui", reason: buf.value });
-				return;
-			}
 			if (mode === "note" || mode === "global_note") {
 				this.callbacks.dispatch({ type: "exit_mode" });
 				return;
@@ -618,7 +641,6 @@ export class InterviewTuiComponent implements Component, Focusable {
 				}
 				return;
 			}
-			// Finishing custom "Other" text on single/multi/confirm
 			if (this.model.request.questions.length === 1 && q?.type !== "multi" && buf.value.trim().length > 0) {
 				this.callbacks.dispatch({ type: "submit", surface: "tui" });
 			} else if (q?.type === "multi") {
@@ -629,7 +651,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 			return;
 		}
 
-		if (data === "\x7f" || data === "\b") {
+		if (matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b") {
 			if (this.textCursor > 0) {
 				const next = `${buf.value.slice(0, this.textCursor - 1)}${buf.value.slice(this.textCursor)}`;
 				this.textCursor -= 1;
@@ -638,7 +660,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 			return;
 		}
 
-		if (data === "\x1b[3~") {
+		if (matchesKey(data, Key.delete)) {
 			if (this.textCursor < buf.value.length) {
 				const next = `${buf.value.slice(0, this.textCursor)}${buf.value.slice(this.textCursor + 1)}`;
 				this.writeActiveEditBuffer(next);
@@ -646,42 +668,42 @@ export class InterviewTuiComponent implements Component, Focusable {
 			return;
 		}
 
-		if (data === "\x1b[D") {
+		if (matchesKey(data, Key.left)) {
 			if (this.textCursor > 0) {
 				this.textCursor -= 1;
 				this.tui.requestRender();
 			}
 			return;
 		}
-		if (data === "\x1b[C") {
+		if (matchesKey(data, Key.right)) {
 			if (this.textCursor < buf.value.length) {
 				this.textCursor += 1;
 				this.tui.requestRender();
 			}
 			return;
 		}
-		if (data === "\x01" || data === "\x1b[H") {
+		if (matchesKey(data, Key.home) || matchesKey(data, Key.ctrl("a"))) {
 			this.textCursor = 0;
 			this.tui.requestRender();
 			return;
 		}
-		if (data === "\x05" || data === "\x1b[F") {
+		if (matchesKey(data, Key.end) || matchesKey(data, Key.ctrl("e"))) {
 			this.textCursor = buf.value.length;
 			this.tui.requestRender();
 			return;
 		}
-		if (data === "\x15") {
+		if (matchesKey(data, Key.ctrl("u"))) {
 			const next = buf.value.slice(this.textCursor);
 			this.textCursor = 0;
 			this.writeActiveEditBuffer(next);
 			return;
 		}
-		if (data === "\x0b") {
+		if (matchesKey(data, Key.ctrl("k"))) {
 			const next = buf.value.slice(0, this.textCursor);
 			this.writeActiveEditBuffer(next);
 			return;
 		}
-		if (data === "\x17") {
+		if (matchesKey(data, Key.ctrl("w"))) {
 			const before = buf.value.slice(0, this.textCursor);
 			const nextBefore = before.replace(/\S+\s*$/, "");
 			const next = `${nextBefore}${buf.value.slice(this.textCursor)}`;
@@ -690,7 +712,13 @@ export class InterviewTuiComponent implements Component, Focusable {
 			return;
 		}
 
-		const printable = sanitizePrintable(data);
+		// Up/Down on single-line text question lets users escape back to prev/next tab intuitively if desired?
+		// Keep Up/Down harmless inside text edit so users don't accidentally leave while typing; Shift+Tab / Alt+Left / Alt+Right switch tabs.
+		if (matchesKey(data, Key.up) || matchesKey(data, Key.down)) {
+			return;
+		}
+
+		const printable = extractPrintableInput(data);
 		if (!printable) return;
 		const normalized = buf.multiline ? printable : printable.replace(/\r?\n/g, " ");
 		const next = `${buf.value.slice(0, this.textCursor)}${normalized}${buf.value.slice(this.textCursor)}`;
@@ -791,9 +819,13 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		const out: string[] = [topBorder];
 
-		// Header row: icon + title + progress ... [Glimpse] [Ctrl+]]
+		// Header row: icon + title + progress ... [< Prev] [Next >] [Glimpse] [Fold]
 		const headerRowIdx = out.length;
 		const rightPills: Array<{ label: string; action: string; tone: "accent" | "success" | "muted" | "dim" }> = [];
+		if (total > 1) {
+			rightPills.push({ label: "[<]", action: "prev_tab", tone: "dim" });
+			rightPills.push({ label: "[>]", action: "next_tab", tone: "dim" });
+		}
 		if (this.model.glimpseState === "open") {
 			rightPills.push({ label: "[Glimpse live]", action: "glimpse", tone: "success" });
 		} else if (this.model.glimpseState === "closed") {
@@ -872,7 +904,12 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		if (this.model.statusNote) {
 			out.push(midRule);
-			const tone = this.model.glimpseError || Object.keys(this.model.validationErrors).length > 0 ? "amber" : "muted";
+			const tone =
+				this.model.pendingCancelConfirm ||
+				this.model.glimpseError ||
+				Object.keys(this.model.validationErrors).length > 0
+					? "amber"
+					: "muted";
 			out.push(frameLine(paintTone(t, tone, truncateAscii(this.model.statusNote, innerWidth))));
 		}
 
@@ -1048,7 +1085,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 				),
 			);
 			if (q.multiline) {
-				out.push(frameLine(t.fg("dim", "  Shift+Enter / Alt+Enter for newline · Tab next · Enter continue")));
+				out.push(frameLine(t.fg("dim", "  Shift+Enter newline · Shift+Tab/Tab prev/next · Enter continue")));
 			}
 		}
 
@@ -1073,7 +1110,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 		const t = this.theme;
 		const answers = buildAnswersFromDrafts(this.model.request, this.model.drafts);
 
-		out.push(frameLine(t.fg("text", "Review answers before submitting:")));
+		out.push(frameLine(t.fg("text", "Review answers (click or Shift+Tab / ← to edit):")));
 		out.push(frameLine(""));
 
 		for (let i = 0; i < this.model.request.questions.length; i++) {
@@ -1101,7 +1138,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 					this.renderEditableLine(
 						prefix,
 						this.model.globalNote,
-						"Optional note or redirection for the agent...",
+						"Optional note for the agent...",
 						innerWidth,
 						this.model.inputMode === "global_note",
 					),
@@ -1109,29 +1146,11 @@ export class InterviewTuiComponent implements Component, Focusable {
 			);
 		}
 
-		if (this.model.inputMode === "decline_reason") {
-			out.push(frameLine(""));
-			const prefix = `${paintTone(t, "amber", "Decline reason:")} `;
-			out.push(
-				frameLine(
-					this.renderEditableLine(
-						prefix,
-						this.model.declineReasonDraft,
-						"Optional reason (Enter to confirm decline, Esc to back)...",
-						innerWidth,
-						true,
-					),
-				),
-			);
-			return;
-		}
-
 		out.push(frameLine(""));
 		const cur = this.model.cursorByTab[this.model.activeTab] ?? 0;
-		const actions: Array<{ idx: number; label: string; tone: "success" | "amber" | "dim" }> = [
+		const actions: Array<{ idx: number; label: string; tone: "success" | "dim" }> = [
 			{ idx: 0, label: "1. Submit answers", tone: "success" },
-			{ idx: 1, label: "2. Decline (tell agent why)", tone: "amber" },
-			{ idx: 2, label: "3. Cancel (Esc)", tone: "dim" },
+			{ idx: 1, label: "2. Cancel", tone: "dim" },
 		];
 		for (const act of actions) {
 			const isCursor = cur === act.idx && this.model.inputMode === "navigate";
@@ -1146,27 +1165,24 @@ export class InterviewTuiComponent implements Component, Focusable {
 		const t = this.theme;
 		const parts: string[] = [];
 
-		if (this.model.inputMode === "decline_reason") {
-			parts.push("Enter confirm decline", "Esc back");
-		} else if (this.model.inputMode === "note" || this.model.inputMode === "global_note") {
+		if (this.model.inputMode === "note" || this.model.inputMode === "global_note") {
 			parts.push("Enter save note", "Esc back");
 		} else if (this.model.inputMode === "custom") {
-			parts.push("Enter done", "Tab next", "Ctrl+S submit", "Esc back");
+			parts.push("Enter next", "Shift+Tab/Tab prev/next", "Ctrl+S submit", "Esc back");
 		} else if (this.isOnSubmitTab()) {
-			parts.push("Enter choose", "s submit", "d decline");
-			if (this.model.request.allowGlobalNote) parts.push("n global note");
+			parts.push("↑/↓ select", "Enter confirm", "←/Shift+Tab prev");
+			if (this.model.request.allowGlobalNote) parts.push("n note");
 			if (this.model.glimpseState === "closed" || this.model.glimpseState === "open") parts.push("g glimpse");
 			parts.push("Esc cancel");
 		} else {
 			const q = this.activeQuestion();
 			if (q?.type === "multi") {
-				parts.push("Space toggle", "Enter next", "n note");
+				parts.push("↑/↓ move", "Space toggle", "Enter next", "←/→ prev/next", "n note");
 			} else if (q?.type === "confirm") {
-				parts.push("y/n choose", "m note");
+				parts.push("↑/↓ or y/n choose", "←/→ prev/next", "m note");
 			} else {
-				parts.push("↑/↓ move", "Enter select", "n note");
+				parts.push("↑/↓ select", "Enter next", "←/→ prev/next", "n note");
 			}
-			parts.push("Tab tabs");
 			if (this.model.glimpseState === "closed" || this.model.glimpseState === "open") {
 				parts.push("g glimpse");
 			}

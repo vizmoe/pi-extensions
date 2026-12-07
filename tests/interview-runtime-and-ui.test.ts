@@ -624,6 +624,78 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		assertVisualInvariants(safeLines, 120 - 44, "safe-area-shrunk");
 	});
 
+	it("handles Kitty keyboard protocol flags-7 arrow/tab/enter/escape sequences, prev-question navigation, clean Submit tab, and 2-step Esc guard", () => {
+		const req = buildDemoInterviewRequest();
+		let model = createInitialModel(req, { glimpseAvailable: true });
+
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 100, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+
+		const comp = new InterviewTuiComponent({
+			tui: fakeTui,
+			theme: DARK_THEME,
+			initialModel: model,
+			callbacks: {
+				dispatch(msg) {
+					model = reduceInterview(model, msg);
+					comp.setModel(model);
+				},
+				onOpenGlimpse() {},
+			},
+		});
+		comp.focused = true;
+		assert.equal(comp.capturesViewportInput, false, "Dialog should allow PageUp/PageDown transcript scrolling");
+
+		// 1. Kitty flags-7 Down/Up arrows (\x1b[1;1:1B, \x1b[1;1:1A) and SS3 (\x1bOB, \x1bOA)
+		assert.equal(model.cursorByTab[0], 0);
+		comp.handleInput("\x1b[1;1:1B"); // Kitty press Down
+		assert.equal(model.cursorByTab[0], 1, "Kitty flags-7 Down arrow must move cursor down");
+		comp.handleInput("\x1b[1;1:1A"); // Kitty press Up
+		assert.equal(model.cursorByTab[0], 0, "Kitty flags-7 Up arrow must move cursor up");
+		comp.handleInput("\x1bOB"); // Application cursor mode Down
+		assert.equal(model.cursorByTab[0], 1, "SS3 Down arrow must move cursor down");
+		comp.handleInput("\x1bOA"); // Application cursor mode Up
+		assert.equal(model.cursorByTab[0], 0, "SS3 Up arrow must move cursor up");
+
+		// 2. Kitty Enter selects Q1 and advances to Q2, then Kitty Left & Shift+Tab return to previous question!
+		comp.handleInput("\x1b[13;1:1u"); // Kitty press Enter
+		assert.equal(model.activeTab, 1);
+		assert.equal(model.drafts.strategy!.singleSelected, "lru");
+		comp.handleInput("\x1b[1;1:1D"); // Kitty press Left -> previous question (Q1)
+		assert.equal(model.activeTab, 0, "Kitty Left arrow must go back to previous question");
+		comp.handleInput("\x1b[1;1:1C"); // Kitty press Right -> next question (Q2)
+		assert.equal(model.activeTab, 1, "Kitty Right arrow must advance to next question");
+		comp.handleInput("\x1b[9;1:1u"); // Kitty press Tab -> Q3 (text)
+		assert.equal(model.activeTab, 2);
+		comp.handleInput("\x1b[9;2:1u"); // Kitty press Shift+Tab inside text tab -> back to Q2!
+		assert.equal(model.activeTab, 1, "Kitty Shift+Tab must return to previous question even from text tab");
+		comp.handleInput("\x1b[1;3:1D"); // Kitty Alt+Left -> back to Q1!
+		assert.equal(model.activeTab, 0, "Alt+Left must return to previous question");
+
+		// 3. Submit tab has ONLY Submit & Cancel (no Decline clutter!)
+		model = reduceInterview(model, { type: "focus_tab", tabIndex: req.questions.length });
+		comp.setModel(model);
+		const submitPlain = comp.render(100).map(stripVTControlCharacters).join("\n");
+		assert.match(submitPlain, /1\. Submit answers/);
+		assert.match(submitPlain, /2\. Cancel/);
+		assert.equal(/Decline/i.test(submitPlain), false, "Submit tab must not display a Decline option");
+
+		// 4. Two-step Esc guard when user has unsaved answers: first Esc warns, second Esc cancels!
+		comp.handleInput("\x1b[27;1:1u"); // 1st Kitty Esc
+		assert.equal(comp.getModel().settled, undefined, "First Esc with unsaved answers must arm confirmation instead of discarding drafts");
+		assert.match(comp.getModel().statusNote ?? "", /Esc again/i);
+		// Pressing a non-Esc key disarms the Esc guard
+		comp.handleInput("\x1b[1;1:1B");
+		assert.equal(comp.getModel().settled, undefined);
+		comp.handleInput("\x1b[27;1:1u"); // 1st Esc again
+		assert.equal(comp.getModel().settled, undefined);
+		comp.handleInput("\x1b[27;1:1u"); // 2nd Esc confirms cancel
+		assert.equal(comp.getModel().settled?.action, "cancel");
+	});
+
 	it("wires tool registration, BTW_VIEWPORT_EVENT, renderCall/renderResult, and loads cleanly via Pi 1.8.0 discoverAndLoadExtensions", async () => {
 		const tools: Array<Record<string, unknown>> = [];
 		const commands: Array<{ name: string; opts: unknown }> = [];
@@ -695,5 +767,122 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		const interviewExt = loaded.extensions.find((ext) => ext.tools.has("interview"));
 		assert.ok(interviewExt, "Expected real Pi 1.8.0 loader to register the interview tool");
 		assert.ok(interviewExt.commands.has("interview"));
+	});
+
+	it("preserves draft on Esc cancel and recovers full answers via /interview resume (delivering tool-origin answers via sendUserMessage)", async () => {
+		const tools: Array<{
+			name: string;
+			execute: (
+				id: string,
+				params: unknown,
+				sig: AbortSignal | undefined,
+				onUpdate: unknown,
+				ctx: ExtensionContext,
+			) => Promise<{ details: { outcome: InterviewOutcome } }>;
+		}> = [];
+		const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+		const sentUserMessages: string[] = [];
+		const notifications: string[] = [];
+
+		const fakeApi = {
+			events: { on() {}, emit() {} },
+			on() {},
+			registerTool(tool: (typeof tools)[number]) {
+				tools.push(tool);
+			},
+			registerCommand(name: string, opts: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+				commands.set(name, opts);
+			},
+			sendUserMessage(content: string) {
+				sentUserMessages.push(content);
+			},
+		} as unknown as ExtensionAPI;
+
+		interviewExtension(fakeApi);
+		const tool = tools[0]!;
+		const cmd = commands.get("interview")!;
+
+		let mounted: (Component & { handleInput?(d: string): void }) | undefined;
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 100, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+		const fakeCtx = {
+			mode: "tui" as const,
+			hasUI: true,
+			isIdle: () => true,
+			isProjectTrusted: () => false,
+			cwd: process.cwd(),
+			sessionManager: { getCwd: () => process.cwd() },
+			ui: {
+				theme: DARK_THEME,
+				notify(msg: string) {
+					notifications.push(msg);
+				},
+				custom<T>(factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component): Promise<T> {
+					return new Promise<T>((resolve) => {
+						mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+							mounted = undefined;
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as ExtensionContext;
+
+		// 1. Agent invokes interview tool; user answers Q1, then hits Esc twice to cancel
+		const pTool = tool.execute(
+			"tc-1",
+			{
+				title: "Recovery Test",
+				questions: [
+					{
+						id: "db",
+						type: "single",
+						label: "DB",
+						question: "Which DB?",
+						options: [
+							{ label: "SQLite", value: "sqlite" },
+							{ label: "Postgres", value: "pg" },
+						],
+					},
+					{
+						id: "note",
+						type: "text",
+						label: "Note",
+						question: "Extra constraint?",
+					},
+				],
+			},
+			undefined,
+			undefined,
+			fakeCtx,
+		);
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted);
+		mounted.handleInput!("\x1b[1;1:1B"); // Kitty Down -> Postgres
+		mounted.handleInput!("\x1b[13;1:1u"); // Kitty Enter -> picks Postgres, moves to Q2
+		mounted.handleInput!("keep it fast");
+		mounted.handleInput!("\x1b[27;1:1u"); // 1st Esc -> armed warning
+		assert.ok(mounted, "First Esc must not close dialog");
+		mounted.handleInput!("\x1b[27;1:1u"); // 2nd Esc -> cancels and saves draft!
+
+		const cancelledRes = await pTool;
+		assert.equal(cancelledRes.details.outcome.action, "cancel");
+		assert.ok(notifications.some((n) => n.includes("/interview resume")));
+
+		// 2. User runs /interview resume -> restores BOTH Q1 ("pg") and Q2 ("keep it fast"), then submits!
+		const pResume = cmd.handler("resume", fakeCtx);
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted);
+		const restoredText = mounted.render(100).map(stripVTControlCharacters).join("\n");
+		assert.match(restoredText, /keep it fast/, "Restored draft must retain Q2 text");
+		mounted.handleInput!("\x13"); // Ctrl+S submit
+		await pResume;
+
+		assert.equal(sentUserMessages.length, 1);
+		assert.match(sentUserMessages[0]!, /Postgres \(pg\)/);
+		assert.match(sentUserMessages[0]!, /keep it fast/);
 	});
 });

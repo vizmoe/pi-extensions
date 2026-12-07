@@ -26,6 +26,15 @@ import {
 	outcomeToStructuredContent,
 	prepareInterviewArguments,
 } from "./schema.ts";
+import { requestFingerprint, type SerializableDraftSnapshot } from "./state.ts";
+
+interface SavedCancelledInterview {
+	request: InterviewRequest;
+	snapshot: SerializableDraftSnapshot;
+	hasContent: boolean;
+	origin: "tool" | "demo";
+	savedAtMs: number;
+}
 
 export interface InterviewToolDetails {
 	request: InterviewRequest;
@@ -120,6 +129,33 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 	let config: InterviewConfig = { ...DEFAULT_INTERVIEW_CONFIG };
 	const queue = new InterviewQueue();
 	let btwOccludedRightCols = 0;
+	let lastCancelled: SavedCancelledInterview | undefined;
+	const draftsByFingerprint = new Map<string, SavedCancelledInterview>();
+
+	const saveCancelledDraft = (
+		request: InterviewRequest,
+		snapshot: SerializableDraftSnapshot,
+		hasContent: boolean,
+		origin: "tool" | "demo",
+	): void => {
+		const entry: SavedCancelledInterview = {
+			request,
+			snapshot,
+			hasContent,
+			origin,
+			savedAtMs: Date.now(),
+		};
+		lastCancelled = entry;
+		draftsByFingerprint.set(requestFingerprint(request), entry);
+	};
+
+	const clearSavedDraft = (request: InterviewRequest): void => {
+		const fp = requestFingerprint(request);
+		draftsByFingerprint.delete(fp);
+		if (lastCancelled && requestFingerprint(lastCancelled.request) === fp) {
+			lastCancelled = undefined;
+		}
+	};
 
 	pi.events.on(BTW_VIEWPORT_EVENT, (payload) => {
 		const vp = payload as Partial<BtwViewportPayload> | undefined;
@@ -175,12 +211,23 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				};
 			}
 
+			const matchingSaved = draftsByFingerprint.get(requestFingerprint(request));
 			const outcome = await runInterview(request, ctx, {
 				config,
 				signal,
 				queue,
+				initialDraft: matchingSaved?.snapshot,
+				onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "tool"),
+				onDraftCleared: (req) => clearSavedDraft(req),
 				getOccludedRightCols: () => btwOccludedRightCols,
 			});
+
+			if (outcome.action === "cancel" && ctx.hasUI) {
+				ctx.ui.notify(
+					`Interview cancelled (${outcome.reason ?? "Esc"}). Run /interview resume to reopen${lastCancelled?.hasContent ? " with your saved answers" : ""}.`,
+					"info",
+				);
+			}
 
 			return {
 				content: [{ type: "text", text: formatInterviewResultForModel(request, outcome) }],
@@ -258,7 +305,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("interview", {
-		description: "Inspect pi-interview status, toggle Glimpse mode, or run interactive demo (/interview [status|glimpse <on-demand|auto|off>|demo])",
+		description: "Inspect pi-interview status, resume a cancelled interview, toggle Glimpse mode, or run demo (/interview [status|resume|glimpse <on-demand|auto|off>|demo])",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
 			const sub = (tokens[0] ?? "status").toLowerCase();
@@ -274,13 +321,58 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
+			if (sub === "resume") {
+				const saved = lastCancelled;
+				if (!saved) {
+					ctx.ui.notify("No cancelled interview to resume in this session.", "info");
+					return;
+				}
+				const outcome = await runInterview(saved.request, ctx, {
+					config,
+					queue,
+					initialDraft: saved.snapshot,
+					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, saved.origin),
+					onDraftCleared: (req) => clearSavedDraft(req),
+					getOccludedRightCols: () => btwOccludedRightCols,
+				});
+				const formatted = formatInterviewResultForModel(saved.request, outcome);
+				if (outcome.action === "accept" && saved.origin === "tool") {
+					pi.sendUserMessage(
+						formatted,
+						ctx.isIdle() ? undefined : { deliverAs: "followUp" },
+					);
+					ctx.ui.notify(`Resumed interview submitted and sent to agent: ${saved.request.title}`, "info");
+					return;
+				}
+				if (outcome.action === "cancel") {
+					ctx.ui.notify(
+						`Interview cancelled again. Run /interview resume to reopen${lastCancelled?.hasContent ? " with saved draft" : ""}.`,
+						"warning",
+					);
+					return;
+				}
+				ctx.ui.notify(formatted, "info");
+				return;
+			}
+
 			if (sub === "demo") {
 				const demoReq = buildDemoInterviewRequest();
+				const matchingSaved = draftsByFingerprint.get(requestFingerprint(demoReq));
 				const outcome = await runInterview(demoReq, ctx, {
 					config,
 					queue,
+					initialDraft: matchingSaved?.snapshot,
+					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "demo"),
+					onDraftCleared: (req) => clearSavedDraft(req),
 					getOccludedRightCols: () => btwOccludedRightCols,
 				});
+				if (outcome.action === "cancel") {
+					ctx.ui.notify(
+						`${formatInterviewResultForModel(demoReq, outcome)} Run /interview resume to recover.`,
+						"warning",
+					);
+					return;
+				}
 				ctx.ui.notify(formatInterviewResultForModel(demoReq, outcome), outcome.action === "accept" ? "info" : "warning");
 				return;
 			}
@@ -294,6 +386,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				`pi-interview (${config.enabled ? "enabled" : "disabled"})`,
 				`mode=${caps.mode} hasUI=${caps.hasUI} transport=${caps.recommendedTransport}`,
 				`glimpse=${config.glimpse} available=${caps.glimpseAvailable} (${caps.glimpseReason})`,
+				`resumable=${lastCancelled ? `"${lastCancelled.request.title}"` : "none"}`,
 				`safeAreaRightCols=${btwOccludedRightCols}`,
 			].join(" | ");
 			ctx.ui.notify(summary, "info");
