@@ -37,8 +37,7 @@ export type GlimpseGuestMessage =
 	  }
 	| { v: 1; type: "decline"; reason?: string }
 	| { v: 1; type: "cancel"; reason?: string }
-	| { v: 1; type: "close_window" }
-	| { v: 1; type: "save_snapshot" };
+	| { v: 1; type: "close_window" };
 
 export function escapeHtml(raw: string): string {
 	return raw
@@ -201,9 +200,6 @@ export function parseGlimpseGuestMessage(raw: unknown, request: InterviewRequest
 
 		case "close_window":
 			return { v: 1, type: "close_window" };
-
-		case "save_snapshot":
-			return { v: 1, type: "save_snapshot" };
 
 		case "sync": {
 			const drafts = sanitizeIncomingDraftMap(rec.drafts, request);

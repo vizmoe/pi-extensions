@@ -24,8 +24,6 @@ export interface InterviewConfig {
 	web: WebMode;
 	/** Starting loopback port for the optional HTTP surface (scans forward on collision; 0 = ephemeral). */
 	webPort: number;
-	/** Directory where `/interview snapshot` writes offline HTML snapshots. */
-	snapshotDir?: string;
 	preselectRecommended: boolean;
 	noninteractivePolicy: NoninteractivePolicy;
 	preseededAnswers?: Record<string, unknown>;
@@ -166,9 +164,6 @@ function applyRawConfig(base: InterviewConfig, raw: Record<string, unknown> | un
 	if (web) next.web = web;
 	if (typeof raw.webPort === "number" && Number.isFinite(raw.webPort)) {
 		next.webPort = Math.max(0, Math.min(65535, Math.floor(raw.webPort)));
-	}
-	if (typeof raw.snapshotDir === "string" && raw.snapshotDir.trim().length > 0) {
-		next.snapshotDir = raw.snapshotDir.trim();
 	}
 	if (typeof raw.preselectRecommended === "boolean") next.preselectRecommended = raw.preselectRecommended;
 	const noninteractivePolicy = parseNoninteractivePolicy(raw.noninteractivePolicy);

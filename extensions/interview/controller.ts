@@ -92,7 +92,6 @@ export interface RunInterviewOptions {
 	initialDraft?: SerializableDraftSnapshot;
 	onDraftSaved?: (request: InterviewRequest, snapshot: SerializableDraftSnapshot, hasContent: boolean) => void;
 	onDraftCleared?: (request: InterviewRequest) => void;
-	onSaveSnapshot?: (request: InterviewRequest, outcomePreview: InterviewOutcome) => string | undefined;
 	onWebStarted?: (info: WebSurfaceStartInfo) => void;
 	getOccludedRightCols?: () => number;
 	env?: NodeJS.ProcessEnv;
@@ -328,24 +327,6 @@ async function runTuiWithOptionalSurfaces(
 					surfaceKind,
 				);
 				break;
-			case "save_snapshot": {
-				const previewOutcome: InterviewOutcome = {
-					action: "accept",
-					surface: surfaceKind,
-					answers: extractAcceptedAnswers(model),
-					...(model.globalNote.trim() ? { globalNote: model.globalNote.trim() } : {}),
-					elapsedMs: Math.max(0, Math.round(performance.now() - startedAtMonoMs)),
-				};
-				const savedPath = options.onSaveSnapshot?.(request, previewOutcome);
-				dispatch(
-					{
-						type: "set_status_note",
-						note: savedPath ? `Saved HTML snapshot: ${savedPath}` : "Snapshot handler unavailable.",
-					},
-					"host",
-				);
-				break;
-			}
 			case "close_window":
 				if (surfaceKind === "glimpse" && activeGlimpse) {
 					const g = activeGlimpse;

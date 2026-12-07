@@ -6,10 +6,8 @@ import { ICONS, iconGap, paintTone, renderBar } from "../shared/icons.ts";
 import {
 	type AllowedImageMime,
 	type InterviewMediaBlock,
-	type InterviewOutcome,
 	type InterviewRequest,
 	MAX_LOCAL_IMAGE_BYTES,
-	formatAnswerSummary,
 } from "./schema.ts";
 
 interface LovelyMermaidLike {
@@ -316,116 +314,4 @@ export function renderMediaBlockToTuiLines(
 		lines.push(`  ${theme.fg("dim", truncateAscii(block.caption, Math.max(8, innerWidth - 2)))}`);
 	}
 	return lines;
-}
-
-function escapeHtmlBasic(raw: string): string {
-	return raw
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&#39;");
-}
-
-/**
- * Build a self-contained offline HTML snapshot of an interview (questions, rich media, and answers)
- * for archival or later review. Zero scripts, strict escaping, sandboxed HTML media blocks.
- */
-export function buildStandaloneSnapshotHtml(
-	request: InterviewRequest,
-	outcome: InterviewOutcome | undefined,
-): string {
-	const sections: string[] = [];
-	for (let i = 0; i < request.questions.length; i++) {
-		const q = request.questions[i]!;
-		const ans = outcome?.action === "accept" ? outcome.answers[q.id] : undefined;
-		const mediaHtml = (q.media ?? [])
-			.map((m) => {
-				const h = m.title ? `<div class="m-title">${escapeHtmlBasic(m.title)}</div>` : "";
-				if (m.kind === "table") {
-					const th = m.headers.map((c) => `<th>${escapeHtmlBasic(c)}</th>`).join("");
-					const tb = m.rows
-						.map((r) => `<tr>${r.map((c) => `<td>${escapeHtmlBasic(c)}</td>`).join("")}</tr>`)
-						.join("");
-					return `<div class="media">${h}<table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table></div>`;
-				}
-				if (m.kind === "image" && m.resolvedDataUri) {
-					return `<div class="media">${h}<img src="${escapeHtmlBasic(m.resolvedDataUri)}" alt="${escapeHtmlBasic(m.alt ?? "image")}" style="max-width:100%;border-radius:6px;"></div>`;
-				}
-				if (m.kind === "html") {
-					return `<div class="media">${h}<iframe sandbox="" srcdoc="${escapeHtmlBasic(m.content)}" style="width:100%;min-height:140px;border:1px solid #2e3440;border-radius:6px;background:#fff;"></iframe></div>`;
-				}
-				if (m.kind === "chart") {
-					const rows = m.labels
-						.map((lbl, idx) => {
-							const vals = m.series.map((s) => `${escapeHtmlBasic(s.name)}: ${s.values[idx] ?? 0}${escapeHtmlBasic(m.unit ?? "")}`).join(", ");
-							return `<tr><td>${escapeHtmlBasic(lbl)}</td><td>${vals}</td></tr>`;
-						})
-						.join("");
-					return `<div class="media">${h}<table><tbody>${rows}</tbody></table></div>`;
-				}
-				const text = m.kind === "mermaid" && m.asciiLines ? m.asciiLines.join("\n") : "content" in m ? m.content : "";
-				return `<div class="media">${h}<pre>${escapeHtmlBasic(text)}</pre></div>`;
-			})
-			.join("");
-
-		const ansSummary = q.type === "info" ? "Info panel" : formatAnswerSummary(q, ans);
-		const noteHtml = ans?.note ? `<div class="note">Note: ${escapeHtmlBasic(ans.note)}</div>` : "";
-		const attHtml =
-			ans && ans.type !== "info" && ans.attachments && ans.attachments.length > 0
-				? `<div class="atts">${ans.attachments
-						.map(
-							(a) =>
-								`<figure><img src="data:${escapeHtmlBasic(a.mimeType)};base64,${escapeHtmlBasic(a.dataBase64)}" alt="${escapeHtmlBasic(a.name)}" style="max-width:260px;border-radius:6px;"><figcaption>${escapeHtmlBasic(a.name)}</figcaption></figure>`,
-						)
-						.join("")}</div>`
-				: "";
-
-		sections.push(
-			`<section class="card"><div class="tag">${i + 1}. ${escapeHtmlBasic(q.label)} (${escapeHtmlBasic(q.type)})</div><h2>${escapeHtmlBasic(q.question)}</h2>${q.context ? `<p class="ctx">${escapeHtmlBasic(q.context)}</p>` : ""}${mediaHtml}<div class="ans">Answer: ${escapeHtmlBasic(ansSummary)}</div>${noteHtml}${attHtml}</section>`,
-		);
-	}
-
-	const statusLine = outcome
-		? `${outcome.action.toUpperCase()} via ${outcome.surface}${outcome.action !== "accept" && outcome.reason ? ` (${outcome.reason})` : ""}`
-		: "IN PROGRESS";
-	const globalNoteHtml =
-		outcome?.action === "accept" && outcome.globalNote
-			? `<section class="card"><div class="tag">Global note</div><p>${escapeHtmlBasic(outcome.globalNote)}</p></section>`
-			: "";
-
-	return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-src about:; object-src 'none'; base-uri 'none'; form-action 'none';">
-<title>${escapeHtmlBasic(request.title)} - Interview Snapshot</title>
-<style>
-body { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; background: #14161a; color: #e6eaf0; max-width: 820px; margin: 24px auto; padding: 0 18px; line-height: 1.5; }
-h1 { font-size: 20px; font-weight: 500; margin-bottom: 4px; }
-h2 { font-size: 15px; font-weight: 500; margin: 6px 0 8px; }
-.meta { color: #98a2b3; font-size: 12.5px; margin-bottom: 18px; }
-.card { background: #1b1f26; border: 1px solid #2e3440; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
-.tag { font-family: ui-monospace, monospace; font-size: 11px; color: #6cb6ff; }
-.ctx, .note { color: #98a2b3; font-size: 12.5px; }
-.ans { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: #14161a; border: 1px solid #2e3440; }
-.media { margin: 10px 0; }
-.m-title { font-size: 11.5px; color: #98a2b3; margin-bottom: 4px; }
-pre { background: #14161a; border: 1px solid #2e3440; border-radius: 6px; padding: 10px; overflow-x: auto; font-size: 12px; }
-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-th, td { border: 1px solid #2e3440; padding: 6px 8px; text-align: left; }
-th { background: #14161a; color: #6cb6ff; }
-.atts { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
-figure { margin: 0; }
-figcaption { font-size: 11px; color: #98a2b3; margin-top: 4px; }
-</style>
-</head>
-<body>
-<h1>${escapeHtmlBasic(request.title)}</h1>
-<div class="meta">${escapeHtmlBasic(statusLine)} · ${escapeHtmlBasic(new Date().toISOString())}</div>
-${request.description ? `<p class="ctx">${escapeHtmlBasic(request.description)}</p>` : ""}
-${sections.join("\n")}
-${globalNoteHtml}
-</body>
-</html>`;
 }
