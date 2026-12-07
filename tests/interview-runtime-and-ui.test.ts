@@ -28,7 +28,10 @@ import {
 	resolveGlimpseCandidatePaths,
 } from "../extensions/interview/config.ts";
 import { InterviewQueue, runInterview } from "../extensions/interview/controller.ts";
-import interviewExtension, { buildDemoInterviewRequest } from "../extensions/interview/index.ts";
+import interviewExtension, {
+	buildDemoInterviewRequest,
+	shouldHideInterviewTool,
+} from "../extensions/interview/index.ts";
 import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "../extensions/interview/rpc-fallback.ts";
 import { type InterviewOutcome, normalizeInterviewRequest } from "../extensions/interview/schema.ts";
 import { createInitialModel, reduceInterview } from "../extensions/interview/state.ts";
@@ -726,6 +729,7 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		const tools: Array<Record<string, unknown>> = [];
 		const commands: Array<{ name: string; opts: unknown }> = [];
 		const eventListeners = new Map<string, Array<(p: unknown) => void>>();
+		const hooks = new Map<string, Array<(ev: unknown, ctx: unknown) => void>>();
 
 		const fakeApi = {
 			events: {
@@ -736,7 +740,11 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 				},
 				emit() {},
 			},
-			on() {},
+			on(ev: string, fn: (e: unknown, c: unknown) => void) {
+				const list = hooks.get(ev) ?? [];
+				list.push(fn);
+				hooks.set(ev, list);
+			},
 			registerTool(tool: Record<string, unknown>) {
 				tools.push(tool);
 			},
@@ -753,6 +761,24 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		assert.ok(typeof tools[0]!.promptSnippet === "string");
 		assert.ok(Array.isArray(tools[0]!.promptGuidelines));
 		assert.equal(commands.some((c) => c.name === "interview"), true);
+
+		// Dynamic Tool Gating via before_agent_start: untouched when interactive (Prompt Cache stable), hidden when headless unavailable
+		const beforeStartHandlers = hooks.get("before_agent_start") ?? [];
+		assert.equal(beforeStartHandlers.length, 1);
+		const interactiveOpts = { selectedTools: ["read", "bash", "interview"] };
+		beforeStartHandlers[0]!({ systemPromptOptions: interactiveOpts }, { hasUI: true });
+		assert.deepEqual(interactiveOpts.selectedTools, ["read", "bash", "interview"]);
+
+		const headlessOpts = { selectedTools: ["read", "bash", "interview"] };
+		beforeStartHandlers[0]!({ systemPromptOptions: headlessOpts }, { hasUI: false });
+		assert.deepEqual(headlessOpts.selectedTools, ["read", "bash"]);
+
+		assert.equal(shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, enabled: false }, true), true);
+		assert.equal(shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, noninteractivePolicy: "defaults" }, false), false);
+		assert.equal(
+			shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, preseededAnswers: { q1: "a" } }, false),
+			false,
+		);
 
 		// Verify renderCall and renderResult visual invariants
 		const demoReq = buildDemoInterviewRequest();
