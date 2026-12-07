@@ -104,6 +104,8 @@ export class GlimpseSurface {
 				height: this.config.glimpseHeight,
 				title: initialModel.request.title,
 				floating: this.config.glimpseFloating,
+				noDock: this.config.glimpseNoDock,
+				frameless: this.config.glimpseFrameless,
 				openLinks: false,
 				autoClose: false,
 			});

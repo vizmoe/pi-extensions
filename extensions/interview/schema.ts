@@ -1,16 +1,30 @@
-import type { JsonValue } from "@earendil-works/pi-ai";
+import type { ImageContent, JsonValue } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
 
 export const MAX_INTERVIEW_QUESTIONS = 12;
 export const MAX_QUESTION_OPTIONS = 20;
 export const MAX_TEXT_LENGTH = 8_000;
 export const MAX_SHORT_LABEL_LENGTH = 32;
+export const MAX_MEDIA_BLOCKS_PER_QUESTION = 10;
+export const MAX_ATTACHMENTS_PER_QUESTION = 4;
+export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MiB per attached image
+export const MAX_LOCAL_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MiB for local preview images
+
+export const ALLOWED_IMAGE_MIMES = [
+	"image/png",
+	"image/jpeg",
+	"image/webp",
+	"image/gif",
+] as const;
+
+export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
 
 export const InterviewQuestionTypeSchema = Type.Union([
 	Type.Literal("single"),
 	Type.Literal("multi"),
 	Type.Literal("text"),
 	Type.Literal("confirm"),
+	Type.Literal("info"),
 ]);
 
 export type InterviewQuestionType = Static<typeof InterviewQuestionTypeSchema>;
@@ -19,9 +33,44 @@ export const InterviewSurfaceHintSchema = Type.Union([
 	Type.Literal("auto"),
 	Type.Literal("tui"),
 	Type.Literal("glimpse"),
+	Type.Literal("web"),
 ]);
 
 export type InterviewSurfaceHint = Static<typeof InterviewSurfaceHintSchema>;
+
+export const InterviewMediaKindSchema = Type.Union([
+	Type.Literal("markdown"),
+	Type.Literal("code"),
+	Type.Literal("diff"),
+	Type.Literal("table"),
+	Type.Literal("image"),
+	Type.Literal("mermaid"),
+	Type.Literal("chart"),
+	Type.Literal("html"),
+]);
+
+export type InterviewMediaKind = Static<typeof InterviewMediaKindSchema>;
+
+export const InterviewChartSeriesInputSchema = Type.Object({
+	name: Type.String({ minLength: 1 }),
+	values: Type.Array(Type.Number()),
+});
+
+export const InterviewMediaInputSchema = Type.Object({
+	kind: InterviewMediaKindSchema,
+	title: Type.Optional(Type.String({ description: "Optional heading for this media block" })),
+	content: Type.Optional(Type.String({ description: "Text payload for markdown, code, diff, mermaid, or html" })),
+	language: Type.Optional(Type.String({ description: "Language hint for code blocks" })),
+	headers: Type.Optional(Type.Array(Type.String(), { description: "Column headers for table blocks" })),
+	rows: Type.Optional(Type.Array(Type.Array(Type.String()), { description: "Row cells for table blocks" })),
+	src: Type.Optional(Type.String({ description: "Local image file path or data:image/... URI for image blocks" })),
+	alt: Type.Optional(Type.String({ description: "Alt text / TUI label for image blocks" })),
+	caption: Type.Optional(Type.String({ description: "Caption shown beneath media block" })),
+	chartType: Type.Optional(Type.Union([Type.Literal("bar"), Type.Literal("line")])),
+	labels: Type.Optional(Type.Array(Type.String(), { description: "Category/axis labels for chart blocks" })),
+	series: Type.Optional(Type.Array(InterviewChartSeriesInputSchema, { description: "Data series for chart blocks" })),
+	unit: Type.Optional(Type.String({ description: "Optional unit suffix for chart values, e.g. 'ms' or '%'" })),
+});
 
 export const InterviewOptionInputSchema = Type.Object({
 	label: Type.String({ minLength: 1, description: "Short human-readable option label" }),
@@ -34,8 +83,14 @@ export const InterviewQuestionInputSchema = Type.Object({
 	id: Type.String({ minLength: 1, description: "Stable snake_case identifier for this question" }),
 	type: InterviewQuestionTypeSchema,
 	label: Type.Optional(Type.String({ description: "Short tab label (<= 24 chars), e.g. 'Auth' or 'Cache'" })),
-	question: Type.String({ minLength: 1, description: "The clear question prompt shown to the user" }),
+	question: Type.String({ minLength: 1, description: "The clear question prompt (or info panel heading)" }),
 	context: Type.Optional(Type.String({ description: "Optional concise context or constraint behind this question" })),
+	media: Type.Optional(
+		Type.Array(InterviewMediaInputSchema, {
+			maxItems: MAX_MEDIA_BLOCKS_PER_QUESTION,
+			description: "Optional rich media blocks (markdown, code, diff, table, image, mermaid, chart, html)",
+		}),
+	),
 	options: Type.Optional(
 		Type.Array(InterviewOptionInputSchema, {
 			description: "Choices for 'single' or 'multi' questions (typically 2-5 authored options)",
@@ -49,6 +104,11 @@ export const InterviewQuestionInputSchema = Type.Object({
 	allowCustom: Type.Optional(
 		Type.Boolean({
 			description: "Allow mixed-initiative custom free-text ('Other') answer (default: true)",
+		}),
+	),
+	allowAttachments: Type.Optional(
+		Type.Boolean({
+			description: "Allow attaching/pasting screenshots or images on this question in Glimpse/Web (default: true except info)",
 		}),
 	),
 	customPlaceholder: Type.Optional(Type.String({ description: "Placeholder for custom free-text input" })),
@@ -69,14 +129,12 @@ export const INTERVIEW_PARAMS_SCHEMA = Type.Object({
 	questions: Type.Array(InterviewQuestionInputSchema, {
 		minItems: 1,
 		maxItems: MAX_INTERVIEW_QUESTIONS,
-		description: "Ordered list of structured questions to ask in one batched dialog",
+		description: "Ordered list of structured questions (and optional info panels) to ask in one batched dialog",
 	}),
 	allowGlobalNote: Type.Optional(
 		Type.Boolean({ description: "Allow attaching an overall note on the review/submit step (default: true)" }),
 	),
-	surface: Type.Optional(
-		InterviewSurfaceHintSchema,
-	),
+	surface: Type.Optional(InterviewSurfaceHintSchema),
 });
 
 export type InterviewToolParams = Static<typeof INTERVIEW_PARAMS_SCHEMA>;
@@ -92,11 +150,19 @@ export type InterviewAction = Static<typeof InterviewActionSchema>;
 export const InterviewSurfaceSchema = Type.Union([
 	Type.Literal("tui"),
 	Type.Literal("glimpse"),
+	Type.Literal("web"),
 	Type.Literal("rpc"),
 	Type.Literal("noninteractive"),
 ]);
 
 export type InterviewSurface = Static<typeof InterviewSurfaceSchema>;
+
+export const InterviewAttachmentMetaSchema = Type.Object({
+	id: Type.String(),
+	name: Type.String(),
+	mimeType: Type.String(),
+	bytes: Type.Number(),
+});
 
 export const InterviewAnswerSchema = Type.Object({
 	type: InterviewQuestionTypeSchema,
@@ -106,6 +172,7 @@ export const InterviewAnswerSchema = Type.Object({
 	confirmed: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
 	customText: Type.Optional(Type.String()),
 	note: Type.Optional(Type.String()),
+	attachments: Type.Optional(Type.Array(InterviewAttachmentMetaSchema)),
 });
 
 export const INTERVIEW_OUTPUT_SCHEMA = Type.Object({
@@ -116,6 +183,40 @@ export const INTERVIEW_OUTPUT_SCHEMA = Type.Object({
 	reason: Type.Optional(Type.String()),
 	elapsedMs: Type.Number(),
 });
+
+export type InterviewMediaBlock =
+	| { kind: "markdown"; title?: string; content: string; caption?: string }
+	| { kind: "code"; title?: string; language?: string; content: string; caption?: string }
+	| { kind: "diff"; title?: string; content: string; caption?: string }
+	| { kind: "table"; title?: string; headers: string[]; rows: string[][]; caption?: string }
+	| {
+			kind: "image";
+			title?: string;
+			src: string;
+			resolvedDataUri?: string;
+			alt?: string;
+			caption?: string;
+			error?: string;
+	  }
+	| { kind: "mermaid"; title?: string; content: string; caption?: string; asciiLines?: string[] }
+	| {
+			kind: "chart";
+			title?: string;
+			chartType: "bar" | "line";
+			labels: string[];
+			series: Array<{ name: string; values: number[] }>;
+			unit?: string;
+			caption?: string;
+	  }
+	| { kind: "html"; title?: string; content: string; caption?: string };
+
+export interface InterviewAttachment {
+	id: string;
+	name: string;
+	mimeType: AllowedImageMime;
+	dataBase64: string;
+	bytes: number;
+}
 
 export interface InterviewOption {
 	value: string;
@@ -129,7 +230,9 @@ interface BaseQuestion {
 	label: string;
 	question: string;
 	context?: string;
+	media?: InterviewMediaBlock[];
 	required: boolean;
+	allowAttachments: boolean;
 }
 
 export interface SingleSelectQuestion extends BaseQuestion {
@@ -166,11 +269,18 @@ export interface ConfirmQuestion extends BaseQuestion {
 	customPlaceholder?: string;
 }
 
+export interface InfoQuestion extends BaseQuestion {
+	type: "info";
+	required: false;
+	allowAttachments: false;
+}
+
 export type InterviewQuestion =
 	| SingleSelectQuestion
 	| MultiSelectQuestion
 	| TextQuestion
-	| ConfirmQuestion;
+	| ConfirmQuestion
+	| InfoQuestion;
 
 export interface InterviewRequest {
 	title: string;
@@ -186,6 +296,7 @@ export interface SingleAnswer {
 	selectedLabels?: string[];
 	customText?: string;
 	note?: string;
+	attachments?: InterviewAttachment[];
 }
 
 export interface MultiAnswer {
@@ -194,12 +305,14 @@ export interface MultiAnswer {
 	selectedLabels?: string[];
 	customText?: string;
 	note?: string;
+	attachments?: InterviewAttachment[];
 }
 
 export interface TextAnswer {
 	type: "text";
 	value: string;
 	note?: string;
+	attachments?: InterviewAttachment[];
 }
 
 export interface ConfirmAnswer {
@@ -207,9 +320,15 @@ export interface ConfirmAnswer {
 	confirmed: boolean | null;
 	customText?: string;
 	note?: string;
+	attachments?: InterviewAttachment[];
 }
 
-export type InterviewAnswer = SingleAnswer | MultiAnswer | TextAnswer | ConfirmAnswer;
+export interface InfoAnswer {
+	type: "info";
+	note?: string;
+}
+
+export type InterviewAnswer = SingleAnswer | MultiAnswer | TextAnswer | ConfirmAnswer | InfoAnswer;
 
 export type InterviewOutcome =
 	| {
@@ -240,6 +359,11 @@ export interface QuestionDraft {
 	customEnabled: boolean;
 	customText: string;
 	note: string;
+	attachments: InterviewAttachment[];
+}
+
+export function isAllowedImageMime(value: unknown): value is AllowedImageMime {
+	return typeof value === "string" && (ALLOWED_IMAGE_MIMES as readonly string[]).includes(value);
 }
 
 export function createEmptyDraft(question: InterviewQuestion, preselectRecommended = false): QuestionDraft {
@@ -252,6 +376,7 @@ export function createEmptyDraft(question: InterviewQuestion, preselectRecommend
 			customEnabled: false,
 			customText: "",
 			note: "",
+			attachments: [],
 		};
 	}
 	if (question.type === "multi") {
@@ -263,6 +388,7 @@ export function createEmptyDraft(question: InterviewQuestion, preselectRecommend
 			customEnabled: false,
 			customText: "",
 			note: "",
+			attachments: [],
 		};
 	}
 	if (question.type === "text") {
@@ -274,16 +400,30 @@ export function createEmptyDraft(question: InterviewQuestion, preselectRecommend
 			customEnabled: false,
 			customText: "",
 			note: "",
+			attachments: [],
+		};
+	}
+	if (question.type === "confirm") {
+		return {
+			singleSelected: null,
+			multiSelected: [],
+			textValue: "",
+			confirmed: preselectRecommended && question.defaultValue !== undefined ? question.defaultValue : null,
+			customEnabled: false,
+			customText: "",
+			note: "",
+			attachments: [],
 		};
 	}
 	return {
 		singleSelected: null,
 		multiSelected: [],
 		textValue: "",
-		confirmed: preselectRecommended && question.defaultValue !== undefined ? question.defaultValue : null,
+		confirmed: null,
 		customEnabled: false,
 		customText: "",
 		note: "",
+		attachments: [],
 	};
 }
 
@@ -312,11 +452,217 @@ function normalizeQuestionType(raw: unknown, hasOptions: boolean): InterviewQues
 		if (lower === "confirm" || lower === "boolean" || lower === "yes_no" || lower === "yesno") {
 			return "confirm";
 		}
+		if (lower === "info" || lower === "panel" || lower === "context") {
+			return "info";
+		}
 		if (lower === "text" || lower === "string" || lower === "input" || lower === "free_text") {
 			return "text";
 		}
 	}
 	return hasOptions ? "single" : "text";
+}
+
+function normalizeMediaInput(raw: unknown): Static<typeof InterviewMediaInputSchema>[] | undefined {
+	const rawList = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? [raw] : [];
+	if (rawList.length === 0) return undefined;
+
+	const out: Static<typeof InterviewMediaInputSchema>[] = [];
+	for (const item of rawList) {
+		if (out.length >= MAX_MEDIA_BLOCKS_PER_QUESTION) break;
+		const rec = asRecord(item);
+		if (!rec) continue;
+
+		const rawKind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase() : typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
+		let kind: InterviewMediaKind | undefined;
+		if (
+			rawKind === "markdown" ||
+			rawKind === "code" ||
+			rawKind === "diff" ||
+			rawKind === "table" ||
+			rawKind === "image" ||
+			rawKind === "mermaid" ||
+			rawKind === "chart" ||
+			rawKind === "html"
+		) {
+			kind = rawKind;
+		} else if (typeof rec.mermaid === "string") {
+			kind = "mermaid";
+		} else if (typeof rec.image === "string" || typeof rec.src === "string") {
+			kind = "image";
+		} else if (Array.isArray(rec.headers) && Array.isArray(rec.rows)) {
+			kind = "table";
+		} else if (Array.isArray(rec.series) && Array.isArray(rec.labels)) {
+			kind = "chart";
+		} else if (typeof rec.html === "string") {
+			kind = "html";
+		}
+		if (!kind) continue;
+
+		const title = cleanString(rec.title, 160);
+		const caption = cleanString(rec.caption, 400);
+		const content = cleanString(
+			rec.content ?? rec.mermaid ?? rec.html ?? rec.markdown ?? rec.code ?? rec.diff,
+			24_000,
+		);
+		const language = cleanString(rec.language ?? rec.lang, 32);
+		const src = cleanString(rec.src ?? rec.image ?? rec.path, 4_000);
+		const alt = cleanString(rec.alt, 200);
+		const unit = cleanString(rec.unit, 24);
+		const chartType = rec.chartType === "line" ? "line" : "bar";
+
+		const headers = Array.isArray(rec.headers)
+			? rec.headers
+					.slice(0, 12)
+					.map((h) => (typeof h === "string" ? h.trim().slice(0, 120) : String(h ?? "")))
+			: undefined;
+		const rows = Array.isArray(rec.rows)
+			? rec.rows.slice(0, 40).map((r) =>
+					Array.isArray(r)
+						? r.slice(0, 12).map((c) => (typeof c === "string" ? c.trim().slice(0, 240) : String(c ?? "")))
+						: [],
+				)
+			: undefined;
+
+		const labels = Array.isArray(rec.labels)
+			? rec.labels
+					.slice(0, 24)
+					.map((l) => (typeof l === "string" ? l.trim().slice(0, 64) : String(l ?? "")))
+			: undefined;
+		const series = Array.isArray(rec.series)
+			? rec.series
+					.slice(0, 6)
+					.map((s) => {
+						const sr = asRecord(s);
+						if (!sr) return undefined;
+						const name = cleanString(sr.name ?? sr.label, 64) ?? "Series";
+						const values = Array.isArray(sr.values ?? sr.data)
+							? ((sr.values ?? sr.data) as unknown[])
+									.slice(0, 24)
+									.map((v) => (typeof v === "number" && Number.isFinite(v) ? v : 0))
+							: [];
+						return { name, values };
+					})
+					.filter((s): s is { name: string; values: number[] } => Boolean(s && s.values.length > 0))
+			: undefined;
+
+		out.push({
+			kind,
+			...(title ? { title } : {}),
+			...(caption ? { caption } : {}),
+			...(content ? { content } : {}),
+			...(language ? { language } : {}),
+			...(headers && headers.length > 0 ? { headers } : {}),
+			...(rows && rows.length > 0 ? { rows } : {}),
+			...(src ? { src } : {}),
+			...(alt ? { alt } : {}),
+			...(kind === "chart" ? { chartType } : {}),
+			...(labels && labels.length > 0 ? { labels } : {}),
+			...(series && series.length > 0 ? { series } : {}),
+			...(unit ? { unit } : {}),
+		});
+	}
+
+	return out.length > 0 ? out : undefined;
+}
+
+function materializeMediaBlocks(
+	inputs: readonly Static<typeof InterviewMediaInputSchema>[] | undefined,
+): InterviewMediaBlock[] | undefined {
+	if (!inputs || inputs.length === 0) return undefined;
+	const blocks: InterviewMediaBlock[] = [];
+
+	for (const m of inputs) {
+		switch (m.kind) {
+			case "markdown":
+				if (m.content) {
+					blocks.push({
+						kind: "markdown",
+						content: m.content,
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+			case "code":
+				if (m.content) {
+					blocks.push({
+						kind: "code",
+						content: m.content,
+						...(m.language ? { language: m.language } : {}),
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+			case "diff":
+				if (m.content) {
+					blocks.push({
+						kind: "diff",
+						content: m.content,
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+			case "table":
+				if (m.headers && m.headers.length > 0 && m.rows && m.rows.length > 0) {
+					blocks.push({
+						kind: "table",
+						headers: m.headers,
+						rows: m.rows,
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+			case "image":
+				if (m.src) {
+					blocks.push({
+						kind: "image",
+						src: m.src,
+						...(m.alt ? { alt: m.alt } : {}),
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+			case "mermaid":
+				if (m.content) {
+					blocks.push({
+						kind: "mermaid",
+						content: m.content,
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+			case "chart":
+				if (m.labels && m.labels.length > 0 && m.series && m.series.length > 0) {
+					blocks.push({
+						kind: "chart",
+						chartType: m.chartType ?? "bar",
+						labels: m.labels,
+						series: m.series,
+						...(m.unit ? { unit: m.unit } : {}),
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+			case "html":
+				if (m.content) {
+					blocks.push({
+						kind: "html",
+						content: m.content,
+						...(m.title ? { title: m.title } : {}),
+						...(m.caption ? { caption: m.caption } : {}),
+					});
+				}
+				break;
+		}
+	}
+
+	return blocks.length > 0 ? blocks : undefined;
 }
 
 function normalizeOptionsInput(raw: unknown): Static<typeof InterviewOptionInputSchema>[] | undefined {
@@ -368,7 +714,7 @@ function normalizeRecommendedInput(raw: unknown): string[] | undefined {
 
 /**
  * Compatibility shim for `ToolDefinition.prepareArguments`:
- * accepts aliases (`single_select`, `boolean`, bare string options, string `recommended`, `header` label)
+ * accepts aliases (`single_select`, `boolean`, bare string options, string `recommended`, `header` label, single `media` object)
  * and normalizes them to conform strictly to `INTERVIEW_PARAMS_SCHEMA` before TypeBox validation.
  */
 export function prepareInterviewArguments(raw: unknown): InterviewToolParams {
@@ -393,6 +739,7 @@ export function prepareInterviewArguments(raw: unknown): InterviewToolParams {
 
 		const label = cleanString(qRec.label ?? qRec.header, MAX_SHORT_LABEL_LENGTH);
 		const context = cleanString(qRec.context, 2_000);
+		const media = normalizeMediaInput(qRec.media);
 		const recommended = normalizeRecommendedInput(qRec.recommended);
 		const customPlaceholder = cleanString(qRec.customPlaceholder ?? qRec.otherPlaceholder, 200);
 		const placeholder = cleanString(qRec.placeholder, 200);
@@ -425,9 +772,11 @@ export function prepareInterviewArguments(raw: unknown): InterviewToolParams {
 			question: questionText,
 			...(label ? { label } : {}),
 			...(context ? { context } : {}),
+			...(media ? { media } : {}),
 			...(options && (normalizedType === "single" || normalizedType === "multi") ? { options } : {}),
 			...(recommended ? { recommended } : {}),
 			...(typeof qRec.allowCustom === "boolean" ? { allowCustom: qRec.allowCustom } : {}),
+			...(typeof qRec.allowAttachments === "boolean" ? { allowAttachments: qRec.allowAttachments } : {}),
 			...(customPlaceholder ? { customPlaceholder } : {}),
 			...(typeof qRec.required === "boolean" ? { required: qRec.required } : {}),
 			...(minSelections !== undefined ? { minSelections } : {}),
@@ -446,7 +795,9 @@ export function prepareInterviewArguments(raw: unknown): InterviewToolParams {
 	const description = cleanString(rec.description, 1_500);
 	const surfaceRaw = typeof rec.surface === "string" ? rec.surface.trim().toLowerCase() : undefined;
 	const surface: InterviewSurfaceHint | undefined =
-		surfaceRaw === "auto" || surfaceRaw === "tui" || surfaceRaw === "glimpse" ? surfaceRaw : undefined;
+		surfaceRaw === "auto" || surfaceRaw === "tui" || surfaceRaw === "glimpse" || surfaceRaw === "web"
+			? surfaceRaw
+			: undefined;
 
 	return {
 		...(title ? { title } : {}),
@@ -479,6 +830,21 @@ export function normalizeInterviewRequest(params: InterviewToolParams): Intervie
 	const questions: InterviewQuestion[] = prepared.questions.map((q, idx) => {
 		const label = q.label ?? defaultShortLabel(q.id, idx);
 		const required = q.required ?? true;
+		const media = materializeMediaBlocks(q.media);
+		const allowAttachments = q.allowAttachments ?? true;
+
+		if (q.type === "info") {
+			return {
+				id: q.id,
+				type: "info",
+				label,
+				question: q.question,
+				...(q.context ? { context: q.context } : {}),
+				...(media ? { media } : {}),
+				required: false,
+				allowAttachments: false,
+			};
+		}
 
 		if (q.type === "single") {
 			const options: InterviewOption[] = (q.options ?? []).map((o) => ({
@@ -495,9 +861,11 @@ export function normalizeInterviewRequest(params: InterviewToolParams): Intervie
 				label,
 				question: q.question,
 				...(q.context ? { context: q.context } : {}),
+				...(media ? { media } : {}),
 				options,
 				...(recommended ? { recommended } : {}),
 				allowCustom: q.allowCustom ?? true,
+				allowAttachments,
 				...(q.customPlaceholder ? { customPlaceholder: q.customPlaceholder } : {}),
 				required,
 			};
@@ -519,11 +887,13 @@ export function normalizeInterviewRequest(params: InterviewToolParams): Intervie
 				label,
 				question: q.question,
 				...(q.context ? { context: q.context } : {}),
+				...(media ? { media } : {}),
 				options,
 				recommended: [...new Set(recommended)],
 				...(q.minSelections !== undefined ? { minSelections: q.minSelections } : {}),
 				...(q.maxSelections !== undefined ? { maxSelections: q.maxSelections } : {}),
 				allowCustom: q.allowCustom ?? true,
+				allowAttachments,
 				...(q.customPlaceholder ? { customPlaceholder: q.customPlaceholder } : {}),
 				required,
 			};
@@ -536,10 +906,12 @@ export function normalizeInterviewRequest(params: InterviewToolParams): Intervie
 				label,
 				question: q.question,
 				...(q.context ? { context: q.context } : {}),
+				...(media ? { media } : {}),
 				confirmLabel: q.confirmLabel ?? "Yes",
 				cancelLabel: q.cancelLabel ?? "No",
 				...(q.defaultConfirm !== undefined ? { defaultValue: q.defaultConfirm } : {}),
 				allowCustom: q.allowCustom ?? true,
+				allowAttachments,
 				...(q.customPlaceholder ? { customPlaceholder: q.customPlaceholder } : {}),
 				required,
 			};
@@ -551,9 +923,11 @@ export function normalizeInterviewRequest(params: InterviewToolParams): Intervie
 			label,
 			question: q.question,
 			...(q.context ? { context: q.context } : {}),
+			...(media ? { media } : {}),
 			...(q.placeholder ? { placeholder: q.placeholder } : {}),
 			...(q.defaultValue !== undefined ? { defaultValue: q.defaultValue } : {}),
 			multiline: q.multiline ?? false,
+			allowAttachments,
 			required,
 		};
 	});
@@ -568,15 +942,17 @@ export function normalizeInterviewRequest(params: InterviewToolParams): Intervie
 }
 
 export function isQuestionAnswered(question: InterviewQuestion, draft: QuestionDraft | undefined): boolean {
+	if (question.type === "info") return true;
 	if (!draft) return false;
 	const customTrimmed = draft.customText.trim();
+	const hasAttachments = draft.attachments.length > 0;
 	switch (question.type) {
 		case "single":
 			return draft.singleSelected !== null || (question.allowCustom && customTrimmed.length > 0);
 		case "multi":
 			return draft.multiSelected.length > 0 || (question.allowCustom && customTrimmed.length > 0);
 		case "text":
-			return draft.textValue.trim().length > 0;
+			return draft.textValue.trim().length > 0 || hasAttachments;
 		case "confirm":
 			return draft.confirmed !== null || (question.allowCustom && customTrimmed.length > 0);
 	}
@@ -588,6 +964,7 @@ export function validateDraftForSubmit(
 ): Record<string, string> {
 	const errors: Record<string, string> = {};
 	for (const q of request.questions) {
+		if (q.type === "info") continue;
 		const draft = drafts[q.id];
 		const customTrimmed = draft?.customText.trim() ?? "";
 
@@ -622,7 +999,8 @@ export function validateDraftForSubmit(
 
 		if (q.type === "text") {
 			const val = draft?.textValue.trim() ?? "";
-			if (q.required && val.length === 0) {
+			const hasAtt = (draft?.attachments.length ?? 0) > 0;
+			if (q.required && val.length === 0 && !hasAtt) {
 				errors[q.id] = "Enter a response before submitting.";
 			}
 			continue;
@@ -646,6 +1024,15 @@ export function buildAnswersFromDrafts(
 		const draft = drafts[q.id] ?? createEmptyDraft(q);
 		const note = draft.note.trim();
 		const custom = draft.customText.trim();
+		const attachments =
+			q.allowAttachments && draft.attachments.length > 0 ? draft.attachments.slice(0, MAX_ATTACHMENTS_PER_QUESTION) : undefined;
+
+		if (q.type === "info") {
+			if (note) {
+				answers[q.id] = { type: "info", note };
+			}
+			continue;
+		}
 
 		if (q.type === "single") {
 			const opt = draft.singleSelected ? q.options.find((o) => o.value === draft.singleSelected) : undefined;
@@ -655,6 +1042,7 @@ export function buildAnswersFromDrafts(
 				...(opt ? { selectedLabels: [opt.label] } : {}),
 				...(q.allowCustom && custom ? { customText: custom } : {}),
 				...(note ? { note } : {}),
+				...(attachments ? { attachments } : {}),
 			};
 			continue;
 		}
@@ -669,6 +1057,7 @@ export function buildAnswersFromDrafts(
 				...(selectedLabels.length > 0 ? { selectedLabels } : {}),
 				...(q.allowCustom && custom ? { customText: custom } : {}),
 				...(note ? { note } : {}),
+				...(attachments ? { attachments } : {}),
 			};
 			continue;
 		}
@@ -678,6 +1067,7 @@ export function buildAnswersFromDrafts(
 				type: "text",
 				value: draft.textValue.trim(),
 				...(note ? { note } : {}),
+				...(attachments ? { attachments } : {}),
 			};
 			continue;
 		}
@@ -687,9 +1077,27 @@ export function buildAnswersFromDrafts(
 			confirmed: draft.confirmed,
 			...(q.allowCustom && custom ? { customText: custom } : {}),
 			...(note ? { note } : {}),
+			...(attachments ? { attachments } : {}),
 		};
 	}
 	return answers;
+}
+
+/** Extract all user-attached images as Pi `ImageContent` blocks for multimodal tool results. */
+export function extractImageContentsFromOutcome(outcome: InterviewOutcome): ImageContent[] {
+	if (outcome.action !== "accept") return [];
+	const images: ImageContent[] = [];
+	for (const ans of Object.values(outcome.answers)) {
+		if (ans.type === "info" || !ans.attachments) continue;
+		for (const att of ans.attachments) {
+			images.push({
+				type: "image",
+				data: att.dataBase64,
+				mimeType: att.mimeType,
+			});
+		}
+	}
+	return images;
 }
 
 export function outcomeToStructuredContent(outcome: InterviewOutcome): JsonValue {
@@ -707,11 +1115,19 @@ export function outcomeToStructuredContent(outcome: InterviewOutcome): JsonValue
 				if (ans.customText) obj.customText = ans.customText;
 			} else if (ans.type === "text") {
 				obj.value = ans.value;
-			} else {
+			} else if (ans.type === "confirm") {
 				obj.confirmed = ans.confirmed;
 				if (ans.customText) obj.customText = ans.customText;
 			}
 			if (ans.note) obj.note = ans.note;
+			if (ans.type !== "info" && ans.attachments && ans.attachments.length > 0) {
+				obj.attachments = ans.attachments.map((a) => ({
+					id: a.id,
+					name: a.name,
+					mimeType: a.mimeType,
+					bytes: a.bytes,
+				}));
+			}
 			serializedAnswers[id] = obj;
 		}
 		return {
@@ -732,7 +1148,13 @@ export function outcomeToStructuredContent(outcome: InterviewOutcome): JsonValue
 }
 
 export function formatAnswerSummary(question: InterviewQuestion, answer: InterviewAnswer | undefined): string {
-	if (!answer) return "(unanswered)";
+	if (question.type === "info") return "(info)";
+	if (!answer || answer.type === "info") return "(unanswered)";
+	const attSuffix =
+		answer.attachments && answer.attachments.length > 0
+			? ` [${answer.attachments.length} image${answer.attachments.length === 1 ? "" : "s"}]`
+			: "";
+
 	if (answer.type === "single") {
 		const parts: string[] = [];
 		if (answer.selected !== null) {
@@ -742,7 +1164,7 @@ export function formatAnswerSummary(question: InterviewQuestion, answer: Intervi
 		if (answer.customText) {
 			parts.push(`Custom: ${answer.customText}`);
 		}
-		return parts.length > 0 ? parts.join(" | ") : "(unanswered)";
+		return parts.length > 0 ? `${parts.join(" | ")}${attSuffix}` : `(unanswered)${attSuffix}`;
 	}
 	if (answer.type === "multi") {
 		const parts: string[] = [];
@@ -753,10 +1175,10 @@ export function formatAnswerSummary(question: InterviewQuestion, answer: Intervi
 		if (answer.customText) {
 			parts.push(`Custom: ${answer.customText}`);
 		}
-		return parts.length > 0 ? parts.join(" + ") : "(none)";
+		return parts.length > 0 ? `${parts.join(" + ")}${attSuffix}` : `(none)${attSuffix}`;
 	}
 	if (answer.type === "text") {
-		return answer.value ? answer.value : "(empty)";
+		return answer.value ? `${answer.value}${attSuffix}` : attSuffix ? attSuffix.trim() : "(empty)";
 	}
 	const parts: string[] = [];
 	if (answer.confirmed !== null && question.type === "confirm") {
@@ -765,7 +1187,7 @@ export function formatAnswerSummary(question: InterviewQuestion, answer: Intervi
 	if (answer.customText) {
 		parts.push(`Custom: ${answer.customText}`);
 	}
-	return parts.length > 0 ? parts.join(" | ") : "(unanswered)";
+	return parts.length > 0 ? `${parts.join(" | ")}${attSuffix}` : `(unanswered)${attSuffix}`;
 }
 
 /**
@@ -783,10 +1205,20 @@ export function formatInterviewResultForModel(request: InterviewRequest, outcome
 
 	const lines: string[] = [`Interview accepted via ${outcome.surface}: ${request.title}`];
 	for (const q of request.questions) {
+		if (q.type === "info") {
+			const infoNote = outcome.answers[q.id]?.note;
+			if (infoNote) lines.push(`- ${q.id} (${q.label} note): ${infoNote}`);
+			continue;
+		}
 		const ans = outcome.answers[q.id];
 		lines.push(`- ${q.id} (${q.label}): ${formatAnswerSummary(q, ans)}`);
 		if (ans?.note) {
 			lines.push(`  user note: ${ans.note}`);
+		}
+		if (ans && ans.type !== "info" && ans.attachments && ans.attachments.length > 0) {
+			lines.push(
+				`  attached images: ${ans.attachments.map((a) => `${a.name} (${a.mimeType}, ${Math.round(a.bytes / 1024)}KB)`).join(", ")}`,
+			);
 		}
 	}
 	if (outcome.globalNote) {

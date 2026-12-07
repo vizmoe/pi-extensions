@@ -2,10 +2,13 @@ import { randomBytes } from "node:crypto";
 import {
 	type InterviewQuestion,
 	type InterviewRequest,
+	MAX_ATTACHMENTS_PER_QUESTION,
 	MAX_TEXT_LENGTH,
 	type QuestionDraft,
 } from "./schema.ts";
-import type { InterviewModel } from "./state.ts";
+import { type InterviewModel, sanitizeAttachment } from "./state.ts";
+
+export type HtmlSurfaceTransport = "glimpse" | "web";
 
 export interface GlimpseHostPayload {
 	version: 1;
@@ -34,7 +37,8 @@ export type GlimpseGuestMessage =
 	  }
 	| { v: 1; type: "decline"; reason?: string }
 	| { v: 1; type: "cancel"; reason?: string }
-	| { v: 1; type: "close_window" };
+	| { v: 1; type: "close_window" }
+	| { v: 1; type: "save_snapshot" };
 
 export function escapeHtml(raw: string): string {
 	return raw
@@ -58,17 +62,23 @@ export function safeJsonForScript(value: unknown): string {
 		.replace(/\u2029/g, "\\u2029");
 }
 
-export function buildGlimpseCsp(nonce: string): string {
-	return [
+export function buildGlimpseCsp(nonce: string, transport: HtmlSurfaceTransport = "glimpse"): string {
+	const directives = [
 		"default-src 'none'",
 		`style-src 'nonce-${nonce}'`,
 		`script-src 'nonce-${nonce}'`,
 		"img-src data:",
-		"frame-src 'none'",
 		"object-src 'none'",
 		"base-uri 'none'",
 		"form-action 'none'",
-	].join("; ");
+	];
+	if (transport === "web") {
+		directives.push("connect-src 'self'");
+		directives.push("frame-src 'self' about:");
+	} else {
+		directives.push("frame-src about:");
+	}
+	return directives.join("; ");
 }
 
 export function buildGlimpseHostPayload(model: InterviewModel): GlimpseHostPayload {
@@ -142,6 +152,20 @@ function sanitizeIncomingDraftForQuestion(
 		}
 	}
 
+	if (question.allowAttachments && Array.isArray(rawDraft.attachments)) {
+		const cleanAtts = [];
+		const seen = new Set<string>();
+		for (const item of rawDraft.attachments) {
+			if (cleanAtts.length >= MAX_ATTACHMENTS_PER_QUESTION) break;
+			const clean = sanitizeAttachment(item);
+			if (clean && !seen.has(clean.id)) {
+				seen.add(clean.id);
+				cleanAtts.push(clean);
+			}
+		}
+		patch.attachments = cleanAtts;
+	}
+
 	if (typeof rawDraft.note === "string") {
 		patch.note = clampString(rawDraft.note) ?? "";
 	}
@@ -164,8 +188,8 @@ function sanitizeIncomingDraftMap(
 }
 
 /**
- * Host-side validation of untrusted Glimpse guest JSON messages.
- * Drops unknown message types, strips forged option values, and clamps all string fields.
+ * Host-side validation of untrusted Glimpse / Web guest JSON messages.
+ * Drops unknown message types, strips forged option values, validates image attachments, and clamps strings.
  */
 export function parseGlimpseGuestMessage(raw: unknown, request: InterviewRequest): GlimpseGuestMessage | undefined {
 	const rec = asRecord(raw);
@@ -177,6 +201,9 @@ export function parseGlimpseGuestMessage(raw: unknown, request: InterviewRequest
 
 		case "close_window":
 			return { v: 1, type: "close_window" };
+
+		case "save_snapshot":
+			return { v: 1, type: "save_snapshot" };
 
 		case "sync": {
 			const drafts = sanitizeIncomingDraftMap(rec.drafts, request);
@@ -230,13 +257,25 @@ export function parseGlimpseGuestMessage(raw: unknown, request: InterviewRequest
 
 export function buildGlimpseHtml(
 	model: InterviewModel,
-	options: { appearance?: "dark" | "light"; nonce?: string } = {},
-): { html: string; nonce: string } {
+	options: {
+		appearance?: "dark" | "light";
+		nonce?: string;
+		transport?: HtmlSurfaceTransport;
+		webToken?: string;
+	} = {},
+): { html: string; nonce: string; csp: string } {
 	const nonce = options.nonce ?? randomBytes(16).toString("base64");
-	const csp = buildGlimpseCsp(nonce);
+	const transport: HtmlSurfaceTransport = options.transport ?? "glimpse";
+	const csp = buildGlimpseCsp(nonce, transport);
 	const initialPayload = safeJsonForScript(buildGlimpseHostPayload(model));
+	const runtimeConfig = safeJsonForScript({
+		transport,
+		webToken: transport === "web" ? options.webToken ?? "" : "",
+	});
 	const appearance = options.appearance === "light" ? "light" : "dark";
 	const safeTitle = escapeHtml(model.request.title);
+	const backBtnLabel = transport === "web" ? "Close tab" : "Back to TUI";
+	const syncPillLabel = transport === "web" ? "Web · TUI synced" : "Glimpse · TUI synced";
 
 	const html = `<!DOCTYPE html>
 <html lang="en" data-theme="${appearance}">
@@ -259,8 +298,10 @@ export function buildGlimpseHtml(
   --accent: #6cb6ff;
   --accent-bg: rgba(108, 182, 255, 0.12);
   --success: #7ee787;
+  --success-bg: rgba(126, 231, 135, 0.12);
   --amber: #f2cc60;
   --error: #ff7b72;
+  --error-bg: rgba(255, 123, 114, 0.12);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
 }
@@ -277,8 +318,10 @@ html[data-theme="light"] {
   --accent: #0969da;
   --accent-bg: rgba(9, 105, 218, 0.08);
   --success: #1a7f37;
+  --success-bg: rgba(26, 127, 55, 0.10);
   --amber: #9a6700;
   --error: #cf222e;
+  --error-bg: rgba(207, 34, 46, 0.10);
 }
 * { box-sizing: border-box; }
 html, body {
@@ -343,9 +386,11 @@ main {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  transition: border-color 120ms ease;
 }
 .q-card.has-error { border-color: var(--error); }
 .q-card.is-active { border-color: var(--accent); }
+.q-card.drag-over { border-color: var(--success); background: var(--accent-bg); }
 .q-head {
   display: flex;
   align-items: baseline;
@@ -378,6 +423,111 @@ main {
   padding: 6px 10px;
   border-radius: 6px;
   border: 1px solid var(--error);
+}
+.media-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.media-block {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.media-head {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.media-body {
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+.media-caption {
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.media-code {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  color: var(--text);
+}
+.diff-line {
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  padding: 1px 6px;
+  border-radius: 3px;
+}
+.diff-add { background: var(--success-bg); color: var(--success); }
+.diff-del { background: var(--error-bg); color: var(--error); }
+.diff-hunk { color: var(--accent); }
+.diff-ctx { color: var(--muted); }
+.md-body h3, .md-body h4 { margin: 6px 0 4px; font-weight: 500; color: var(--accent); }
+.md-body p { margin: 4px 0; }
+.md-body ul { margin: 4px 0; padding-left: 18px; }
+.md-body blockquote {
+  margin: 6px 0;
+  padding: 4px 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--muted);
+}
+.md-body code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.media-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.media-table th, .media-table td {
+  border: 1px solid var(--border);
+  padding: 6px 9px;
+  text-align: left;
+}
+.media-table th {
+  background: var(--surface);
+  color: var(--accent);
+  font-weight: 500;
+}
+.media-img {
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: 6px;
+  display: block;
+  cursor: zoom-in;
+}
+.media-img.zoomed { max-height: none; cursor: zoom-out; }
+.html-sandbox {
+  width: 100%;
+  min-height: 150px;
+  border: none;
+  border-radius: 6px;
+  background: #ffffff;
+}
+.svg-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.svg-wrap svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
 }
 .options {
   display: flex;
@@ -463,8 +613,13 @@ input[type="text"]:focus, textarea:focus {
   outline: none;
   border-color: var(--accent);
 }
+.card-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
 .note-toggle {
-  align-self: flex-start;
   background: transparent;
   border: none;
   color: var(--dim);
@@ -473,14 +628,54 @@ input[type="text"]:focus, textarea:focus {
   cursor: pointer;
 }
 .note-toggle:hover { color: var(--muted); }
-.decline-box {
-  background: var(--surface);
-  border: 1px solid var(--amber);
-  border-radius: 10px;
-  padding: 12px 14px;
+.att-strip {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.att-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px;
+  background: var(--bg);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
+  max-width: 160px;
+}
+.att-thumb {
+  width: 146px;
+  height: 92px;
+  object-fit: cover;
+  border-radius: 5px;
+}
+.att-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.att-del {
+  background: transparent;
+  border: none;
+  color: var(--error);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+}
+.banner {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--success);
+  background: var(--success-bg);
+  border-bottom: 1px solid var(--border);
 }
 footer {
   padding: 12px 18px;
@@ -513,10 +708,6 @@ footer {
   background: var(--accent-bg);
   color: var(--accent);
 }
-.btn-warn {
-  border-color: var(--amber);
-  color: var(--amber);
-}
 .btn-dim {
   color: var(--muted);
   border-color: var(--border);
@@ -535,13 +726,15 @@ footer {
       <h1 class="title" id="hdr-title"></h1>
       <p class="desc" id="hdr-desc" hidden></p>
     </div>
-    <span class="sync-pill">TUI synced</span>
+    <span class="sync-pill">${escapeHtml(syncPillLabel)}</span>
   </header>
+  <div id="settled-banner" class="banner" hidden></div>
   <main id="questions-root"></main>
   <footer>
     <div class="foot-left">
-      <button type="button" class="btn btn-dim" data-action="close_window">Back to TUI</button>
-      <span class="hint">Cmd/Ctrl+Enter submit</span>
+      <button type="button" class="btn btn-dim" data-action="close_window">${escapeHtml(backBtnLabel)}</button>
+      <button type="button" class="btn btn-dim" data-action="save_snapshot">Save HTML</button>
+      <span class="hint">Cmd/Ctrl+Enter submit · Cmd+V paste image</span>
     </div>
     <div class="foot-right">
       <button type="button" class="btn btn-dim" data-action="cancel">Cancel</button>
@@ -552,10 +745,24 @@ footer {
 <script nonce="${nonce}">
 (function () {
   "use strict";
+  const RUNTIME = ${runtimeConfig};
   let state = ${initialPayload};
   const noteOpen = Object.create(null);
+  const mermaidSourceOpen = Object.create(null);
+  let lastInteractedQid = null;
 
   function sendToHost(msg) {
+    if (RUNTIME.transport === "web") {
+      fetch("/api/message?token=" + encodeURIComponent(RUNTIME.webToken), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Interview-Token": RUNTIME.webToken
+        },
+        body: JSON.stringify(msg)
+      }).catch(function () {});
+      return;
+    }
     if (window.glimpse && typeof window.glimpse.send === "function") {
       window.glimpse.send(msg);
     }
@@ -570,8 +777,12 @@ footer {
         confirmed: null,
         customEnabled: false,
         customText: "",
-        note: ""
+        note: "",
+        attachments: []
       };
+    }
+    if (!Array.isArray(state.drafts[q.id].attachments)) {
+      state.drafts[q.id].attachments = [];
     }
     return state.drafts[q.id];
   }
@@ -591,6 +802,345 @@ footer {
     if (className) node.className = className;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  function svgEl(tag, attrs, text) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) {
+      const keys = Object.keys(attrs);
+      for (let i = 0; i < keys.length; i++) {
+        node.setAttribute(keys[i], String(attrs[keys[i]]));
+      }
+    }
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function appendInlineMarkdown(parent, text) {
+    const parts = text.split(/(\`[^\`]+\`|\\*\\*[^*]+\\*\\*)/g);
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) continue;
+      if (part.startsWith("\`") && part.endsWith("\`") && part.length >= 2) {
+        parent.appendChild(el("code", "", part.slice(1, -1)));
+      } else if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+        parent.appendChild(el("strong", "", part.slice(2, -2)));
+      } else {
+        parent.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
+  function renderSafeMarkdown(content) {
+    const wrap = el("div", "md-body");
+    const lines = String(content || "").split(/\\r?\\n/);
+    let inCode = false;
+    let codeBuf = [];
+    let ul = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.trim().startsWith("\`\`\`")) {
+        if (ul) { wrap.appendChild(ul); ul = null; }
+        if (!inCode) {
+          inCode = true;
+          codeBuf = [];
+        } else {
+          inCode = false;
+          wrap.appendChild(el("pre", "media-code", codeBuf.join("\\n")));
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(line);
+        continue;
+      }
+      const trimmed = line.trim();
+      if (!trimmed) {
+        if (ul) { wrap.appendChild(ul); ul = null; }
+        continue;
+      }
+      if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+        if (!ul) ul = el("ul");
+        const li = el("li");
+        appendInlineMarkdown(li, trimmed.slice(2));
+        ul.appendChild(li);
+        continue;
+      }
+      if (ul) { wrap.appendChild(ul); ul = null; }
+      if (trimmed.startsWith("### ")) {
+        wrap.appendChild(el("h4", "", trimmed.slice(4)));
+      } else if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
+        wrap.appendChild(el("h3", "", trimmed.replace(/^#+\\s*/, "")));
+      } else if (trimmed.startsWith("> ")) {
+        const bq = el("blockquote");
+        appendInlineMarkdown(bq, trimmed.slice(2));
+        wrap.appendChild(bq);
+      } else {
+        const p = el("p");
+        appendInlineMarkdown(p, line);
+        wrap.appendChild(p);
+      }
+    }
+    if (ul) wrap.appendChild(ul);
+    if (inCode && codeBuf.length) wrap.appendChild(el("pre", "media-code", codeBuf.join("\\n")));
+    return wrap;
+  }
+
+  function renderChartSvg(block) {
+    const labels = Array.isArray(block.labels) ? block.labels : [];
+    const series = Array.isArray(block.series) ? block.series : [];
+    const colors = ["#6cb6ff", "#7ee787", "#f2cc60", "#ff7b72", "#d2a8ff", "#79c0ff"];
+    const w = Math.max(420, labels.length * 90 + 80);
+    const h = 210;
+    const padL = 44, padR = 16, padT = 26, padB = 34;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    let maxVal = 1;
+    for (let s = 0; s < series.length; s++) {
+      for (let i = 0; i < series[s].values.length; i++) {
+        const v = Math.abs(Number(series[s].values[i]) || 0);
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    const svg = svgEl("svg", { viewBox: "0 0 " + w + " " + h, width: w, height: h });
+    for (let g = 0; g <= 4; g++) {
+      const y = padT + (plotH * g) / 4;
+      svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: w - padR, y2: y, stroke: "var(--border)", "stroke-width": 1 }));
+      const tickVal = Math.round(maxVal * (1 - g / 4));
+      svg.appendChild(svgEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end", fill: "var(--dim)", "font-size": 10, "font-family": "var(--mono)" }, String(tickVal)));
+    }
+    const groupW = labels.length > 0 ? plotW / labels.length : plotW;
+    const unit = block.unit ? block.unit : "";
+    if (block.chartType === "line") {
+      for (let s = 0; s < series.length; s++) {
+        const color = colors[s % colors.length];
+        const pts = [];
+        for (let i = 0; i < labels.length; i++) {
+          const val = Number(series[s].values[i]) || 0;
+          const x = padL + groupW * i + groupW / 2;
+          const y = padT + plotH - (val / maxVal) * plotH;
+          pts.push(x + "," + y);
+          svg.appendChild(svgEl("circle", { cx: x, cy: y, r: 3.5, fill: color }));
+        }
+        svg.appendChild(svgEl("polyline", { points: pts.join(" "), fill: "none", stroke: color, "stroke-width": 2 }));
+      }
+    } else {
+      const barPad = 8;
+      const barW = Math.max(10, Math.min(34, (groupW - barPad * 2) / Math.max(1, series.length) - 3));
+      for (let i = 0; i < labels.length; i++) {
+        const groupStart = padL + i * groupW + (groupW - barW * series.length - (series.length - 1) * 3) / 2;
+        for (let s = 0; s < series.length; s++) {
+          const val = Math.max(0, Number(series[s].values[i]) || 0);
+          const bh = (val / maxVal) * plotH;
+          const x = groupStart + s * (barW + 3);
+          const y = padT + plotH - bh;
+          svg.appendChild(svgEl("rect", { x: x, y: y, width: barW, height: bh, rx: 3, fill: colors[s % colors.length] }));
+          svg.appendChild(svgEl("text", { x: x + barW / 2, y: Math.max(padT + 10, y - 4), "text-anchor": "middle", fill: "var(--muted)", "font-size": 10, "font-family": "var(--mono)" }, val + unit));
+        }
+      }
+    }
+    for (let i = 0; i < labels.length; i++) {
+      const cx = padL + groupW * i + groupW / 2;
+      svg.appendChild(svgEl("text", { x: cx, y: h - 10, "text-anchor": "middle", fill: "var(--muted)", "font-size": 11 }, labels[i]));
+    }
+    let lx = padL;
+    for (let s = 0; s < series.length; s++) {
+      const color = colors[s % colors.length];
+      svg.appendChild(svgEl("rect", { x: lx, y: 6, width: 10, height: 10, rx: 2, fill: color }));
+      svg.appendChild(svgEl("text", { x: lx + 14, y: 15, fill: "var(--muted)", "font-size": 11 }, series[s].name));
+      lx += 24 + series[s].name.length * 7;
+    }
+    const wrap = el("div", "svg-wrap");
+    wrap.appendChild(svg);
+    return wrap;
+  }
+
+  function tryRenderMermaidFlowSvg(source) {
+    const lines = String(source || "").split(/\\r?\\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+    if (lines.length < 2) return null;
+    const head = lines[0].match(/^(?:graph|flowchart)\\s+(LR|RL|TD|TB)/i);
+    if (!head) return null;
+    const dir = head[1].toUpperCase();
+    const horizontal = dir === "LR" || dir === "RL";
+    const nodes = Object.create(null);
+    const order = [];
+    const edges = [];
+    function ensureNode(id, label) {
+      if (!nodes[id]) {
+        nodes[id] = { id: id, label: label || id };
+        order.push(id);
+      } else if (label) {
+        nodes[id].label = label;
+      }
+    }
+    function parseNodeToken(tok) {
+      const m = tok.trim().match(/^([A-Za-z0-9_]+)(?:\\[([^\\]]+)\\]|\\(([^)]+)\\)|\\{([^}]+)\\})?$/);
+      if (!m) return null;
+      const lbl = m[2] || m[3] || m[4] || m[1];
+      ensureNode(m[1], lbl);
+      return m[1];
+    }
+    for (let i = 1; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.startsWith("%%")) continue;
+      const parts = ln.split(/\\s*--+>|\\s*-\\.->|\\s*==+>/);
+      if (parts.length < 2) continue;
+      let prevId = null;
+      for (let p = 0; p < parts.length; p++) {
+        const cleaned = parts[p].replace(/^\\|[^|]*\\|\\s*/, "").trim();
+        const id = parseNodeToken(cleaned);
+        if (!id) { prevId = null; continue; }
+        if (prevId) edges.push([prevId, id]);
+        prevId = id;
+      }
+    }
+    if (order.length === 0 || edges.length === 0) return null;
+    const boxW = 128, boxH = 36, gap = 46;
+    const w = horizontal ? order.length * (boxW + gap) : boxW + 60;
+    const h = horizontal ? boxH + 56 : order.length * (boxH + gap);
+    const pos = Object.create(null);
+    for (let i = 0; i < order.length; i++) {
+      const x = horizontal ? 20 + i * (boxW + gap) : 30;
+      const y = horizontal ? 24 : 20 + i * (boxH + gap);
+      pos[order[i]] = { x: x, y: y };
+    }
+    const svg = svgEl("svg", { viewBox: "0 0 " + w + " " + h, width: w, height: h });
+    const defs = svgEl("defs");
+    const marker = svgEl("marker", { id: "pi-arrow", markerWidth: 8, markerHeight: 8, refX: 7, refY: 4, orient: "auto" });
+    marker.appendChild(svgEl("path", { d: "M0,1 L8,4 L0,7 Z", fill: "var(--accent)" }));
+    defs.appendChild(marker);
+    svg.appendChild(defs);
+    for (let e = 0; e < edges.length; e++) {
+      const a = pos[edges[e][0]];
+      const b = pos[edges[e][1]];
+      if (!a || !b) continue;
+      const x1 = horizontal ? a.x + boxW : a.x + boxW / 2;
+      const y1 = horizontal ? a.y + boxH / 2 : a.y + boxH;
+      const x2 = horizontal ? b.x : b.x + boxW / 2;
+      const y2 = horizontal ? b.y + boxH / 2 : b.y;
+      svg.appendChild(svgEl("line", { x1: x1, y1: y1, x2: x2, y2: y2, stroke: "var(--accent)", "stroke-width": 1.6, "marker-end": "url(#pi-arrow)" }));
+    }
+    for (let i = 0; i < order.length; i++) {
+      const n = nodes[order[i]];
+      const p = pos[order[i]];
+      svg.appendChild(svgEl("rect", { x: p.x, y: p.y, width: boxW, height: boxH, rx: 7, fill: "var(--surface)", stroke: "var(--accent)", "stroke-width": 1.2 }));
+      svg.appendChild(svgEl("text", { x: p.x + boxW / 2, y: p.y + boxH / 2 + 4, "text-anchor": "middle", fill: "var(--text)", "font-size": 12 }, n.label.slice(0, 18)));
+    }
+    const wrap = el("div", "svg-wrap");
+    wrap.appendChild(svg);
+    return wrap;
+  }
+
+  function renderMediaBlock(block, key) {
+    const wrap = el("div", "media-block");
+    const head = el("div", "media-head");
+    const label = block.title ? block.title + " (" + block.kind + ")" : block.kind;
+    head.appendChild(el("span", "", block.language ? label + " · " + block.language : label));
+    if (block.kind === "mermaid") {
+      const toggle = el("button", "note-toggle", mermaidSourceOpen[key] ? "Diagram" : "Source");
+      toggle.type = "button";
+      toggle.dataset.action = "toggle_mermaid";
+      toggle.dataset.mkey = key;
+      head.appendChild(toggle);
+    }
+    wrap.appendChild(head);
+
+    const body = el("div", "media-body");
+    if (block.kind === "markdown") {
+      body.appendChild(renderSafeMarkdown(block.content));
+    } else if (block.kind === "code") {
+      body.appendChild(el("pre", "media-code", block.content));
+    } else if (block.kind === "diff") {
+      const lines = String(block.content || "").split(/\\r?\\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        let cls = "diff-ctx";
+        if (ln.startsWith("@@")) cls = "diff-hunk";
+        else if (ln.startsWith("+") && !ln.startsWith("+++")) cls = "diff-add";
+        else if (ln.startsWith("-") && !ln.startsWith("---")) cls = "diff-del";
+        body.appendChild(el("div", "diff-line " + cls, ln));
+      }
+    } else if (block.kind === "table") {
+      const tbl = el("table", "media-table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (let c = 0; c < block.headers.length; c++) hr.appendChild(el("th", "", block.headers[c]));
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const tbody = el("tbody");
+      for (let r = 0; r < block.rows.length; r++) {
+        const tr = el("tr");
+        for (let c = 0; c < block.rows[r].length; c++) tr.appendChild(el("td", "", block.rows[r][c]));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      body.appendChild(tbl);
+    } else if (block.kind === "image") {
+      if (block.resolvedDataUri) {
+        const img = document.createElement("img");
+        img.className = "media-img";
+        img.src = block.resolvedDataUri;
+        img.alt = block.alt || "image";
+        img.dataset.action = "zoom_img";
+        body.appendChild(img);
+      } else {
+        body.appendChild(el("div", "q-error", block.error || "Image could not be loaded."));
+      }
+    } else if (block.kind === "mermaid") {
+      if (mermaidSourceOpen[key]) {
+        body.appendChild(el("pre", "media-code", block.content));
+      } else {
+        const svgDiagram = tryRenderMermaidFlowSvg(block.content);
+        if (svgDiagram) {
+          body.appendChild(svgDiagram);
+        } else if (Array.isArray(block.asciiLines) && block.asciiLines.length > 0) {
+          body.appendChild(el("pre", "media-code", block.asciiLines.join("\\n")));
+        } else {
+          body.appendChild(el("pre", "media-code", block.content));
+        }
+      }
+    } else if (block.kind === "chart") {
+      body.appendChild(renderChartSvg(block));
+    } else if (block.kind === "html") {
+      const iframe = document.createElement("iframe");
+      iframe.className = "html-sandbox";
+      iframe.setAttribute("sandbox", "");
+      iframe.srcdoc = block.content;
+      body.appendChild(iframe);
+    }
+
+    wrap.appendChild(body);
+    if (block.caption) {
+      wrap.appendChild(el("div", "media-caption", block.caption));
+    }
+    return wrap;
+  }
+
+  function attachImageFile(qid, file) {
+    if (!file || !/^image\\/(png|jpeg|webp|gif)$/.test(file.type)) return;
+    if (file.size > 2 * 1024 * 1024) return;
+    const q = state.request.questions.find(function (x) { return x.id === qid; });
+    if (!q || !q.allowAttachments) return;
+    const d = ensureDraft(q);
+    if (d.attachments.length >= 4) return;
+    const reader = new FileReader();
+    reader.onload = function () {
+      const dataUrl = String(reader.result || "");
+      const comma = dataUrl.indexOf(",");
+      if (comma < 0) return;
+      const b64 = dataUrl.slice(comma + 1);
+      d.attachments.push({
+        id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
+        name: file.name || ("pasted-" + file.type.replace("image/", "") + "." + file.type.replace("image/", "")),
+        mimeType: file.type,
+        dataBase64: b64,
+        bytes: file.size
+      });
+      if (state.validationErrors) delete state.validationErrors[qid];
+      render();
+      syncToHost();
+    };
+    reader.readAsDataURL(file);
   }
 
   function render() {
@@ -619,16 +1169,24 @@ footer {
       const isActiveCard = state.activeTab === i;
       const card = el("section", "q-card" + (errMsg ? " has-error" : isActiveCard ? " is-active" : ""));
       card.dataset.qindex = String(i);
+      card.dataset.qid = q.id;
       const head = el("div", "q-head");
       head.appendChild(el("span", "q-tag", (i + 1) + ". " + q.label));
       const metaParts = [q.type];
-      if (!q.required) metaParts.push("optional");
+      if (!q.required && q.type !== "info") metaParts.push("optional");
       head.appendChild(el("span", "q-meta", metaParts.join(" · ")));
       card.appendChild(head);
 
       card.appendChild(el("p", "q-prompt", q.question));
       if (q.context) {
         card.appendChild(el("p", "q-context", q.context));
+      }
+      if (Array.isArray(q.media) && q.media.length > 0) {
+        const stack = el("div", "media-stack");
+        for (let m = 0; m < q.media.length; m++) {
+          stack.appendChild(renderMediaBlock(q.media[m], q.id + ":" + m));
+        }
+        card.appendChild(stack);
       }
       if (errMsg) {
         card.appendChild(el("div", "q-error", errMsg));
@@ -738,12 +1296,53 @@ footer {
         card.appendChild(input);
       }
 
+      if (draft.attachments.length > 0) {
+        const strip = el("div", "att-strip");
+        for (let a = 0; a < draft.attachments.length; a++) {
+          const att = draft.attachments[a];
+          const item = el("div", "att-item");
+          const img = document.createElement("img");
+          img.className = "att-thumb";
+          img.src = "data:" + att.mimeType + ";base64," + att.dataBase64;
+          img.alt = att.name;
+          item.appendChild(img);
+          const meta = el("div", "att-meta");
+          meta.appendChild(el("span", "att-name", att.name));
+          const del = el("button", "att-del", "[x]");
+          del.type = "button";
+          del.dataset.action = "remove_att";
+          del.dataset.qid = q.id;
+          del.dataset.attid = att.id;
+          meta.appendChild(del);
+          item.appendChild(meta);
+          strip.appendChild(item);
+        }
+        card.appendChild(strip);
+      }
+
+      const toolsRow = el("div", "card-tools");
       const showNote = Boolean(noteOpen[q.id] || (draft.note && draft.note.length > 0));
-      const toggleBtn = el("button", "note-toggle", showNote ? "- Hide note" : "+ Add note for this question");
+      const toggleBtn = el("button", "note-toggle", showNote ? "- Hide note" : "+ Add note");
       toggleBtn.type = "button";
       toggleBtn.dataset.action = "toggle_note";
       toggleBtn.dataset.qid = q.id;
-      card.appendChild(toggleBtn);
+      toolsRow.appendChild(toggleBtn);
+
+      if (q.allowAttachments) {
+        const attBtn = el("button", "note-toggle", "+ Attach image (or drop / paste)");
+        attBtn.type = "button";
+        attBtn.dataset.action = "pick_att";
+        attBtn.dataset.qid = q.id;
+        toolsRow.appendChild(attBtn);
+
+        const fileInput = document.createElement("input");
+        fileInput.type = "file";
+        fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+        fileInput.hidden = true;
+        fileInput.dataset.fileFor = q.id;
+        toolsRow.appendChild(fileInput);
+      }
+      card.appendChild(toolsRow);
 
       if (showNote) {
         const noteInput = document.createElement("input");
@@ -799,11 +1398,41 @@ footer {
   }
 
   document.addEventListener("click", function (ev) {
+    const card = ev.target && ev.target.closest ? ev.target.closest(".q-card[data-qid]") : null;
+    if (card && card.dataset.qid) lastInteractedQid = card.dataset.qid;
+
     const target = ev.target && ev.target.closest ? ev.target.closest("[data-action]") : null;
     if (!target) return;
     const action = target.dataset.action;
     const qid = target.dataset.qid;
     const val = target.dataset.val;
+
+    if (action === "zoom_img") {
+      target.classList.toggle("zoomed");
+      return;
+    }
+
+    if (action === "toggle_mermaid" && target.dataset.mkey) {
+      mermaidSourceOpen[target.dataset.mkey] = !mermaidSourceOpen[target.dataset.mkey];
+      render();
+      return;
+    }
+
+    if (action === "pick_att" && qid) {
+      const fi = document.querySelector('input[type="file"][data-file-for="' + qid.replace(/"/g, "") + '"]');
+      if (fi) fi.click();
+      return;
+    }
+
+    if (action === "remove_att" && qid && target.dataset.attid) {
+      const q = state.request.questions.find(function (x) { return x.id === qid; });
+      if (!q) return;
+      const d = ensureDraft(q);
+      d.attachments = d.attachments.filter(function (a) { return a.id !== target.dataset.attid; });
+      render();
+      syncToHost();
+      return;
+    }
 
     if (action === "pick_single" && qid) {
       const qIdx = state.request.questions.findIndex(function (x) { return x.id === qid; });
@@ -855,13 +1484,26 @@ footer {
       return;
     }
 
+    if (action === "save_snapshot") {
+      if (RUNTIME.transport === "web") {
+        window.location.href = "/snapshot?token=" + encodeURIComponent(RUNTIME.webToken);
+      } else {
+        sendToHost({ v: 1, type: "save_snapshot" });
+      }
+      return;
+    }
+
     if (action === "close_window") {
-      sendToHost({ v: 1, type: "close_window" });
+      if (RUNTIME.transport === "web") {
+        window.close();
+      } else {
+        sendToHost({ v: 1, type: "close_window" });
+      }
       return;
     }
 
     if (action === "cancel") {
-      sendToHost({ v: 1, type: "cancel", reason: "Cancelled in Glimpse window" });
+      sendToHost({ v: 1, type: "cancel", reason: RUNTIME.transport === "web" ? "Cancelled in Web UI" : "Cancelled in Glimpse window" });
       return;
     }
 
@@ -875,11 +1517,65 @@ footer {
     }
   });
 
+  document.addEventListener("change", function (ev) {
+    const target = ev.target;
+    if (!target || target.type !== "file" || !target.dataset || !target.dataset.fileFor) return;
+    const qid = target.dataset.fileFor;
+    const files = target.files;
+    if (files) {
+      for (let i = 0; i < files.length; i++) attachImageFile(qid, files[i]);
+    }
+    target.value = "";
+  });
+
+  document.addEventListener("dragover", function (ev) {
+    const card = ev.target && ev.target.closest ? ev.target.closest(".q-card[data-qid]") : null;
+    if (!card) return;
+    ev.preventDefault();
+    card.classList.add("drag-over");
+  });
+
+  document.addEventListener("dragleave", function (ev) {
+    const card = ev.target && ev.target.closest ? ev.target.closest(".q-card[data-qid]") : null;
+    if (card) card.classList.remove("drag-over");
+  });
+
+  document.addEventListener("drop", function (ev) {
+    const card = ev.target && ev.target.closest ? ev.target.closest(".q-card[data-qid]") : null;
+    if (!card) return;
+    ev.preventDefault();
+    card.classList.remove("drag-over");
+    const qid = card.dataset.qid;
+    const files = ev.dataTransfer && ev.dataTransfer.files ? ev.dataTransfer.files : null;
+    if (qid && files) {
+      for (let i = 0; i < files.length; i++) attachImageFile(qid, files[i]);
+    }
+  });
+
+  document.addEventListener("paste", function (ev) {
+    const items = ev.clipboardData && ev.clipboardData.items ? ev.clipboardData.items : null;
+    if (!items) return;
+    const activeCard = document.activeElement && document.activeElement.closest ? document.activeElement.closest(".q-card[data-qid]") : null;
+    const fallbackQ = state.request.questions[state.activeTab] || state.request.questions.find(function (q) { return q.allowAttachments; });
+    const targetQid = (activeCard && activeCard.dataset.qid) || lastInteractedQid || (fallbackQ && fallbackQ.id);
+    if (!targetQid) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.startsWith("image/")) {
+        const file = items[i].getAsFile();
+        if (file) {
+          ev.preventDefault();
+          attachImageFile(targetQid, file);
+        }
+      }
+    }
+  });
+
   document.addEventListener("input", function (ev) {
     const target = ev.target;
     if (!target || !target.dataset) return;
     const field = target.dataset.field;
     const qid = target.dataset.qid;
+    if (qid) lastInteractedQid = qid;
 
     if (field === "global_note") {
       state.globalNote = target.value;
@@ -928,6 +1624,23 @@ footer {
     }
   };
 
+  if (RUNTIME.transport === "web" && typeof EventSource === "function") {
+    const es = new EventSource("/api/events?token=" + encodeURIComponent(RUNTIME.webToken));
+    es.addEventListener("state", function (ev) {
+      try {
+        window.__piInterviewApplyState(JSON.parse(ev.data));
+      } catch (_) {}
+    });
+    es.addEventListener("settled", function (ev) {
+      const b = document.getElementById("settled-banner");
+      if (b) {
+        b.textContent = "Interview completed (" + ev.data + "). You may close this tab.";
+        b.hidden = false;
+      }
+      es.close();
+    });
+  }
+
   render();
   sendToHost({ v: 1, type: "ready" });
 })();
@@ -935,5 +1648,5 @@ footer {
 </body>
 </html>`;
 
-	return { html, nonce };
+	return { html, nonce, csp };
 }

@@ -89,6 +89,10 @@ function hydratePreseededDraft(question: InterviewQuestion, raw: unknown): Quest
 		return draft;
 	}
 
+	if (question.type === "info") {
+		return draft;
+	}
+
 	// confirm
 	if (typeof raw === "boolean") {
 		draft.confirmed = raw;
@@ -199,6 +203,7 @@ export async function runRpcInterviewFallback(
 			return { action: "cancel", surface: "rpc", reason: "Aborted", elapsedMs: elapsedMs() };
 		}
 		const q = request.questions[i]!;
+		if (q.type === "info") continue;
 		const draft = createEmptyDraft(q);
 		const header = `[${i + 1}/${request.questions.length}] ${q.label}: ${q.question}`;
 
@@ -346,8 +351,9 @@ export async function runRpcInterviewFallback(
 	}
 
 	const answers = buildAnswersFromDrafts(request, drafts);
-	if (request.questions.length > 1) {
-		const summary = request.questions
+	const answerableQuestions = request.questions.filter((q) => q.type !== "info");
+	if (answerableQuestions.length > 1) {
+		const summary = answerableQuestions
 			.map((q) => `- ${q.label}: ${formatAnswerSummary(q, answers[q.id])}`)
 			.join("\n");
 		const confirmed = await ui.confirm(`Submit "${request.title}"?`, summary, dialogOpts);

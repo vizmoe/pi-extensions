@@ -2,16 +2,21 @@ import {
 	buildAnswersFromDrafts,
 	createEmptyDraft,
 	type InterviewAction,
+	type InterviewAttachment,
 	type InterviewQuestion,
 	type InterviewRequest,
 	type InterviewSurface,
+	isAllowedImageMime,
 	isQuestionAnswered,
+	MAX_ATTACHMENT_BYTES,
+	MAX_ATTACHMENTS_PER_QUESTION,
 	type QuestionDraft,
 	validateDraftForSubmit,
 } from "./schema.ts";
 
 export type InterviewInputMode = "navigate" | "custom" | "note" | "global_note";
 export type GlimpseSurfaceState = "unavailable" | "closed" | "open" | "error";
+export type WebSurfaceState = "unavailable" | "stopped" | "listening" | "error";
 
 export interface InterviewSettlement {
 	action: InterviewAction;
@@ -21,7 +26,7 @@ export interface InterviewSettlement {
 
 export interface InterviewModel {
 	request: InterviewRequest;
-	/** 0..questions.length-1 = question tab; questions.length = Submit/Review tab. */
+	/** 0..questions.length-1 = question/info tab; questions.length = Submit/Review tab. */
 	activeTab: number;
 	drafts: Record<string, QuestionDraft>;
 	globalNote: string;
@@ -33,6 +38,10 @@ export interface InterviewModel {
 	pendingCancelConfirm: boolean;
 	glimpseState: GlimpseSurfaceState;
 	glimpseError?: string;
+	webState: WebSurfaceState;
+	webUrl?: string;
+	sshHint?: string;
+	webError?: string;
 	statusNote?: string;
 	settled?: InterviewSettlement;
 	/** Monotonic revision incremented on every state transition for host->guest sync deduplication. */
@@ -58,12 +67,15 @@ export type InterviewMsg =
 	| { type: "set_text"; questionId: string; value: string }
 	| { type: "set_custom_text"; questionId: string; text: string; enable?: boolean }
 	| { type: "set_question_note"; questionId: string; note: string }
+	| { type: "add_attachment"; questionId: string; attachment: InterviewAttachment }
+	| { type: "remove_attachment"; questionId: string; attachmentId: string }
 	| { type: "set_global_note"; note: string }
 	| { type: "enter_mode"; mode: InterviewInputMode }
 	| { type: "exit_mode" }
 	| { type: "toggle_collapse" }
 	| { type: "arm_cancel_confirm" }
 	| { type: "glimpse_status"; state: GlimpseSurfaceState; error?: string }
+	| { type: "web_status"; state: WebSurfaceState; url?: string; sshHint?: string; error?: string }
 	| { type: "set_status_note"; note?: string }
 	| {
 			type: "apply_external_draft";
@@ -120,6 +132,7 @@ export function createInitialModel(
 	options: {
 		preselectRecommended?: boolean;
 		glimpseAvailable?: boolean;
+		webAvailable?: boolean;
 	} = {},
 ): InterviewModel {
 	const drafts: Record<string, QuestionDraft> = {};
@@ -144,6 +157,7 @@ export function createInitialModel(
 		collapsed: false,
 		pendingCancelConfirm: false,
 		glimpseState: options.glimpseAvailable ? "closed" : "unavailable",
+		webState: options.webAvailable ? "stopped" : "unavailable",
 		revision: 0,
 	};
 }
@@ -158,6 +172,7 @@ export function hasAnyDraftContent(model: InterviewModel): boolean {
 		if (d.confirmed !== null) return true;
 		if (d.customText.trim().length > 0) return true;
 		if (d.note.trim().length > 0) return true;
+		if (d.attachments.length > 0) return true;
 		if (q.type === "text") {
 			const baseline = (q.defaultValue ?? "").trim();
 			if (d.textValue.trim().length > 0 && d.textValue.trim() !== baseline) return true;
@@ -178,6 +193,7 @@ export function serializeDraftSnapshot(model: InterviewModel): SerializableDraft
 			customEnabled: d.customEnabled,
 			customText: d.customText,
 			note: d.note,
+			attachments: d.attachments.map((a) => ({ ...a })),
 		};
 	}
 	return {
@@ -201,9 +217,14 @@ export function hydrateDraftSnapshot(model: InterviewModel, snapshot: Serializab
 	};
 }
 
+export function countAnswerableQuestions(request: InterviewRequest): number {
+	return request.questions.filter((q) => q.type !== "info").length;
+}
+
 export function countAnsweredQuestions(model: InterviewModel): number {
 	let count = 0;
 	for (const q of model.request.questions) {
+		if (q.type === "info") continue;
 		if (isQuestionAnswered(q, model.drafts[q.id])) count += 1;
 	}
 	return count;
@@ -218,6 +239,26 @@ function defaultInputModeForTab(request: InterviewRequest, tabIndex: number): In
 	return q?.type === "text" ? "custom" : "navigate";
 }
 
+export function sanitizeAttachment(raw: unknown): InterviewAttachment | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	if (typeof rec.id !== "string" || !rec.id.trim()) return undefined;
+	if (typeof rec.name !== "string" || !rec.name.trim()) return undefined;
+	if (!isAllowedImageMime(rec.mimeType)) return undefined;
+	if (typeof rec.dataBase64 !== "string" || rec.dataBase64.length === 0) return undefined;
+	const cleanB64 = rec.dataBase64.replace(/\s+/g, "");
+	if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) return undefined;
+	const approxBytes = Math.floor((cleanB64.length * 3) / 4);
+	if (approxBytes <= 0 || approxBytes > MAX_ATTACHMENT_BYTES) return undefined;
+	return {
+		id: rec.id.trim().slice(0, 64),
+		name: rec.name.trim().slice(0, 120),
+		mimeType: rec.mimeType,
+		dataBase64: cleanB64,
+		bytes: typeof rec.bytes === "number" && Number.isFinite(rec.bytes) && rec.bytes > 0 ? Math.min(MAX_ATTACHMENT_BYTES, Math.round(rec.bytes)) : approxBytes,
+	};
+}
+
 function sanitizeDraftPatch(question: InterviewQuestion, base: QuestionDraft, patch: Partial<QuestionDraft>): QuestionDraft {
 	const next: QuestionDraft = {
 		singleSelected: base.singleSelected,
@@ -227,6 +268,7 @@ function sanitizeDraftPatch(question: InterviewQuestion, base: QuestionDraft, pa
 		customEnabled: base.customEnabled,
 		customText: base.customText,
 		note: base.note,
+		attachments: base.attachments.map((a) => ({ ...a })),
 	};
 
 	if (question.type === "single") {
@@ -269,6 +311,20 @@ function sanitizeDraftPatch(question: InterviewQuestion, base: QuestionDraft, pa
 		}
 	}
 
+	if (question.allowAttachments && Array.isArray(patch.attachments)) {
+		const validAtts: InterviewAttachment[] = [];
+		const seen = new Set<string>();
+		for (const item of patch.attachments) {
+			if (validAtts.length >= MAX_ATTACHMENTS_PER_QUESTION) break;
+			const clean = sanitizeAttachment(item);
+			if (clean && !seen.has(clean.id)) {
+				seen.add(clean.id);
+				validAtts.push(clean);
+			}
+		}
+		next.attachments = validAtts;
+	}
+
 	if (typeof patch.note === "string") {
 		next.note = patch.note;
 	}
@@ -291,7 +347,7 @@ function clearCancelArm(model: InterviewModel): Pick<InterviewModel, "pendingCan
 
 /**
  * Pure Model-View-Update (MVU) reducer for `pi-interview`.
- * Every TUI event, Glimpse guest message, and controller lifecycle action passes through here.
+ * Every TUI event, Glimpse guest message, Web HTTP message, and controller lifecycle action passes through here.
  */
 export function reduceInterview(model: InterviewModel, msg: InterviewMsg): InterviewModel {
 	if (model.settled) return model;
@@ -337,7 +393,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "move_cursor": {
 			const q = model.request.questions[model.activeTab];
-			const rowCount = q ? optionRowCountForQuestion(q) : 2; // Submit tab: [Submit, Cancel]
+			const rowCount = q ? optionRowCountForQuestion(q) : 1; // Submit tab: single primary Submit action
 			if (rowCount <= 0) return model;
 			const cur = model.cursorByTab[model.activeTab] ?? 0;
 			const next = (cur + msg.delta + rowCount * 100) % rowCount;
@@ -351,7 +407,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "set_cursor": {
 			const q = model.request.questions[model.activeTab];
-			const rowCount = q ? optionRowCountForQuestion(q) : 2;
+			const rowCount = q ? optionRowCountForQuestion(q) : 1;
 			const clamped = Math.max(0, Math.min(Math.max(0, rowCount - 1), Math.floor(msg.index)));
 			return {
 				...model,
@@ -467,7 +523,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "set_custom_text": {
 			const q = model.request.questions.find((item) => item.id === msg.questionId);
-			if (!q || q.type === "text" || !q.allowCustom) return model;
+			if (!q || q.type === "text" || q.type === "info" || !q.allowCustom) return model;
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
 			const hasCustom = msg.text.trim().length > 0;
 			const nextDraft: QuestionDraft = {
@@ -493,6 +549,47 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				...model,
 				...clearCancelArm(model),
 				drafts: { ...model.drafts, [q.id]: { ...prev, note: msg.note } },
+				revision: model.revision + 1,
+			};
+		}
+
+		case "add_attachment": {
+			const q = model.request.questions.find((item) => item.id === msg.questionId);
+			if (!q || !q.allowAttachments) return model;
+			const clean = sanitizeAttachment(msg.attachment);
+			if (!clean) return model;
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			if (prev.attachments.length >= MAX_ATTACHMENTS_PER_QUESTION) {
+				return {
+					...model,
+					statusNote: `At most ${MAX_ATTACHMENTS_PER_QUESTION} images per question.`,
+					revision: model.revision + 1,
+				};
+			}
+			const nextAtts = [...prev.attachments.filter((a) => a.id !== clean.id), clean];
+			return {
+				...model,
+				...clearCancelArm(model),
+				drafts: { ...model.drafts, [q.id]: { ...prev, attachments: nextAtts } },
+				validationErrors: clearValidationError(model.validationErrors, q.id),
+				revision: model.revision + 1,
+			};
+		}
+
+		case "remove_attachment": {
+			const q = model.request.questions.find((item) => item.id === msg.questionId);
+			if (!q) return model;
+			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			return {
+				...model,
+				...clearCancelArm(model),
+				drafts: {
+					...model.drafts,
+					[q.id]: {
+						...prev,
+						attachments: prev.attachments.filter((a) => a.id !== msg.attachmentId),
+					},
+				},
 				revision: model.revision + 1,
 			};
 		}
@@ -560,6 +657,26 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				...model,
 				glimpseState: msg.state,
 				glimpseError: msg.state === "error" ? msg.error : undefined,
+				statusNote: note,
+				revision: model.revision + 1,
+			};
+		}
+
+		case "web_status": {
+			const note =
+				msg.state === "listening" && msg.url
+					? msg.sshHint
+						? `Web UI: ${msg.url} | Tunnel: ${msg.sshHint}`
+						: `Web UI ready: ${msg.url}`
+					: msg.state === "error" && msg.error
+						? `Web server error: ${msg.error}`
+						: model.statusNote;
+			return {
+				...model,
+				webState: msg.state,
+				webUrl: msg.state === "listening" ? msg.url : undefined,
+				sshHint: msg.state === "listening" ? msg.sshHint : undefined,
+				webError: msg.state === "error" ? msg.error : undefined,
 				statusNote: note,
 				revision: model.revision + 1,
 			};

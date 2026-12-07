@@ -5,8 +5,8 @@ import { pathToFileURL } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type InterviewHostMode = ExtensionContext["mode"];
-
 export type GlimpseMode = "on-demand" | "auto" | "off";
+export type WebMode = "on-demand" | "auto" | "always" | "off";
 export type NoninteractivePolicy = "unavailable" | "defaults";
 
 export interface InterviewConfig {
@@ -14,7 +14,18 @@ export interface InterviewConfig {
 	glimpse: GlimpseMode;
 	glimpseWidth: number;
 	glimpseHeight: number;
+	/** Float Glimpse window above normal desktop windows (`window.level = .floating`). */
 	glimpseFloating: boolean;
+	/** Hide Glimpse from macOS Dock & Cmd+Tab switcher (`activationPolicy = .accessory`). */
+	glimpseNoDock: boolean;
+	/** Borderless window chrome (`--frameless`). */
+	glimpseFrameless: boolean;
+	/** Pure-Node loopback HTTP browser surface (`on-demand` | `auto` | `always` | `off`). */
+	web: WebMode;
+	/** Starting loopback port for the optional HTTP surface (scans forward on collision; 0 = ephemeral). */
+	webPort: number;
+	/** Directory where `/interview snapshot` writes offline HTML snapshots. */
+	snapshotDir?: string;
 	preselectRecommended: boolean;
 	noninteractivePolicy: NoninteractivePolicy;
 	preseededAnswers?: Record<string, unknown>;
@@ -24,9 +35,13 @@ export interface InterviewConfig {
 export const DEFAULT_INTERVIEW_CONFIG: InterviewConfig = {
 	enabled: true,
 	glimpse: "auto",
-	glimpseWidth: 740,
-	glimpseHeight: 640,
-	glimpseFloating: false,
+	glimpseWidth: 760,
+	glimpseHeight: 660,
+	glimpseFloating: true,
+	glimpseNoDock: true,
+	glimpseFrameless: false,
+	web: "on-demand",
+	webPort: 8377,
 	preselectRecommended: false,
 	noninteractivePolicy: "unavailable",
 	emitBell: true,
@@ -75,7 +90,9 @@ export interface InterviewCapabilities {
 	glimpseAvailable: boolean;
 	glimpseReason: string;
 	glimpseModule?: GlimpseModuleLike;
-	recommendedTransport: "tui+glimpse" | "tui" | "rpc" | "noninteractive";
+	webAvailable: boolean;
+	shouldAutoStartWeb: boolean;
+	recommendedTransport: "tui+glimpse" | "tui+web" | "tui" | "rpc" | "noninteractive";
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -104,10 +121,25 @@ function parseGlimpseMode(raw: unknown): GlimpseMode | undefined {
 	return undefined;
 }
 
+function parseWebMode(raw: unknown): WebMode | undefined {
+	if (typeof raw !== "string") return undefined;
+	const lower = raw.trim().toLowerCase();
+	if (lower === "on-demand" || lower === "auto" || lower === "always" || lower === "off") return lower;
+	return undefined;
+}
+
 function parseNoninteractivePolicy(raw: unknown): NoninteractivePolicy | undefined {
 	if (typeof raw !== "string") return undefined;
 	const lower = raw.trim().toLowerCase();
 	if (lower === "unavailable" || lower === "defaults") return lower;
+	return undefined;
+}
+
+function parseEnvBool(raw: string | undefined): boolean | undefined {
+	if (!raw) return undefined;
+	const lower = raw.trim().toLowerCase();
+	if (lower === "1" || lower === "true" || lower === "yes" || lower === "on") return true;
+	if (lower === "0" || lower === "false" || lower === "no" || lower === "off") return false;
 	return undefined;
 }
 
@@ -128,6 +160,16 @@ function applyRawConfig(base: InterviewConfig, raw: Record<string, unknown> | un
 		next.glimpseHeight = Math.max(360, Math.min(1200, Math.round(raw.glimpseHeight)));
 	}
 	if (typeof raw.glimpseFloating === "boolean") next.glimpseFloating = raw.glimpseFloating;
+	if (typeof raw.glimpseNoDock === "boolean") next.glimpseNoDock = raw.glimpseNoDock;
+	if (typeof raw.glimpseFrameless === "boolean") next.glimpseFrameless = raw.glimpseFrameless;
+	const web = parseWebMode(raw.web);
+	if (web) next.web = web;
+	if (typeof raw.webPort === "number" && Number.isFinite(raw.webPort)) {
+		next.webPort = Math.max(0, Math.min(65535, Math.floor(raw.webPort)));
+	}
+	if (typeof raw.snapshotDir === "string" && raw.snapshotDir.trim().length > 0) {
+		next.snapshotDir = raw.snapshotDir.trim();
+	}
 	if (typeof raw.preselectRecommended === "boolean") next.preselectRecommended = raw.preselectRecommended;
 	const noninteractivePolicy = parseNoninteractivePolicy(raw.noninteractivePolicy);
 	if (noninteractivePolicy) next.noninteractivePolicy = noninteractivePolicy;
@@ -159,6 +201,15 @@ export function loadInterviewConfig(
 
 	const envGlimpse = parseGlimpseMode(env.PI_INTERVIEW_GLIMPSE);
 	if (envGlimpse) cfg.glimpse = envGlimpse;
+
+	const envWeb = parseWebMode(env.PI_INTERVIEW_WEB);
+	if (envWeb) cfg.web = envWeb;
+
+	const envFloat = parseEnvBool(env.PI_INTERVIEW_GLIMPSE_FLOATING);
+	if (envFloat !== undefined) cfg.glimpseFloating = envFloat;
+
+	const envNoDock = parseEnvBool(env.PI_INTERVIEW_GLIMPSE_NO_DOCK);
+	if (envNoDock !== undefined) cfg.glimpseNoDock = envNoDock;
 
 	if (env.PI_INTERVIEW_PRESEED?.trim()) {
 		try {
@@ -248,7 +299,7 @@ export interface CapabilityProbeOptions {
 
 /**
  * Runtime Capability Negotiation across Pi's 4 execution modes (`tui`, `rpc`, `json`, `print`),
- * SSH/headless display detection, and optional `glimpseui` native binary availability.
+ * SSH/headless display detection, optional `glimpseui` native binary, and pure-Node loopback web surface.
  */
 export async function probeInterviewCapabilities(
 	options: CapabilityProbeOptions,
@@ -269,7 +320,7 @@ export async function probeInterviewCapabilities(
 	} else if (options.config.glimpse === "off") {
 		glimpseReason = "Disabled by config (glimpse=off).";
 	} else if (isRemote) {
-		glimpseReason = "Skipped in remote SSH/mosh session (local GUI window would not appear on client display).";
+		glimpseReason = "Skipped in remote SSH/mosh session (use loopback Web UI + SSH tunnel instead).";
 	} else if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
 		glimpseReason = "Skipped on headless Linux session (DISPLAY and WAYLAND_DISPLAY are unset).";
 	} else if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
@@ -287,9 +338,7 @@ export async function probeInterviewCapabilities(
 				} else {
 					glimpseAvailable = true;
 					glimpseModule = loaded;
-					glimpseReason = hostInfo
-						? `Available (${hostInfo.platform}).`
-						: "Available.";
+					glimpseReason = hostInfo ? `Available (${hostInfo.platform}).` : "Available.";
 				}
 			} catch (err) {
 				glimpseReason = `glimpseui host check failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -297,10 +346,21 @@ export async function probeInterviewCapabilities(
 		}
 	}
 
+	const webAvailable = tuiSupported && options.config.web !== "off";
+	const shouldAutoStartWeb =
+		webAvailable &&
+		(options.config.web === "always" ||
+			(options.config.web === "auto" && (isRemote || !glimpseAvailable)));
+
 	let recommendedTransport: InterviewCapabilities["recommendedTransport"];
 	if (tuiSupported) {
-		recommendedTransport =
-			glimpseAvailable && options.config.glimpse === "auto" ? "tui+glimpse" : "tui";
+		if (glimpseAvailable && options.config.glimpse === "auto") {
+			recommendedTransport = "tui+glimpse";
+		} else if (shouldAutoStartWeb) {
+			recommendedTransport = "tui+web";
+		} else {
+			recommendedTransport = "tui";
+		}
 	} else if (rpcDialogSupported) {
 		recommendedTransport = "rpc";
 	} else {
@@ -316,6 +376,8 @@ export async function probeInterviewCapabilities(
 		glimpseAvailable,
 		glimpseReason,
 		...(glimpseModule ? { glimpseModule } : {}),
+		webAvailable,
+		shouldAutoStartWeb,
 		recommendedTransport,
 	};
 }

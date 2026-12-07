@@ -15,6 +15,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { ICONS, iconGap, paintTone, renderSep } from "../shared/icons.ts";
+import { renderMediaBlockToTuiLines } from "./media.ts";
 import {
 	buildAnswersFromDrafts,
 	createEmptyDraft,
@@ -23,6 +24,7 @@ import {
 	isQuestionAnswered,
 } from "./schema.ts";
 import {
+	countAnswerableQuestions,
 	countAnsweredQuestions,
 	hasAnyDraftContent,
 	type InterviewModel,
@@ -33,6 +35,7 @@ import {
 export interface InterviewTuiCallbacks {
 	dispatch: (msg: InterviewMsg) => void;
 	onOpenGlimpse: () => void;
+	onOpenWeb?: () => void;
 }
 
 interface HitRegion {
@@ -326,6 +329,9 @@ export class InterviewTuiComponent implements Component, Focusable {
 			case "glimpse":
 				this.callbacks.onOpenGlimpse();
 				break;
+			case "web":
+				this.callbacks.onOpenWeb?.();
+				break;
 			case "prev_tab":
 				this.callbacks.dispatch({ type: "prev_tab" });
 				break;
@@ -344,11 +350,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 				}
 				break;
 			case "submit_action":
-				if (hit.index === 0) {
-					this.callbacks.dispatch({ type: "submit", surface: "tui" });
-				} else if (hit.index === 1) {
-					this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled in TUI" });
-				}
+				this.callbacks.dispatch({ type: "submit", surface: "tui" });
 				break;
 			case "note":
 				if (this.isOnSubmitTab()) {
@@ -471,6 +473,10 @@ export class InterviewTuiComponent implements Component, Focusable {
 			this.callbacks.onOpenGlimpse();
 			return;
 		}
+		if (keyChar === "w" || keyChar === "W") {
+			this.callbacks.onOpenWeb?.();
+			return;
+		}
 
 		if (matchesKey(data, Key.left) || keyChar === "h") {
 			this.callbacks.dispatch({ type: "prev_tab" });
@@ -559,6 +565,10 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 
 		if (isEnterKey(data)) {
+			if (q.type === "info") {
+				this.callbacks.dispatch({ type: "next_tab" });
+				return;
+			}
 			if (q.type === "multi") {
 				if (cur === q.options.length && q.allowCustom) {
 					this.callbacks.dispatch({ type: "enter_mode", mode: "custom" });
@@ -578,27 +588,14 @@ export class InterviewTuiComponent implements Component, Focusable {
 	}
 
 	private handleSubmitTabInput(data: string, keyChar: string | undefined): void {
-		const cur = this.model.cursorByTab[this.model.activeTab] ?? 0;
 		if (keyChar === "n" || keyChar === "N") {
 			if (this.model.request.allowGlobalNote) {
 				this.callbacks.dispatch({ type: "enter_mode", mode: "global_note" });
 			}
 			return;
 		}
-		if (keyChar === "s" || keyChar === "S" || keyChar === "1") {
+		if (keyChar === "s" || keyChar === "S" || keyChar === "1" || isEnterKey(data) || matchesKey(data, Key.space)) {
 			this.callbacks.dispatch({ type: "submit", surface: "tui" });
-			return;
-		}
-		if (keyChar === "2") {
-			this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled in TUI" });
-			return;
-		}
-		if (isEnterKey(data) || matchesKey(data, Key.space)) {
-			if (cur === 0) {
-				this.callbacks.dispatch({ type: "submit", surface: "tui" });
-			} else {
-				this.callbacks.dispatch({ type: "cancel", surface: "tui", reason: "Cancelled in TUI" });
-			}
 		}
 	}
 
@@ -787,6 +784,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 			`${t.fg(borderColor, "│")} ${padToWidth(content, innerWidth)} ${t.fg(borderColor, "│")}`;
 
 		const answered = countAnsweredQuestions(this.model);
+		const answerable = countAnswerableQuestions(this.model.request);
 		const total = this.model.request.questions.length;
 
 		if (this.model.collapsed) {
@@ -799,7 +797,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 						: "";
 			const rightPlain = glimpseLabel ? `${glimpseLabel} ${expandLabel}` : expandLabel;
 			const leftBudget = Math.max(8, innerWidth - rightPlain.length - 1);
-			const lead = `${styledIcon(t, ICONS.progress, "accent")}${t.fg("text", truncateAscii(this.model.request.title, Math.max(4, leftBudget - 10)))} ${t.fg("dim", `${answered}/${total}`)}`;
+			const lead = `${styledIcon(t, ICONS.progress, "accent")}${t.fg("text", truncateAscii(this.model.request.title, Math.max(4, leftBudget - 10)))} ${t.fg("dim", `${answered}/${answerable}`)}`;
 			const gap = Math.max(1, innerWidth - visibleWidth(lead) - rightPlain.length);
 			const rightStart = 2 + visibleWidth(lead) + gap;
 			const rightRenderedParts: string[] = [];
@@ -818,7 +816,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		const out: string[] = [topBorder];
 
-		// Header row: icon + title + progress ... [Glimpse] [Fold]
+		// Header row: icon + title + progress ... [Glimpse] [Web] [Fold]
 		const headerRowIdx = out.length;
 		const rightPills: Array<{ label: string; action: string; tone: "accent" | "success" | "muted" | "dim" }> = [];
 		if (this.model.glimpseState === "open") {
@@ -826,10 +824,15 @@ export class InterviewTuiComponent implements Component, Focusable {
 		} else if (this.model.glimpseState === "closed") {
 			rightPills.push({ label: "[Glimpse]", action: "glimpse", tone: "muted" });
 		}
+		if (this.model.webState === "listening") {
+			rightPills.push({ label: "[Web live]", action: "web", tone: "success" });
+		} else if (this.model.webState === "stopped") {
+			rightPills.push({ label: "[Web]", action: "web", tone: "muted" });
+		}
 		rightPills.push({ label: "[Fold]", action: "collapse", tone: "dim" });
 
 		const rightPlain = rightPills.map((p) => p.label).join(" ");
-		const progressPlain = `${answered}/${total}`;
+		const progressPlain = `${answered}/${answerable}`;
 		const leadIcon = styledIcon(t, ICONS.progress, this.focused ? "accent" : "dim");
 		const leftBudget = Math.max(8, innerWidth - rightPlain.length - 1);
 		const titleBudget = Math.max(4, leftBudget - visibleWidth(leadIcon) - progressPlain.length - 2);
@@ -940,6 +943,15 @@ export class InterviewTuiComponent implements Component, Focusable {
 		if (q.context) {
 			for (const line of wrapMultiline(q.context, innerWidth, 2)) {
 				out.push(frameLine(t.fg("muted", line)));
+			}
+		}
+
+		if (q.media && q.media.length > 0) {
+			for (const block of q.media) {
+				out.push(frameLine(""));
+				for (const mLine of renderMediaBlockToTuiLines(block, t, innerWidth)) {
+					out.push(frameLine(mLine));
+				}
 			}
 		}
 
@@ -1065,6 +1077,8 @@ export class InterviewTuiComponent implements Component, Focusable {
 					),
 				);
 			}
+		} else if (q.type === "info") {
+			out.push(frameLine(t.fg("dim", "Read-only context panel · Press Enter or → to continue.")));
 		} else {
 			// Text question
 			const isEditing = this.model.inputMode === "custom";
@@ -1083,6 +1097,16 @@ export class InterviewTuiComponent implements Component, Focusable {
 			if (q.multiline) {
 				out.push(frameLine(t.fg("dim", "  Shift+Enter newline · Shift+Tab/Tab prev/next · Enter continue")));
 			}
+		}
+
+		if (draft.attachments.length > 0) {
+			out.push(frameLine(""));
+			const attNames = draft.attachments.map((a) => a.name).join(", ");
+			out.push(
+				frameLine(
+					`${styledIcon(t, ICONS.folder, "success")}${t.fg("success", `${draft.attachments.length} img attached:`)} ${t.fg("muted", truncateAscii(attNames, Math.max(8, innerWidth - 22)))}`,
+				),
+			);
 		}
 
 		// Per-question note row
@@ -1111,6 +1135,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		for (let i = 0; i < this.model.request.questions.length; i++) {
 			const q = this.model.request.questions[i]!;
+			if (q.type === "info") continue;
 			const draft = this.model.drafts[q.id];
 			const answered = isQuestionAnswered(q, draft);
 			const summary = formatAnswerSummary(q, answers[q.id]);
@@ -1143,18 +1168,10 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 
 		out.push(frameLine(""));
-		const cur = this.model.cursorByTab[this.model.activeTab] ?? 0;
-		const actions: Array<{ idx: number; label: string; tone: "success" | "dim" }> = [
-			{ idx: 0, label: "1. Submit answers", tone: "success" },
-			{ idx: 1, label: "2. Cancel", tone: "dim" },
-		];
-		for (const act of actions) {
-			const isCursor = cur === act.idx && this.model.inputMode === "navigate";
-			const rowIdx = out.length;
-			this.hitRegions.push({ row: rowIdx, x0: 2, x1: 2 + innerWidth, action: "submit_action", index: act.idx });
-			const pointer = isCursor ? t.fg("accent", "> ") : "  ";
-			out.push(frameLine(`${pointer}${paintTone(t, isCursor ? act.tone : "muted", act.label)}`));
-		}
+		const submitRowIdx = out.length;
+		const submitLabel = "> [Enter] Submit answers";
+		this.hitRegions.push({ row: submitRowIdx, x0: 2, x1: 2 + innerWidth, action: "submit_action", index: 0 });
+		out.push(frameLine(t.fg("success", submitLabel)));
 	}
 
 	private buildKeyHintLine(innerWidth: number, sep: string): string {
@@ -1166,13 +1183,16 @@ export class InterviewTuiComponent implements Component, Focusable {
 		} else if (this.model.inputMode === "custom") {
 			parts.push("Enter next", "Shift+Tab/Tab tabs", "Ctrl+S submit", "Esc back");
 		} else if (this.isOnSubmitTab()) {
-			parts.push("↑/↓ select", "Enter confirm", "←/→ tabs");
+			parts.push("Enter submit", "←/→ edit");
 			if (this.model.request.allowGlobalNote) parts.push("n note");
 			if (this.model.glimpseState === "closed" || this.model.glimpseState === "open") parts.push("g glimpse");
+			if (this.model.webState === "stopped" || this.model.webState === "listening") parts.push("w web");
 			parts.push("Esc cancel");
 		} else {
 			const q = this.activeQuestion();
-			if (q?.type === "multi") {
+			if (q?.type === "info") {
+				parts.push("Enter next", "←/→ tabs");
+			} else if (q?.type === "multi") {
 				parts.push("↑/↓ move", "Space toggle", "Enter next", "←/→ tabs", "n note");
 			} else if (q?.type === "confirm") {
 				parts.push("↑/↓ or y/n choose", "←/→ tabs", "m note");
@@ -1181,6 +1201,9 @@ export class InterviewTuiComponent implements Component, Focusable {
 			}
 			if (this.model.glimpseState === "closed" || this.model.glimpseState === "open") {
 				parts.push("g glimpse");
+			}
+			if (this.model.webState === "stopped" || this.model.webState === "listening") {
+				parts.push("w web");
 			}
 			parts.push("Ctrl+] fold", "Esc cancel");
 		}

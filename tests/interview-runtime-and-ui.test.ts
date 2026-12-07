@@ -702,12 +702,12 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		comp.handleInput("\x1b[1;3:1D"); // Kitty Alt+Left -> back to Q1!
 		assert.equal(comp.getModel().activeTab, 0, "Alt+Left must return to previous question");
 
-		// 3. Submit tab has ONLY Submit & Cancel (no Decline clutter!)
+		// 3. Submit tab has ONLY clean Submit action (no Decline or Cancel menu clutter!)
 		model = reduceInterview(model, { type: "focus_tab", tabIndex: req.questions.length });
 		comp.setModel(model);
 		const submitPlain = comp.render(100).map(stripVTControlCharacters).join("\n");
-		assert.match(submitPlain, /1\. Submit answers/);
-		assert.match(submitPlain, /2\. Cancel/);
+		assert.match(submitPlain, /> \[Enter\] Submit answers/);
+		assert.equal(/2\. Cancel/.test(submitPlain), false, "Submit tab must not display a 2. Cancel picker row");
 		assert.equal(/Decline/i.test(submitPlain), false, "Submit tab must not display a Decline option");
 
 		// 4. Two-step Esc guard when user has unsaved answers: first Esc warns, second Esc cancels!

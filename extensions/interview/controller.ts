@@ -5,7 +5,9 @@ import {
 	type InterviewConfig,
 	probeInterviewCapabilities,
 } from "./config.ts";
+import type { GlimpseGuestMessage } from "./glimpse-html.ts";
 import { GlimpseSurface } from "./glimpse-surface.ts";
+import { resolveRequestMedia } from "./media.ts";
 import type { InterviewOutcome, InterviewRequest } from "./schema.ts";
 import {
 	createInitialModel,
@@ -20,6 +22,7 @@ import {
 } from "./state.ts";
 import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "./rpc-fallback.ts";
 import { InterviewTuiComponent } from "./tui-surface.ts";
+import { LoopbackWebSurface, type WebSurfaceStartInfo } from "./web-surface.ts";
 
 /**
  * In-process FIFO serialization queue backing `executionMode: "sequential"`.
@@ -89,6 +92,8 @@ export interface RunInterviewOptions {
 	initialDraft?: SerializableDraftSnapshot;
 	onDraftSaved?: (request: InterviewRequest, snapshot: SerializableDraftSnapshot, hasContent: boolean) => void;
 	onDraftCleared?: (request: InterviewRequest) => void;
+	onSaveSnapshot?: (request: InterviewRequest, outcomePreview: InterviewOutcome) => string | undefined;
+	onWebStarted?: (info: WebSurfaceStartInfo) => void;
 	getOccludedRightCols?: () => number;
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
@@ -134,9 +139,10 @@ function buildOutcomeFromModel(model: InterviewModel, startedAtMonoMs: number): 
  * Structured-Concurrency coordinator for a single `pi-interview` elicitation call.
  *
  * - Enforces FIFO prompt serialization via `InterviewQueue`
- * - Performs runtime Capability Negotiation (`tui+glimpse` -> `tui` -> `rpc` -> `noninteractive`)
- * - Owns both TUI and optional Glimpse surfaces inside one parent cancellation scope:
- *   whichever surface settles first (or external `AbortSignal`) atomically tears down the sibling surface.
+ * - Resolves offline media (local images -> base64 data URIs, Mermaid -> ASCII lines)
+ * - Performs runtime Capability Negotiation (`tui+glimpse` / `tui+web` -> `tui` -> `rpc` -> `noninteractive`)
+ * - Owns TUI, optional Glimpse native WebView, and optional loopback HTTP/SSE browser surfaces inside
+ *   one parent cancellation scope: whichever settles first (or external `AbortSignal`) tears down all siblings.
  */
 export async function runInterview(
 	request: InterviewRequest,
@@ -192,13 +198,14 @@ export async function runInterview(
 			return runNoninteractiveInterviewFallback(request, options.config, startedAtMonoMs);
 		}
 
-		return await runTuiWithOptionalGlimpse(request, ctx, caps, options, startedAtMonoMs);
+		const enrichedRequest = await resolveRequestMedia(request, options.cwd ?? process.cwd());
+		return await runTuiWithOptionalSurfaces(enrichedRequest, ctx, caps, options, startedAtMonoMs);
 	} finally {
 		queue?.release();
 	}
 }
 
-async function runTuiWithOptionalGlimpse(
+async function runTuiWithOptionalSurfaces(
 	request: InterviewRequest,
 	ctx: Pick<ExtensionContext, "ui">,
 	caps: InterviewCapabilities,
@@ -208,6 +215,7 @@ async function runTuiWithOptionalGlimpse(
 	let model = createInitialModel(request, {
 		preselectRecommended: options.config.preselectRecommended,
 		glimpseAvailable: caps.glimpseAvailable,
+		webAvailable: caps.webAvailable,
 	});
 	if (options.initialDraft) {
 		model = hydrateDraftSnapshot(model, options.initialDraft);
@@ -221,13 +229,21 @@ async function runTuiWithOptionalGlimpse(
 
 	let activeTui: InterviewTuiComponent | undefined;
 	let activeGlimpse: GlimpseSurface | undefined;
+	let activeWeb: LoopbackWebSurface | undefined;
 	let doneFn: ((result: InterviewOutcome) => void) | undefined;
 	let settled = false;
 
-	const teardownChildren = (): void => {
+	const teardownChildren = (settledAction?: string): void => {
 		const g = activeGlimpse;
 		activeGlimpse = undefined;
 		g?.dispose();
+
+		const w = activeWeb;
+		activeWeb = undefined;
+		if (w) {
+			if (settledAction) w.notifySettled(settledAction);
+			w.dispose();
+		}
 	};
 
 	const settle = (outcome: InterviewOutcome): void => {
@@ -238,13 +254,13 @@ async function runTuiWithOptionalGlimpse(
 		} else if (outcome.action === "cancel") {
 			options.onDraftSaved?.(request, serializeDraftSnapshot(model), hasAnyDraftContent(model));
 		}
-		teardownChildren();
+		teardownChildren(outcome.action);
 		const done = doneFn;
 		doneFn = undefined;
 		done?.(outcome);
 	};
 
-	const dispatch = (msg: InterviewMsg, source: "tui" | "glimpse" | "host" = "tui"): void => {
+	const dispatch = (msg: InterviewMsg, source: "tui" | "glimpse" | "web" | "host" = "tui"): void => {
 		if (settled) return;
 		const next = reduceInterview(model, msg);
 		model = next;
@@ -255,18 +271,91 @@ async function runTuiWithOptionalGlimpse(
 			return;
 		}
 
+		const hasErrors = Object.keys(model.validationErrors).length > 0;
 		if (activeGlimpse?.isOpen()) {
-			const hasErrors = Object.keys(model.validationErrors).length > 0;
 			if (source === "glimpse" && !hasErrors) {
 				activeGlimpse.markExternalRevision(model.revision);
 			} else {
 				activeGlimpse.pushModel(model, hasErrors);
 			}
 		}
+		if (activeWeb?.isListening()) {
+			if (source === "web" && !hasErrors) {
+				activeWeb.markExternalRevision(model.revision, model);
+			} else {
+				activeWeb.pushModel(model, hasErrors);
+			}
+		}
 	};
 
-	const appearance: "dark" | "light" =
-		ctx.ui.theme?.appearance === "light" ? "light" : "dark";
+	const appearance: "dark" | "light" = ctx.ui.theme?.appearance === "light" ? "light" : "dark";
+
+	const handleExternalGuestMessage = (gMsg: GlimpseGuestMessage, surfaceKind: "glimpse" | "web"): void => {
+		if (settled) return;
+		switch (gMsg.type) {
+			case "sync":
+				dispatch(
+					{
+						type: "apply_external_draft",
+						drafts: gMsg.drafts,
+						globalNote: gMsg.globalNote,
+						activeTab: gMsg.activeTab,
+					},
+					surfaceKind,
+				);
+				break;
+			case "submit":
+				dispatch(
+					{
+						type: "apply_external_draft",
+						drafts: gMsg.drafts,
+						globalNote: gMsg.globalNote,
+					},
+					surfaceKind,
+				);
+				dispatch({ type: "submit", surface: surfaceKind }, surfaceKind);
+				break;
+			case "decline":
+				dispatch({ type: "decline", surface: surfaceKind, reason: gMsg.reason }, surfaceKind);
+				break;
+			case "cancel":
+				dispatch(
+					{
+						type: "cancel",
+						surface: surfaceKind,
+						reason: gMsg.reason ?? (surfaceKind === "web" ? "Cancelled in Web UI" : "Cancelled in Glimpse"),
+					},
+					surfaceKind,
+				);
+				break;
+			case "save_snapshot": {
+				const previewOutcome: InterviewOutcome = {
+					action: "accept",
+					surface: surfaceKind,
+					answers: extractAcceptedAnswers(model),
+					...(model.globalNote.trim() ? { globalNote: model.globalNote.trim() } : {}),
+					elapsedMs: Math.max(0, Math.round(performance.now() - startedAtMonoMs)),
+				};
+				const savedPath = options.onSaveSnapshot?.(request, previewOutcome);
+				dispatch(
+					{
+						type: "set_status_note",
+						note: savedPath ? `Saved HTML snapshot: ${savedPath}` : "Snapshot handler unavailable.",
+					},
+					"host",
+				);
+				break;
+			}
+			case "close_window":
+				if (surfaceKind === "glimpse" && activeGlimpse) {
+					const g = activeGlimpse;
+					activeGlimpse = undefined;
+					g.dispose();
+					dispatch({ type: "glimpse_status", state: "closed" }, "host");
+				}
+				break;
+		}
+	};
 
 	const openGlimpse = (): void => {
 		if (settled) return;
@@ -283,45 +372,7 @@ async function runTuiWithOptionalGlimpse(
 			caps.glimpseModule,
 			options.config,
 			{
-				onGuestMessage: (gMsg) => {
-					if (settled) return;
-					switch (gMsg.type) {
-						case "sync":
-							dispatch(
-								{
-									type: "apply_external_draft",
-									drafts: gMsg.drafts,
-									globalNote: gMsg.globalNote,
-									activeTab: gMsg.activeTab,
-								},
-								"glimpse",
-							);
-							break;
-						case "submit":
-							dispatch(
-								{
-									type: "apply_external_draft",
-									drafts: gMsg.drafts,
-									globalNote: gMsg.globalNote,
-								},
-								"glimpse",
-							);
-							dispatch({ type: "submit", surface: "glimpse" }, "glimpse");
-							break;
-						case "decline":
-							dispatch({ type: "decline", surface: "glimpse", reason: gMsg.reason }, "glimpse");
-							break;
-						case "cancel":
-							dispatch({ type: "cancel", surface: "glimpse", reason: gMsg.reason ?? "Cancelled in Glimpse" }, "glimpse");
-							break;
-						case "close_window":
-							// Explicit handoff back to TUI — closes Glimpse ONLY, preserving all drafts!
-							if (activeGlimpse === surface) activeGlimpse = undefined;
-							surface.dispose();
-							dispatch({ type: "glimpse_status", state: "closed" }, "host");
-							break;
-					}
-				},
+				onGuestMessage: (gMsg) => handleExternalGuestMessage(gMsg, "glimpse"),
 				onWindowClosed: () => {
 					if (activeGlimpse === surface) activeGlimpse = undefined;
 					if (!settled) {
@@ -344,6 +395,62 @@ async function runTuiWithOptionalGlimpse(
 			activeGlimpse = surface;
 			dispatch({ type: "glimpse_status", state: "open" }, "host");
 		}
+	};
+
+	const openWeb = (): void => {
+		if (settled) return;
+		if (!caps.webAvailable) {
+			dispatch({ type: "set_status_note", note: "Web UI disabled by config (web=off)." }, "host");
+			return;
+		}
+		if (activeWeb?.isListening()) {
+			const info = activeWeb.getInfo();
+			if (info) {
+				dispatch({ type: "web_status", state: "listening", url: info.url, sshHint: info.sshHint }, "host");
+			}
+			return;
+		}
+
+		const web = new LoopbackWebSurface({
+			appearance,
+			preferredPort: options.config.webPort,
+			isRemote: caps.isRemote,
+			env: options.env,
+			callbacks: {
+				onGuestMessage: (gMsg) => handleExternalGuestMessage(gMsg, "web"),
+				onError: (errMsg) => {
+					if (!settled) {
+						dispatch({ type: "web_status", state: "error", error: errMsg }, "host");
+					}
+				},
+			},
+		});
+		activeWeb = web;
+
+		void web
+			.start(model)
+			.then((info) => {
+				if (settled || activeWeb !== web) {
+					web.dispose();
+					return;
+				}
+				options.onWebStarted?.(info);
+				dispatch({ type: "web_status", state: "listening", url: info.url, sshHint: info.sshHint }, "host");
+			})
+			.catch((err) => {
+				if (activeWeb === web) activeWeb = undefined;
+				web.dispose();
+				if (!settled) {
+					dispatch(
+						{
+							type: "web_status",
+							state: "error",
+							error: err instanceof Error ? err.message : String(err),
+						},
+						"host",
+					);
+				}
+			});
 	};
 
 	const onExternalAbort = (): void => {
@@ -372,6 +479,7 @@ async function runTuiWithOptionalGlimpse(
 					callbacks: {
 						dispatch: (m) => dispatch(m, "tui"),
 						onOpenGlimpse: () => openGlimpse(),
+						onOpenWeb: () => openWeb(),
 					},
 					getOccludedRightCols: options.getOccludedRightCols,
 				});
@@ -380,9 +488,15 @@ async function runTuiWithOptionalGlimpse(
 				const shouldAutoOpenGlimpse =
 					caps.glimpseAvailable &&
 					(options.config.glimpse === "auto" || request.surface === "glimpse");
-				if (shouldAutoOpenGlimpse) {
+				const shouldAutoOpenWeb =
+					caps.webAvailable &&
+					(caps.shouldAutoStartWeb || request.surface === "web");
+
+				if (shouldAutoOpenGlimpse || shouldAutoOpenWeb) {
 					queueMicrotask(() => {
-						if (!settled) openGlimpse();
+						if (settled) return;
+						if (shouldAutoOpenGlimpse) openGlimpse();
+						if (shouldAutoOpenWeb) openWeb();
 					});
 				}
 
@@ -419,7 +533,6 @@ async function runTuiWithOptionalGlimpse(
 			return result;
 		}
 
-		// Defensive fallback if a host returns undefined from custom()
 		return {
 			action: "cancel",
 			surface: "tui",

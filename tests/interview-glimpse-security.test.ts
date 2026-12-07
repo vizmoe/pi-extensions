@@ -41,9 +41,9 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 		assert.ok(nonce.length >= 16);
 		assert.ok(
 			html.includes(
-				`default-src &#39;none&#39;; style-src &#39;nonce-${nonce}&#39;; script-src &#39;nonce-${nonce}&#39;; img-src data:; frame-src &#39;none&#39;; object-src &#39;none&#39;; base-uri &#39;none&#39;; form-action &#39;none&#39;`,
+				`default-src &#39;none&#39;; style-src &#39;nonce-${nonce}&#39;; script-src &#39;nonce-${nonce}&#39;; img-src data:; object-src &#39;none&#39;; base-uri &#39;none&#39;; form-action &#39;none&#39;; frame-src about:`,
 			),
-			"CSP meta tag must lock down default-src, script-src/style-src nonce, frame-src, object-src, base-uri, form-action",
+			"CSP meta tag must lock down default-src, script-src/style-src nonce, object-src, base-uri, form-action, and frame-src",
 		);
 		assert.ok(html.includes(`<style nonce="${nonce}">`));
 		assert.ok(html.includes(`<script nonce="${nonce}">`));
