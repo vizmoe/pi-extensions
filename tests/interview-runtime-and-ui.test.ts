@@ -683,20 +683,24 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		comp.handleInput("\x1bOA"); // Application cursor mode Up
 		assert.equal(model.cursorByTab[0], 0, "SS3 Up arrow must move cursor up");
 
-		// 2. Kitty Enter selects Q1 and advances to Q2, then Kitty Left & Shift+Tab return to previous question!
-		comp.handleInput("\x1b[13;1:1u"); // Kitty press Enter
-		assert.equal(model.activeTab, 1);
-		assert.equal(model.drafts.strategy!.singleSelected, "lru");
+		// 2. Kitty Space & Enter both select Q1 and auto-advance to Q2, then Kitty Left & Shift+Tab return to previous question!
+		comp.handleInput("\x1b[32;1:1u"); // Kitty Space selects Q1 and advances to Q2
+		assert.equal(comp.getModel().activeTab, 1, "Space on single-select must auto-advance to next question");
+		assert.equal(comp.getModel().drafts.strategy!.singleSelected, "lru");
 		comp.handleInput("\x1b[1;1:1D"); // Kitty press Left -> previous question (Q1)
-		assert.equal(model.activeTab, 0, "Kitty Left arrow must go back to previous question");
+		assert.equal(comp.getModel().activeTab, 0, "Kitty Left arrow must go back to previous question");
+		comp.handleInput("\x1b[13;1:1u"); // Kitty press Enter -> selects Q1 and advances to Q2
+		assert.equal(comp.getModel().activeTab, 1);
+		comp.handleInput("\x1b[1;1:1D"); // Back to Q1
+		assert.equal(comp.getModel().activeTab, 0);
 		comp.handleInput("\x1b[1;1:1C"); // Kitty press Right -> next question (Q2)
-		assert.equal(model.activeTab, 1, "Kitty Right arrow must advance to next question");
+		assert.equal(comp.getModel().activeTab, 1, "Kitty Right arrow must advance to next question");
 		comp.handleInput("\x1b[9;1:1u"); // Kitty press Tab -> Q3 (text)
-		assert.equal(model.activeTab, 2);
+		assert.equal(comp.getModel().activeTab, 2);
 		comp.handleInput("\x1b[9;2:1u"); // Kitty press Shift+Tab inside text tab -> back to Q2!
-		assert.equal(model.activeTab, 1, "Kitty Shift+Tab must return to previous question even from text tab");
+		assert.equal(comp.getModel().activeTab, 1, "Kitty Shift+Tab must return to previous question even from text tab");
 		comp.handleInput("\x1b[1;3:1D"); // Kitty Alt+Left -> back to Q1!
-		assert.equal(model.activeTab, 0, "Alt+Left must return to previous question");
+		assert.equal(comp.getModel().activeTab, 0, "Alt+Left must return to previous question");
 
 		// 3. Submit tab has ONLY Submit & Cancel (no Decline clutter!)
 		model = reduceInterview(model, { type: "focus_tab", tabIndex: req.questions.length });

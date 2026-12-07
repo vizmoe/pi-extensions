@@ -549,12 +549,11 @@ export class InterviewTuiComponent implements Component, Focusable {
 				return;
 			}
 			if (q.type === "single" && cur < q.options.length) {
-				const opt = q.options[cur]!;
-				this.callbacks.dispatch({ type: "select_single", questionId: q.id, value: opt.value, advance: false });
+				this.activateQuestionRow(q, cur);
 				return;
 			}
 			if (q.type === "confirm" && (cur === 0 || cur === 1)) {
-				this.callbacks.dispatch({ type: "set_confirm", questionId: q.id, confirmed: cur === 0, advance: false });
+				this.activateQuestionRow(q, cur);
 				return;
 			}
 		}
@@ -819,13 +818,9 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		const out: string[] = [topBorder];
 
-		// Header row: icon + title + progress ... [< Prev] [Next >] [Glimpse] [Fold]
+		// Header row: icon + title + progress ... [Glimpse] [Fold]
 		const headerRowIdx = out.length;
 		const rightPills: Array<{ label: string; action: string; tone: "accent" | "success" | "muted" | "dim" }> = [];
-		if (total > 1) {
-			rightPills.push({ label: "[<]", action: "prev_tab", tone: "dim" });
-			rightPills.push({ label: "[>]", action: "next_tab", tone: "dim" });
-		}
 		if (this.model.glimpseState === "open") {
 			rightPills.push({ label: "[Glimpse live]", action: "glimpse", tone: "success" });
 		} else if (this.model.glimpseState === "closed") {
@@ -987,6 +982,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 				if (opt.description) {
 					const descLines = wrapMultiline(opt.description, Math.max(8, innerWidth - 7), 2);
 					for (const dl of descLines) {
+						this.hitRegions.push({ row: out.length, x0: 2, x1: 2 + innerWidth, action: "option", index: i });
 						out.push(frameLine(`       ${t.fg("dim", dl)}`));
 					}
 				}
@@ -1168,20 +1164,20 @@ export class InterviewTuiComponent implements Component, Focusable {
 		if (this.model.inputMode === "note" || this.model.inputMode === "global_note") {
 			parts.push("Enter save note", "Esc back");
 		} else if (this.model.inputMode === "custom") {
-			parts.push("Enter next", "Shift+Tab/Tab prev/next", "Ctrl+S submit", "Esc back");
+			parts.push("Enter next", "Shift+Tab/Tab tabs", "Ctrl+S submit", "Esc back");
 		} else if (this.isOnSubmitTab()) {
-			parts.push("↑/↓ select", "Enter confirm", "←/Shift+Tab prev");
+			parts.push("↑/↓ select", "Enter confirm", "←/→ tabs");
 			if (this.model.request.allowGlobalNote) parts.push("n note");
 			if (this.model.glimpseState === "closed" || this.model.glimpseState === "open") parts.push("g glimpse");
 			parts.push("Esc cancel");
 		} else {
 			const q = this.activeQuestion();
 			if (q?.type === "multi") {
-				parts.push("↑/↓ move", "Space toggle", "Enter next", "←/→ prev/next", "n note");
+				parts.push("↑/↓ move", "Space toggle", "Enter next", "←/→ tabs", "n note");
 			} else if (q?.type === "confirm") {
-				parts.push("↑/↓ or y/n choose", "←/→ prev/next", "m note");
+				parts.push("↑/↓ or y/n choose", "←/→ tabs", "m note");
 			} else {
-				parts.push("↑/↓ select", "Enter next", "←/→ prev/next", "n note");
+				parts.push("↑/↓ select", "Enter/Space next", "←/→ tabs", "n note");
 			}
 			if (this.model.glimpseState === "closed" || this.model.glimpseState === "open") {
 				parts.push("g glimpse");

@@ -345,6 +345,7 @@ main {
   gap: 10px;
 }
 .q-card.has-error { border-color: var(--error); }
+.q-card.is-active { border-color: var(--accent); }
 .q-head {
   display: flex;
   align-items: baseline;
@@ -615,7 +616,9 @@ footer {
       const draft = ensureDraft(q);
       const errMsg = state.validationErrors ? state.validationErrors[q.id] : undefined;
 
-      const card = el("section", "q-card" + (errMsg ? " has-error" : ""));
+      const isActiveCard = state.activeTab === i;
+      const card = el("section", "q-card" + (errMsg ? " has-error" : isActiveCard ? " is-active" : ""));
+      card.dataset.qindex = String(i);
       const head = el("div", "q-head");
       head.appendChild(el("span", "q-tag", (i + 1) + ". " + q.label));
       const metaParts = [q.type];
@@ -780,6 +783,21 @@ footer {
     }
   }
 
+  function focusActiveQuestionCard(shouldFocusInput) {
+    const root = document.getElementById("questions-root");
+    if (!root) return;
+    const targetCard = root.querySelector('[data-qindex="' + state.activeTab + '"]');
+    if (targetCard && typeof targetCard.scrollIntoView === "function") {
+      targetCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      if (shouldFocusInput) {
+        const textField = targetCard.querySelector('[data-field="text"]');
+        if (textField && typeof textField.focus === "function") {
+          textField.focus();
+        }
+      }
+    }
+  }
+
   document.addEventListener("click", function (ev) {
     const target = ev.target && ev.target.closest ? ev.target.closest("[data-action]") : null;
     if (!target) return;
@@ -788,38 +806,46 @@ footer {
     const val = target.dataset.val;
 
     if (action === "pick_single" && qid) {
-      const q = state.request.questions.find(function (x) { return x.id === qid; });
-      if (!q) return;
+      const qIdx = state.request.questions.findIndex(function (x) { return x.id === qid; });
+      if (qIdx < 0) return;
+      const q = state.request.questions[qIdx];
       const d = ensureDraft(q);
       d.singleSelected = val;
       d.customEnabled = false;
       if (state.validationErrors) delete state.validationErrors[qid];
+      state.activeTab = Math.min(state.request.questions.length, qIdx + 1);
       render();
       syncToHost();
+      focusActiveQuestionCard(true);
       return;
     }
 
     if (action === "toggle_multi" && qid) {
-      const q = state.request.questions.find(function (x) { return x.id === qid; });
-      if (!q) return;
+      const qIdx = state.request.questions.findIndex(function (x) { return x.id === qid; });
+      if (qIdx < 0) return;
+      const q = state.request.questions[qIdx];
       const d = ensureDraft(q);
       const idx = d.multiSelected.indexOf(val);
       if (idx >= 0) d.multiSelected.splice(idx, 1);
       else d.multiSelected.push(val);
       if (state.validationErrors) delete state.validationErrors[qid];
+      state.activeTab = qIdx;
       render();
       syncToHost();
       return;
     }
 
     if (action === "set_confirm" && qid) {
-      const q = state.request.questions.find(function (x) { return x.id === qid; });
-      if (!q) return;
+      const qIdx = state.request.questions.findIndex(function (x) { return x.id === qid; });
+      if (qIdx < 0) return;
+      const q = state.request.questions[qIdx];
       const d = ensureDraft(q);
       d.confirmed = val === "true";
       if (state.validationErrors) delete state.validationErrors[qid];
+      state.activeTab = Math.min(state.request.questions.length, qIdx + 1);
       render();
       syncToHost();
+      focusActiveQuestionCard(true);
       return;
     }
 
@@ -894,8 +920,12 @@ footer {
 
   window.__piInterviewApplyState = function (nextPayload) {
     if (!nextPayload || nextPayload.version !== 1) return;
+    const tabChanged = nextPayload.activeTab !== state.activeTab;
     state = nextPayload;
     render();
+    if (tabChanged) {
+      focusActiveQuestionCard(false);
+    }
   };
 
   render();
