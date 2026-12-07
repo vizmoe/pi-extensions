@@ -289,6 +289,92 @@ export interface CapabilityProbeOptions {
 	pathExists?: (path: string) => boolean;
 }
 
+interface GlimpseProbeResult {
+	available: boolean;
+	reason: string;
+	module?: GlimpseModuleLike;
+}
+
+function getGlimpseSkipReason(
+	options: CapabilityProbeOptions,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+	isRemote: boolean,
+	tuiSupported: boolean,
+): string | undefined {
+	if (!tuiSupported) {
+		return `Glimpse enhancement requires interactive TUI mode (current mode: ${options.mode}).`;
+	}
+	if (options.config.glimpse === "off") {
+		return "Disabled by config (glimpse=off).";
+	}
+	if (isRemote) {
+		return "Skipped in remote SSH/mosh session (use loopback Web UI + SSH tunnel instead).";
+	}
+	if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
+		return "Skipped on headless Linux session (DISPLAY and WAYLAND_DISPLAY are unset).";
+	}
+	if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
+		return `Unsupported desktop platform for Glimpse (${platform}).`;
+	}
+	return undefined;
+}
+
+async function probeGlimpseCapability(
+	options: CapabilityProbeOptions,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+	pathExists: (path: string) => boolean,
+	isRemote: boolean,
+	tuiSupported: boolean,
+): Promise<GlimpseProbeResult> {
+	const skipReason = getGlimpseSkipReason(options, env, platform, isRemote, tuiSupported);
+	if (skipReason) {
+		return { available: false, reason: skipReason };
+	}
+
+	const loader = options.glimpseLoader ?? (() => defaultGlimpseLoader(resolvePiAgentDir(env), options.cwd));
+	const loaded = await loader();
+	if (!loaded) {
+		return {
+			available: false,
+			reason: "Optional package 'glimpseui' is not installed (install with: pi install npm:glimpseui).",
+		};
+	}
+
+	try {
+		const hostInfo = loaded.getNativeHostInfo?.();
+		if (hostInfo && hostInfo.platform !== "linux-chromium" && !pathExists(hostInfo.path)) {
+			const hintSuffix = hostInfo.buildHint ? ` (${hostInfo.buildHint})` : "";
+			return { available: false, reason: `glimpseui binary missing at ${hostInfo.path}${hintSuffix}.` };
+		}
+		return {
+			available: true,
+			module: loaded,
+			reason: hostInfo ? `Available (${hostInfo.platform}).` : "Available.",
+		};
+	} catch (err) {
+		return {
+			available: false,
+			reason: `glimpseui host check failed: ${err instanceof Error ? err.message : String(err)}`,
+		};
+	}
+}
+
+function selectRecommendedTransport(
+	tuiSupported: boolean,
+	rpcDialogSupported: boolean,
+	glimpseAvailable: boolean,
+	glimpseMode: InterviewConfig["glimpse"],
+	shouldAutoStartWeb: boolean,
+): InterviewCapabilities["recommendedTransport"] {
+	if (tuiSupported) {
+		if (glimpseAvailable && glimpseMode === "auto") return "tui+glimpse";
+		return shouldAutoStartWeb ? "tui+web" : "tui";
+	}
+	return rpcDialogSupported ? "rpc" : "noninteractive";
+}
+
 /**
  * Runtime Capability Negotiation across Pi's 4 execution modes (`tui`, `rpc`, `json`, `print`),
  * SSH/headless display detection, optional `glimpseui` native binary, and pure-Node loopback web surface.
@@ -301,60 +387,18 @@ export async function probeInterviewCapabilities(options: CapabilityProbeOptions
 	const tuiSupported = options.mode === "tui" && options.hasUI;
 	const rpcDialogSupported = options.mode === "rpc" && options.hasUI;
 
-	let glimpseAvailable = false;
-	let glimpseReason = "Disabled by config (glimpse=off).";
-	let glimpseModule: GlimpseModuleLike | undefined;
-
-	if (!tuiSupported) {
-		glimpseReason = `Glimpse enhancement requires interactive TUI mode (current mode: ${options.mode}).`;
-	} else if (options.config.glimpse === "off") {
-		glimpseReason = "Disabled by config (glimpse=off).";
-	} else if (isRemote) {
-		glimpseReason = "Skipped in remote SSH/mosh session (use loopback Web UI + SSH tunnel instead).";
-	} else if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
-		glimpseReason = "Skipped on headless Linux session (DISPLAY and WAYLAND_DISPLAY are unset).";
-	} else if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
-		glimpseReason = `Unsupported desktop platform for Glimpse (${platform}).`;
-	} else {
-		const loader = options.glimpseLoader ?? (() => defaultGlimpseLoader(resolvePiAgentDir(env), options.cwd));
-		const loaded = await loader();
-		if (!loaded) {
-			glimpseReason = "Optional package 'glimpseui' is not installed (install with: pi install npm:glimpseui).";
-		} else {
-			try {
-				const hostInfo = loaded.getNativeHostInfo?.();
-				if (hostInfo && hostInfo.platform !== "linux-chromium" && !pathExists(hostInfo.path)) {
-					glimpseReason = `glimpseui binary missing at ${hostInfo.path}${hostInfo.buildHint ? ` (${hostInfo.buildHint})` : ""}.`;
-				} else {
-					glimpseAvailable = true;
-					glimpseModule = loaded;
-					glimpseReason = hostInfo ? `Available (${hostInfo.platform}).` : "Available.";
-				}
-			} catch (err) {
-				glimpseReason = `glimpseui host check failed: ${err instanceof Error ? err.message : String(err)}`;
-			}
-		}
-	}
-
+	const glimpse = await probeGlimpseCapability(options, env, platform, pathExists, isRemote, tuiSupported);
 	const webAvailable = tuiSupported && options.config.web !== "off";
 	const shouldAutoStartWeb =
 		webAvailable &&
-		(options.config.web === "always" || (options.config.web === "auto" && (isRemote || !glimpseAvailable)));
-
-	let recommendedTransport: InterviewCapabilities["recommendedTransport"];
-	if (tuiSupported) {
-		if (glimpseAvailable && options.config.glimpse === "auto") {
-			recommendedTransport = "tui+glimpse";
-		} else if (shouldAutoStartWeb) {
-			recommendedTransport = "tui+web";
-		} else {
-			recommendedTransport = "tui";
-		}
-	} else if (rpcDialogSupported) {
-		recommendedTransport = "rpc";
-	} else {
-		recommendedTransport = "noninteractive";
-	}
+		(options.config.web === "always" || (options.config.web === "auto" && (isRemote || !glimpse.available)));
+	const recommendedTransport = selectRecommendedTransport(
+		tuiSupported,
+		rpcDialogSupported,
+		glimpse.available,
+		options.config.glimpse,
+		shouldAutoStartWeb,
+	);
 
 	return {
 		mode: options.mode,
@@ -362,9 +406,9 @@ export async function probeInterviewCapabilities(options: CapabilityProbeOptions
 		isRemote,
 		tuiSupported,
 		rpcDialogSupported,
-		glimpseAvailable,
-		glimpseReason,
-		...(glimpseModule ? { glimpseModule } : {}),
+		glimpseAvailable: glimpse.available,
+		glimpseReason: glimpse.reason,
+		...(glimpse.module ? { glimpseModule: glimpse.module } : {}),
 		webAvailable,
 		shouldAutoStartWeb,
 		recommendedTransport,

@@ -10,6 +10,59 @@ import json
 from typing import Any
 
 
+def _format_diff_cell(result: dict[str, Any], baseline_updated: bool) -> str:
+    diff = result.get("diff")
+    if not diff:
+        return "baseline seeded" if baseline_updated else "no baseline"
+    if diff["changedPixels"] == 0:
+        return "0.00% (identical)"
+    tag = " *(live)*" if not result["deterministic"] else ""
+    return f"{diff['diffPercent']:.2f}%{tag}"
+
+
+def _render_scenario_section(result: dict[str, Any]) -> list[str]:
+    section: list[str] = [
+        "---",
+        "",
+        f"## {result['id']} · {result['title']} (`{result['cols']} cols`)",
+        "",
+        f"{result['subtitle']} — {result['notes']}",
+        "",
+        f"![{result['id']} {result['title']}]({result['image']})",
+        "",
+    ]
+    diff = result.get("diff")
+    if diff and diff.get("diffImage"):
+        section.extend(
+            [
+                f"<details><summary>Pixel Diff vs Baseline ({diff['diffPercent']:.2f}% · {diff['changedPixels']} px)</summary>",
+                "",
+                f"![{result['id']} Diff]({diff['diffImage']})",
+                "",
+                "</details>",
+                "",
+            ]
+        )
+    checks_str = " · ".join(
+        f"{'PASS' if c['ok'] else 'FAIL'} {c['label']} ({c['detail']})"
+        for c in result["checks"]
+    )
+    section.append(f"- **Audits**: {checks_str}")
+    if result.get("footerLines"):
+        section.extend(
+            [
+                "<details><summary>Captured Footer Text</summary>",
+                "",
+                "```text",
+                *result["footerLines"],
+                "```",
+                "</details>",
+            ]
+        )
+    section.append("")
+    return section
+
+
 def render_markdown_report(
     run_meta: dict[str, Any], results: list[dict[str, Any]]
 ) -> str:
@@ -18,12 +71,14 @@ def render_markdown_report(
     changed = sum(
         1 for r in results if (r.get("diff") or {}).get("changedPixels", 0) > 0
     )
+    dirty_tag = " (dirty)" if run_meta["gitDirty"] else ""
+    baseline_updated = bool(run_meta.get("baselineUpdated"))
 
     lines: list[str] = [
         "# Pi Extensions Visual Verification Report",
         "",
         f"- **Timestamp**: `{run_meta['timestamp']}`",
-        f"- **Branch / Commit**: `{run_meta['gitBranch']}` @ `{run_meta['gitSha']}`{' (dirty)' if run_meta['gitDirty'] else ''}",
+        f"- **Branch / Commit**: `{run_meta['gitBranch']}` @ `{run_meta['gitSha']}`{dirty_tag}",
         f"- **Pi Version**: `{run_meta['piVersion']}`",
         f"- **Font**: `{run_meta['fontName']} {run_meta['fontSize']:g}pt` (2x Retina CoreText)",
         f"- **Selection**: {run_meta['selectionReason']}",
@@ -36,16 +91,7 @@ def render_markdown_report(
 
     for r in results:
         audit_badge = "PASS" if r["passed"] else "FAIL"
-        diff = r.get("diff")
-        if not diff:
-            diff_str = (
-                "baseline seeded" if run_meta.get("baselineUpdated") else "no baseline"
-            )
-        elif diff["changedPixels"] == 0:
-            diff_str = "0.00% (identical)"
-        else:
-            tag = " *(live)*" if not r["deterministic"] else ""
-            diff_str = f"{diff['diffPercent']:.2f}%{tag}"
+        diff_str = _format_diff_cell(r, baseline_updated)
         lines.append(
             f"| `{r['id']}` | {r['title']} | {r['cols']} | **{audit_badge}** | {diff_str} | {r['durationSec']:.1f}s |"
         )
@@ -53,43 +99,7 @@ def render_markdown_report(
     lines.append("")
 
     for r in results:
-        lines.extend(
-            [
-                "---",
-                "",
-                f"## {r['id']} · {r['title']} (`{r['cols']} cols`)",
-                "",
-                f"{r['subtitle']} — {r['notes']}",
-                "",
-                f"![{r['id']} {r['title']}]({r['image']})",
-                "",
-            ]
-        )
-        diff = r.get("diff")
-        if diff and diff.get("diffImage"):
-            lines.extend(
-                [
-                    f"<details><summary>Pixel Diff vs Baseline ({diff['diffPercent']:.2f}% · {diff['changedPixels']} px)</summary>",
-                    "",
-                    f"![{r['id']} Diff]({diff['diffImage']})",
-                    "",
-                    "</details>",
-                    "",
-                ]
-            )
-        checks_str = " · ".join(
-            f"{'PASS' if c['ok'] else 'FAIL'} {c['label']} ({c['detail']})"
-            for c in r["checks"]
-        )
-        lines.append(f"- **Audits**: {checks_str}")
-        if r.get("footerLines"):
-            lines.append("<details><summary>Captured Footer Text</summary>")
-            lines.append("")
-            lines.append("```text")
-            lines.extend(r["footerLines"])
-            lines.append("```")
-            lines.append("</details>")
-        lines.append("")
+        lines.extend(_render_scenario_section(r))
 
     return "\n".join(lines)
 

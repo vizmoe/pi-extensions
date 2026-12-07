@@ -482,8 +482,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	const runDebate = async (ctx: ExtensionContext, rawArgs: string): Promise<void> => {
 		const thread = ensureThread(ctx);
 		const { flags, rest } = parseFlagTokens(rawArgs);
-		const topic =
-			rest || thread.exchanges[thread.exchanges.length - 1]?.text || "Evaluate the current approach and risks.";
+		const topic = rest || thread.exchanges.at(-1)?.text || "Evaluate the current approach and risks.";
 		const roundsRaw = flags.get("rounds");
 		const rounds =
 			typeof roundsRaw === "string" && Number.isFinite(Number(roundsRaw))

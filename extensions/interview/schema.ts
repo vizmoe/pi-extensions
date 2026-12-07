@@ -526,8 +526,19 @@ function normalizeQuestionType(raw: unknown, hasOptions: boolean, multiSelect = 
 	return "text";
 }
 
+function extractMediaRawKind(rec: Record<string, unknown>): string {
+	if (typeof rec.kind === "string") return rec.kind.trim().toLowerCase();
+	if (typeof rec.type === "string") return rec.type.trim().toLowerCase();
+	return "";
+}
+
 function normalizeMediaInput(raw: unknown): Static<typeof InterviewMediaInputSchema>[] | undefined {
-	const rawList = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? [raw] : [];
+	let rawList: unknown[] = [];
+	if (Array.isArray(raw)) {
+		rawList = raw;
+	} else if (raw && typeof raw === "object") {
+		rawList = [raw];
+	}
 	if (rawList.length === 0) return undefined;
 
 	const out: Static<typeof InterviewMediaInputSchema>[] = [];
@@ -536,12 +547,7 @@ function normalizeMediaInput(raw: unknown): Static<typeof InterviewMediaInputSch
 		const rec = asRecord(item);
 		if (!rec) continue;
 
-		const rawKind =
-			typeof rec.kind === "string"
-				? rec.kind.trim().toLowerCase()
-				: typeof rec.type === "string"
-					? rec.type.trim().toLowerCase()
-					: "";
+		const rawKind = extractMediaRawKind(rec);
 		let kind: InterviewMediaKind | undefined;
 		if (
 			rawKind === "markdown" ||
@@ -729,15 +735,16 @@ function materializeMediaBlocks(
 	return blocks.length > 0 ? blocks : undefined;
 }
 
-const TRAILING_RECOMMENDED_RE = /\s*[([（【]\s*(?:recommended|推荐)\s*[)\]）】]\s*$/i;
+const TRAILING_RECOMMENDED_RE = /[([（【]\s*(?:recommended|推荐)\s*[)\]）】]$/i;
 const SYNTHETIC_OTHER_LABEL_RE = /^(?:other|custom|none of the above|其他|自定义)(?:\s*[([（:：-].*)?$/i;
 
 function stripRecommendedSuffix(raw: string): { label: string; hadSuffix: boolean } {
-	const stripped = raw.replace(TRAILING_RECOMMENDED_RE, "").trim();
-	if (stripped && stripped.length < raw.trim().length) {
+	const trimmed = raw.trim();
+	const stripped = trimmed.replace(TRAILING_RECOMMENDED_RE, "").trim();
+	if (stripped && stripped.length < trimmed.length) {
 		return { label: stripped, hadSuffix: true };
 	}
-	return { label: raw.trim(), hadSuffix: false };
+	return { label: trimmed, hadSuffix: false };
 }
 
 function normalizeOptionsInput(

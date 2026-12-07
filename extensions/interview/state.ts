@@ -262,6 +262,74 @@ export function sanitizeAttachment(raw: unknown): InterviewAttachment | undefine
 	};
 }
 
+function applyCustomTextPatch(
+	allowCustom: boolean,
+	next: QuestionDraft,
+	patch: Partial<QuestionDraft>,
+	clearSingleOnCustom: boolean,
+): void {
+	if (!allowCustom || typeof patch.customText !== "string") return;
+	next.customText = patch.customText;
+	next.customEnabled = patch.customEnabled ?? patch.customText.trim().length > 0;
+	if (clearSingleOnCustom && next.customText.trim().length > 0 && patch.singleSelected === undefined) {
+		next.singleSelected = null;
+	}
+}
+
+function applySinglePatch(
+	question: Extract<InterviewQuestion, { type: "single" }>,
+	next: QuestionDraft,
+	patch: Partial<QuestionDraft>,
+): void {
+	if (patch.singleSelected === null) {
+		next.singleSelected = null;
+	} else if (
+		typeof patch.singleSelected === "string" &&
+		question.options.some((o) => o.value === patch.singleSelected)
+	) {
+		next.singleSelected = patch.singleSelected;
+	}
+	applyCustomTextPatch(question.allowCustom, next, patch, true);
+}
+
+function applyMultiPatch(
+	question: Extract<InterviewQuestion, { type: "multi" }>,
+	next: QuestionDraft,
+	patch: Partial<QuestionDraft>,
+): void {
+	if (Array.isArray(patch.multiSelected)) {
+		const valid = new Set(question.options.map((o) => o.value));
+		const deduped = [...new Set(patch.multiSelected.filter((v) => typeof v === "string" && valid.has(v)))];
+		next.multiSelected = question.maxSelections !== undefined ? deduped.slice(0, question.maxSelections) : deduped;
+	}
+	applyCustomTextPatch(question.allowCustom, next, patch, false);
+}
+
+function applyConfirmPatch(
+	question: Extract<InterviewQuestion, { type: "confirm" }>,
+	next: QuestionDraft,
+	patch: Partial<QuestionDraft>,
+): void {
+	if (patch.confirmed === true || patch.confirmed === false || patch.confirmed === null) {
+		next.confirmed = patch.confirmed;
+	}
+	applyCustomTextPatch(question.allowCustom, next, patch, false);
+}
+
+function sanitizeAttachmentList(rawAttachments: readonly unknown[]): InterviewAttachment[] {
+	const validAtts: InterviewAttachment[] = [];
+	const seen = new Set<string>();
+	for (const item of rawAttachments) {
+		if (validAtts.length >= MAX_ATTACHMENTS_PER_QUESTION) break;
+		const clean = sanitizeAttachment(item);
+		if (clean && !seen.has(clean.id)) {
+			seen.add(clean.id);
+			validAtts.push(clean);
+		}
+	}
+	return validAtts;
+}
+
 function sanitizeDraftPatch(
 	question: InterviewQuestion,
 	base: QuestionDraft,
@@ -279,56 +347,17 @@ function sanitizeDraftPatch(
 	};
 
 	if (question.type === "single") {
-		if (patch.singleSelected === null) {
-			next.singleSelected = null;
-		} else if (typeof patch.singleSelected === "string") {
-			if (question.options.some((o) => o.value === patch.singleSelected)) {
-				next.singleSelected = patch.singleSelected;
-			}
-		}
-		if (question.allowCustom && typeof patch.customText === "string") {
-			next.customText = patch.customText;
-			next.customEnabled = patch.customEnabled ?? patch.customText.trim().length > 0;
-			if (next.customText.trim().length > 0 && patch.singleSelected === undefined) {
-				next.singleSelected = null;
-			}
-		}
+		applySinglePatch(question, next, patch);
 	} else if (question.type === "multi") {
-		if (Array.isArray(patch.multiSelected)) {
-			const valid = new Set(question.options.map((o) => o.value));
-			const deduped = [...new Set(patch.multiSelected.filter((v) => typeof v === "string" && valid.has(v)))];
-			next.multiSelected = question.maxSelections !== undefined ? deduped.slice(0, question.maxSelections) : deduped;
-		}
-		if (question.allowCustom && typeof patch.customText === "string") {
-			next.customText = patch.customText;
-			next.customEnabled = patch.customEnabled ?? patch.customText.trim().length > 0;
-		}
-	} else if (question.type === "text") {
-		if (typeof patch.textValue === "string") {
-			next.textValue = patch.textValue;
-		}
+		applyMultiPatch(question, next, patch);
+	} else if (question.type === "text" && typeof patch.textValue === "string") {
+		next.textValue = patch.textValue;
 	} else if (question.type === "confirm") {
-		if (patch.confirmed === true || patch.confirmed === false || patch.confirmed === null) {
-			next.confirmed = patch.confirmed;
-		}
-		if (question.allowCustom && typeof patch.customText === "string") {
-			next.customText = patch.customText;
-			next.customEnabled = patch.customEnabled ?? patch.customText.trim().length > 0;
-		}
+		applyConfirmPatch(question, next, patch);
 	}
 
 	if (question.allowAttachments && Array.isArray(patch.attachments)) {
-		const validAtts: InterviewAttachment[] = [];
-		const seen = new Set<string>();
-		for (const item of patch.attachments) {
-			if (validAtts.length >= MAX_ATTACHMENTS_PER_QUESTION) break;
-			const clean = sanitizeAttachment(item);
-			if (clean && !seen.has(clean.id)) {
-				seen.add(clean.id);
-				validAtts.push(clean);
-			}
-		}
-		next.attachments = validAtts;
+		next.attachments = sanitizeAttachmentList(patch.attachments);
 	}
 
 	if (typeof patch.note === "string") {

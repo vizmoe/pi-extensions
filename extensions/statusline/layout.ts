@@ -444,6 +444,12 @@ function buildTtftSegment(
 	};
 }
 
+function formatRoundPrefix(theme: Theme, userRounds: number | undefined): string {
+	if (!userRounds || userRounds <= 0) return "";
+	const badge = `R${userRounds}`;
+	return `${theme.fg("syntaxVariable", badge)}${renderSep(theme)}`;
+}
+
 function buildExecutionSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
@@ -454,10 +460,9 @@ function buildExecutionSegment(
 	if (!cfg.enabled || !snap.execution) return undefined;
 	const e = snap.execution;
 	const elapsed = formatElapsed(e.startedAtMs, snap.nowMs);
-	const userRounds = showRounds ? snap.sessionTotal.userRounds : undefined;
-	const roundPrefix =
-		userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
-	const turnPrefix = e.turnNumber > 0 ? `${theme.fg("text", `${e.turnNumber}t`)} ` : "";
+	const roundPrefix = formatRoundPrefix(theme, showRounds ? snap.sessionTotal.userRounds : undefined);
+	const turnLabel = e.turnNumber > 0 ? `${e.turnNumber}t` : "";
+	const turnPrefix = turnLabel ? `${theme.fg("text", turnLabel)} ` : "";
 
 	let icon: string = ICONS.spinner;
 	let tone: import("./icons.ts").SemanticTone = "accent";
@@ -529,24 +534,26 @@ function buildExecutionSegment(
 	}
 
 	const gap = iconGap(icon);
-	const errFull =
-		e.toolErrorCount > 0 ? ` ${paintTone(theme, "amber", iconLabel(ICONS.warning, `${e.toolErrorCount} err`))}` : "";
-	const errCompact = e.toolErrorCount > 0 ? ` ${paintTone(theme, "amber", `${e.toolErrorCount}e`)}` : "";
+	const errFullLabel = e.toolErrorCount > 0 ? iconLabel(ICONS.warning, `${e.toolErrorCount} err`) : "";
+	const errFull = errFullLabel ? ` ${paintTone(theme, "amber", errFullLabel)}` : "";
+	const errCompactLabel = e.toolErrorCount > 0 ? `${e.toolErrorCount}e` : "";
+	const errCompact = errCompactLabel ? ` ${paintTone(theme, "amber", errCompactLabel)}` : "";
 
 	let mailFull = "";
 	if (e.queuedSteerCount > 0 || e.queuedFollowUpCount > 0) {
-		const mailLabel =
-			e.queuedSteerCount > 0 && e.queuedFollowUpCount > 0
-				? `steer ${e.queuedSteerCount}, +${e.queuedFollowUpCount}`
-				: e.queuedSteerCount > 0
-					? `steer ${e.queuedSteerCount}`
-					: `queued ${e.queuedFollowUpCount}`;
+		let mailLabel = `queued ${e.queuedFollowUpCount}`;
+		if (e.queuedSteerCount > 0 && e.queuedFollowUpCount > 0) {
+			mailLabel = `steer ${e.queuedSteerCount}, +${e.queuedFollowUpCount}`;
+		} else if (e.queuedSteerCount > 0) {
+			mailLabel = `steer ${e.queuedSteerCount}`;
+		}
 		mailFull = ` ${theme.fg("syntaxVariable", iconLabel(ICONS.queued, mailLabel))}`;
 	}
 
 	const headFull = `${paintTone(theme, tone, icon)}${gap}${roundPrefix}${turnPrefix}${paintTone(theme, tone, phaseLabel)}`;
 	const headCompact = `${paintTone(theme, tone, icon)}${gap}${roundPrefix}${turnPrefix}${paintTone(theme, tone, minPhaseLabel)}`;
 	const elapsedStr = theme.fg("dim", elapsed);
+	const minHead = turnLabel ? theme.fg("text", turnLabel) : paintTone(theme, tone, minPhaseLabel);
 
 	return {
 		id: "execution",
@@ -556,7 +563,7 @@ function buildExecutionSegment(
 		variants: {
 			full: `${headFull} ${elapsedStr}${errFull}${mailFull}`,
 			compact: `${headCompact} ${elapsedStr}${errCompact}`,
-			minimal: `${paintTone(theme, tone, icon)}${gap}${roundPrefix}${e.turnNumber > 0 ? theme.fg("text", `${e.turnNumber}t`) : paintTone(theme, tone, minPhaseLabel)} ${elapsedStr}`,
+			minimal: `${paintTone(theme, tone, icon)}${gap}${roundPrefix}${minHead} ${elapsedStr}`,
 		},
 	};
 }
@@ -572,18 +579,17 @@ function buildLastRoundSegment(
 	const r = snap.lastRound;
 	const icon = theme.fg("mdLink", ICONS.lastRound);
 	const gap = iconGap(ICONS.lastRound);
-	const userRounds = showRounds ? snap.sessionTotal.userRounds : undefined;
-	const roundPrefix =
-		userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
+	const roundPrefix = formatRoundPrefix(theme, showRounds ? snap.sessionTotal.userRounds : undefined);
 	const costStr = paintTone(theme, costTone(r.cost, "round"), formatCost(r.cost));
 	const durStr = cfg.showDuration && r.durationMs ? formatDurationCompact(r.durationMs) : "";
 	const durPart = durStr ? ` ${theme.fg("dim", durStr)}` : "";
-	const turnsPart = r.responses > 1 ? ` ${theme.fg("dim", `${r.responses}t`)}` : "";
-	const toolErrFull =
-		r.toolErrors && r.toolErrors > 0
-			? ` ${paintTone(theme, "amber", iconLabel(ICONS.warning, `${r.toolErrors} err`))}`
-			: "";
-	const toolErrCompact = r.toolErrors && r.toolErrors > 0 ? ` ${paintTone(theme, "amber", `${r.toolErrors}e`)}` : "";
+	const turnsLabel = r.responses > 1 ? `${r.responses}t` : "";
+	const turnsPart = turnsLabel ? ` ${theme.fg("dim", turnsLabel)}` : "";
+	const toolErrCount = r.toolErrors && r.toolErrors > 0 ? r.toolErrors : 0;
+	const toolErrFullLabel = toolErrCount > 0 ? iconLabel(ICONS.warning, `${toolErrCount} err`) : "";
+	const toolErrFull = toolErrFullLabel ? ` ${paintTone(theme, "amber", toolErrFullLabel)}` : "";
+	const toolErrCompactLabel = toolErrCount > 0 ? `${toolErrCount}e` : "";
+	const toolErrCompact = toolErrCompactLabel ? ` ${paintTone(theme, "amber", toolErrCompactLabel)}` : "";
 
 	let outcomeMark = "";
 	if (r.outcome === "truncated") {
@@ -735,25 +741,7 @@ function buildCwdSegment(theme: Theme, snap: StatusSnapshot, enabled: boolean): 
 	};
 }
 
-function buildGitSegment(
-	theme: Theme,
-	snap: StatusSnapshot,
-	cfg: StatuslineConfig["git"],
-): RenderedSegment | undefined {
-	if (!cfg.enabled || !snap.git.isRepo || !snap.git.branch) return undefined;
-	const g = snap.git;
-	const branch = snap.git.branch;
-	const dirtyTotal = g.staged + g.unstaged + g.untracked + g.conflicted;
-	const hasConflictOrOp = g.conflicted > 0 || g.operation !== undefined;
-
-	const iconTone = hasConflictOrOp ? "error" : dirtyTotal > 0 ? "amber" : "success";
-	const rawIcon = g.detached ? ICONS.detached : ICONS.branch;
-	const icon = paintTone(theme, iconTone, rawIcon);
-	const gap = iconGap(rawIcon);
-	const branchTone = hasConflictOrOp ? "error" : g.detached ? "amber" : "text";
-	const branchText = paintTone(theme, branchTone, branch);
-	const opBadge = g.operation ? ` ${theme.fg("error", iconLabel(ICONS.merge, g.operation.toUpperCase()))}` : "";
-
+function buildGitFullFlags(theme: Theme, g: StatusSnapshot["git"], cfg: StatuslineConfig["git"]): string {
 	const flags: string[] = [];
 	if (g.conflicted > 0) flags.push(theme.fg("error", iconLabel(ICONS.warning, String(g.conflicted))));
 	if (g.staged > 0) flags.push(theme.fg("toolDiffAdded", iconLabel(ICONS.staged, String(g.staged))));
@@ -765,55 +753,106 @@ function buildGitSegment(
 	if (cfg.showAheadBehind && g.behind > 0) {
 		flags.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
 	}
+	if (flags.length > 0) return `  ${flags.join("  ")}`;
+	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
+}
 
-	const fullFlags =
-		flags.length > 0 ? `  ${flags.join("  ")}` : g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
-
-	const compactParts: string[] = [];
-	if (g.conflicted > 0) compactParts.push(theme.fg("error", iconLabel(ICONS.warning, String(g.conflicted))));
-	else if (dirtyTotal > 0) compactParts.push(paintTone(theme, "amber", iconLabel(ICONS.unstaged, String(dirtyTotal))));
-	if (cfg.showAheadBehind && g.ahead > 0)
-		compactParts.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
+function buildGitCompactSuffix(
+	theme: Theme,
+	g: StatusSnapshot["git"],
+	cfg: StatuslineConfig["git"],
+	dirtyTotal: number,
+): string {
+	const parts: string[] = [];
+	if (g.conflicted > 0) parts.push(theme.fg("error", iconLabel(ICONS.warning, String(g.conflicted))));
+	else if (dirtyTotal > 0) parts.push(paintTone(theme, "amber", iconLabel(ICONS.unstaged, String(dirtyTotal))));
+	if (cfg.showAheadBehind && g.ahead > 0) parts.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
 	if (cfg.showAheadBehind && g.behind > 0) {
-		compactParts.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
+		parts.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
 	}
-	const compactSuffix =
-		compactParts.length > 0 ? ` ${compactParts.join(" ")}` : g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
+	if (parts.length > 0) return ` ${parts.join(" ")}`;
+	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
+}
 
-	const minDirty = hasConflictOrOp
-		? ` ${theme.fg("error", ICONS.warning)}`
-		: dirtyTotal > 0
-			? ` ${paintTone(theme, "amber", ICONS.unstaged)}`
-			: g.scanned
-				? ` ${theme.fg("success", ICONS.clean)}`
-				: "";
+function buildGitMinDirty(
+	theme: Theme,
+	g: StatusSnapshot["git"],
+	hasConflictOrOp: boolean,
+	dirtyTotal: number,
+): string {
+	if (hasConflictOrOp) return ` ${theme.fg("error", ICONS.warning)}`;
+	if (dirtyTotal > 0) return ` ${paintTone(theme, "amber", ICONS.unstaged)}`;
+	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
+}
 
-	let wtFull = "";
-	let wtCompact = "";
-	let wtMinimal = "";
-	if (cfg.showWorktree) {
-		const wtIcon = theme.fg("syntaxVariable", ICONS.worktree);
-		const wtGap = iconGap(ICONS.worktree);
-		const lockIcon = paintTone(theme, "amber", ICONS.lock);
-		if (g.isWorktree) {
-			const countText = g.linkedWorktreeCount > 1 ? theme.fg("dim", `(${g.linkedWorktreeCount})`) : "";
-			if (g.mainRepoName) {
-				const repoText = theme.fg("muted", g.mainRepoName);
-				const countPart = countText ? ` ${countText}` : "";
-				const lockPart = g.worktreeLocked ? ` ${lockIcon}` : "";
-				wtFull = `  ${wtIcon}${wtGap}${repoText}${countPart}${lockPart}`;
-				wtCompact = `  ${wtIcon}${wtGap}${repoText}${lockPart}`;
-			} else {
-				const countPart = countText ? `${wtGap}${countText}` : "";
-				const lockPart = g.worktreeLocked ? `${countText ? " " : wtGap}${lockIcon}` : "";
-				wtFull = `  ${wtIcon}${countPart}${lockPart}`;
-				wtCompact = `  ${wtIcon}${g.worktreeLocked ? `${wtGap}${lockIcon}` : ""}`;
-			}
-			wtMinimal = `${minDirty ? "  " : " "}${wtIcon}`;
-		} else if (g.linkedWorktreeCount > 0) {
-			wtFull = `  ${wtIcon}${wtGap}${theme.fg("muted", String(g.linkedWorktreeCount))}`;
-		}
+function buildGitWorktreeBadges(
+	theme: Theme,
+	g: StatusSnapshot["git"],
+	cfg: StatuslineConfig["git"],
+	minDirty: string,
+): { full: string; compact: string; minimal: string } {
+	if (!cfg.showWorktree) return { full: "", compact: "", minimal: "" };
+	const wtIcon = theme.fg("syntaxVariable", ICONS.worktree);
+	const wtGap = iconGap(ICONS.worktree);
+	if (!g.isWorktree) {
+		const full =
+			g.linkedWorktreeCount > 0 ? `  ${wtIcon}${wtGap}${theme.fg("muted", String(g.linkedWorktreeCount))}` : "";
+		return { full, compact: "", minimal: "" };
 	}
+
+	const lockIcon = paintTone(theme, "amber", ICONS.lock);
+	const countText = g.linkedWorktreeCount > 1 ? theme.fg("dim", `(${g.linkedWorktreeCount})`) : "";
+	const minimal = `${minDirty ? "  " : " "}${wtIcon}`;
+	if (g.mainRepoName) {
+		const repoText = theme.fg("muted", g.mainRepoName);
+		const countPart = countText ? ` ${countText}` : "";
+		const lockPart = g.worktreeLocked ? ` ${lockIcon}` : "";
+		return {
+			full: `  ${wtIcon}${wtGap}${repoText}${countPart}${lockPart}`,
+			compact: `  ${wtIcon}${wtGap}${repoText}${lockPart}`,
+			minimal,
+		};
+	}
+
+	const countPart = countText ? `${wtGap}${countText}` : "";
+	const lockSep = countText ? " " : wtGap;
+	const lockPart = g.worktreeLocked ? `${lockSep}${lockIcon}` : "";
+	const compactLock = g.worktreeLocked ? `${wtGap}${lockIcon}` : "";
+	return {
+		full: `  ${wtIcon}${countPart}${lockPart}`,
+		compact: `  ${wtIcon}${compactLock}`,
+		minimal,
+	};
+}
+
+function buildGitSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["git"],
+): RenderedSegment | undefined {
+	if (!cfg.enabled || !snap.git.isRepo || !snap.git.branch) return undefined;
+	const g = snap.git;
+	const dirtyTotal = g.staged + g.unstaged + g.untracked + g.conflicted;
+	const hasConflictOrOp = g.conflicted > 0 || g.operation !== undefined;
+
+	let iconTone: "error" | "amber" | "success" = "success";
+	if (hasConflictOrOp) iconTone = "error";
+	else if (dirtyTotal > 0) iconTone = "amber";
+
+	let branchTone: "error" | "amber" | "text" = "text";
+	if (hasConflictOrOp) branchTone = "error";
+	else if (g.detached) branchTone = "amber";
+
+	const rawIcon = g.detached ? ICONS.detached : ICONS.branch;
+	const icon = paintTone(theme, iconTone, rawIcon);
+	const gap = iconGap(rawIcon);
+	const branchText = paintTone(theme, branchTone, snap.git.branch);
+	const opBadge = g.operation ? ` ${theme.fg("error", iconLabel(ICONS.merge, g.operation.toUpperCase()))}` : "";
+
+	const fullFlags = buildGitFullFlags(theme, g, cfg);
+	const compactSuffix = buildGitCompactSuffix(theme, g, cfg, dirtyTotal);
+	const minDirty = buildGitMinDirty(theme, g, hasConflictOrOp, dirtyTotal);
+	const wt = buildGitWorktreeBadges(theme, g, cfg, minDirty);
 
 	return {
 		id: "git",
@@ -821,9 +860,9 @@ function buildGitSegment(
 		zone: "left",
 		droppable: true,
 		variants: {
-			full: `${icon}${gap}${branchText}${opBadge}${fullFlags}${wtFull}`,
-			compact: `${icon}${gap}${branchText}${opBadge}${compactSuffix}${wtCompact}`,
-			minimal: `${icon}${gap}${branchText}${minDirty}${wtMinimal}`,
+			full: `${icon}${gap}${branchText}${opBadge}${fullFlags}${wt.full}`,
+			compact: `${icon}${gap}${branchText}${opBadge}${compactSuffix}${wt.compact}`,
+			minimal: `${icon}${gap}${branchText}${minDirty}${wt.minimal}`,
 		},
 	};
 }

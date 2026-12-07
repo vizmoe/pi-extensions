@@ -222,59 +222,53 @@ function expandTildePath(p: string): string {
 	return p;
 }
 
-function parseBooleanConfig(configTexts: readonly string[], sectionName: string, keyName: string): boolean | undefined {
+function findSectionKeyInText(configText: string, targetHeader: string, targetKey: string): string | undefined {
+	let inSection = false;
+	let matched: string | undefined;
+	for (const rawLine of configText.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (line.startsWith("[")) {
+			inSection = line.toLowerCase() === targetHeader;
+			continue;
+		}
+		if (!inSection || line.startsWith("#") || line.startsWith(";")) continue;
+		const eq = line.indexOf("=");
+		if (eq >= 0 && line.slice(0, eq).trim().toLowerCase() === targetKey) {
+			matched = line.slice(eq + 1).trim();
+		}
+	}
+	return matched;
+}
+
+function findGitConfigRawValue(
+	configTexts: readonly string[],
+	sectionName: string,
+	keyName: string,
+): string | undefined {
 	const targetHeader = `[${sectionName.toLowerCase()}]`;
 	const targetKey = keyName.toLowerCase();
-	let result: boolean | undefined;
-
+	let result: string | undefined;
 	for (const configText of configTexts) {
-		let inSection = false;
-		for (const rawLine of configText.split(/\r?\n/)) {
-			const line = rawLine.trim();
-			if (line.startsWith("[")) {
-				inSection = line.toLowerCase() === targetHeader;
-				continue;
-			}
-			if (!inSection || line.startsWith("#") || line.startsWith(";")) continue;
-			const eq = line.indexOf("=");
-			if (eq < 0) continue;
-			if (line.slice(0, eq).trim().toLowerCase() !== targetKey) continue;
-			const val = line
-				.slice(eq + 1)
-				.trim()
-				.toLowerCase();
-			if (val === "true" || val === "yes" || val === "on" || val === "1") result = true;
-			else if (val === "false" || val === "no" || val === "off" || val === "0") result = false;
-		}
+		const matched = findSectionKeyInText(configText, targetHeader, targetKey);
+		if (matched !== undefined) result = matched;
 	}
 	return result;
 }
 
-function parseStringConfig(configTexts: readonly string[], sectionName: string, keyName: string): string | undefined {
-	const targetHeader = `[${sectionName.toLowerCase()}]`;
-	const targetKey = keyName.toLowerCase();
-	let result: string | undefined;
+function parseBooleanConfig(configTexts: readonly string[], sectionName: string, keyName: string): boolean | undefined {
+	const raw = findGitConfigRawValue(configTexts, sectionName, keyName)?.toLowerCase();
+	if (raw === "true" || raw === "yes" || raw === "on" || raw === "1") return true;
+	if (raw === "false" || raw === "no" || raw === "off" || raw === "0") return false;
+	return undefined;
+}
 
-	for (const configText of configTexts) {
-		let inSection = false;
-		for (const rawLine of configText.split(/\r?\n/)) {
-			const line = rawLine.trim();
-			if (line.startsWith("[")) {
-				inSection = line.toLowerCase() === targetHeader;
-				continue;
-			}
-			if (!inSection || line.startsWith("#") || line.startsWith(";")) continue;
-			const eq = line.indexOf("=");
-			if (eq < 0) continue;
-			if (line.slice(0, eq).trim().toLowerCase() !== targetKey) continue;
-			let val = line.slice(eq + 1).trim();
-			if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
-				val = val.slice(1, -1);
-			}
-			result = val;
-		}
+function parseStringConfig(configTexts: readonly string[], sectionName: string, keyName: string): string | undefined {
+	const raw = findGitConfigRawValue(configTexts, sectionName, keyName);
+	if (raw === undefined) return undefined;
+	if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+		return raw.slice(1, -1);
 	}
-	return result;
+	return raw;
 }
 
 function resolveGlobalExcludesPath(repoConfigTexts: readonly string[]): string | undefined {
@@ -382,6 +376,93 @@ function resolveRef(gitDir: string, commonDir: string, refName: string, depth = 
 	return undefined;
 }
 
+interface ParsedIndexEntry {
+	entry: IndexEntry;
+	nextOffset: number;
+	prevPath: string;
+}
+
+function readGitIndexEntryPath(
+	buf: Buffer,
+	entryStart: number,
+	namePos: number,
+	version: number,
+	prevPath: string,
+): { entryPath: string; nextOffset: number; nextPrevPath: string } | undefined {
+	if (version === 4) {
+		let pos = namePos;
+		let b = buf[pos++] ?? 0;
+		let stripLen = b & 0x7f;
+		while ((b & 0x80) !== 0 && pos < buf.length) {
+			b = buf[pos++] ?? 0;
+			stripLen = ((stripLen + 1) << 7) | (b & 0x7f);
+		}
+		const nul = buf.indexOf(0, pos);
+		if (nul < 0) return undefined;
+		const suffix = buf.toString("utf8", pos, nul);
+		const prefixLen = Math.max(0, prevPath.length - stripLen);
+		const entryPath = prevPath.slice(0, prefixLen) + suffix;
+		return { entryPath, nextOffset: nul + 1, nextPrevPath: entryPath };
+	}
+
+	const nul = buf.indexOf(0, namePos);
+	if (nul < 0) return undefined;
+	const entryPath = buf.toString("utf8", namePos, nul);
+	const entryLen = (nul - entryStart + 8) & ~7;
+	return { entryPath, nextOffset: entryStart + entryLen, nextPrevPath: prevPath };
+}
+
+function readGitIndexEntry(
+	buf: Buffer,
+	offset: number,
+	version: number,
+	oidLength: 20 | 32,
+	prevPath: string,
+): ParsedIndexEntry | undefined {
+	const mtimeSec = buf.readUInt32BE(offset + 8);
+	const mtimeNsec = buf.readUInt32BE(offset + 12);
+	const mode = buf.readUInt32BE(offset + 24);
+	const fileSize = buf.readUInt32BE(offset + 36);
+	const oid = buf.subarray(offset + 40, offset + 40 + oidLength).toString("hex");
+	const flags = buf.readUInt16BE(offset + 40 + oidLength);
+
+	const assumeValid = (flags & 0x8000) !== 0;
+	const extended = (flags & 0x4000) !== 0;
+	const stage = (flags >> 12) & 0x3;
+
+	let namePos = offset + 42 + oidLength;
+	let intentToAdd = false;
+	let skipWorktree = false;
+
+	if (version >= 3 && extended) {
+		if (namePos + 2 > buf.length) return undefined;
+		const extFlags = buf.readUInt16BE(namePos);
+		intentToAdd = (extFlags & 0x2000) !== 0;
+		skipWorktree = (extFlags & 0x4000) !== 0;
+		namePos += 2;
+	}
+
+	const decoded = readGitIndexEntryPath(buf, offset, namePos, version, prevPath);
+	if (!decoded) return undefined;
+
+	return {
+		entry: {
+			path: decoded.entryPath,
+			mode,
+			mtimeSec,
+			mtimeNsec,
+			fileSize,
+			oid,
+			stage,
+			assumeValid,
+			intentToAdd,
+			skipWorktree,
+		},
+		nextOffset: decoded.nextOffset,
+		prevPath: decoded.nextPrevPath,
+	};
+}
+
 /** Parse binary `.git/index` (versions 2, 3, and 4) in pure JS. */
 export function parseGitIndexBuffer(
 	buf: Buffer,
@@ -392,8 +473,9 @@ export function parseGitIndexBuffer(
 } {
 	const stage0 = new Map<string, IndexEntry>();
 	const conflictedPaths = new Set<string>();
-	if (buf.length < 12) return { stage0, conflictedPaths };
-	if (buf.toString("ascii", 0, 4) !== "DIRC") return { stage0, conflictedPaths };
+	if (buf.length < 12 || buf.toString("ascii", 0, 4) !== "DIRC") {
+		return { stage0, conflictedPaths };
+	}
 
 	const version = buf.readUInt32BE(4);
 	const count = buf.readUInt32BE(8);
@@ -403,68 +485,14 @@ export function parseGitIndexBuffer(
 	let prevPath = "";
 
 	for (let i = 0; i < count && offset + 42 + oidLength <= buf.length; i++) {
-		const entryStart = offset;
-		const mtimeSec = buf.readUInt32BE(offset + 8);
-		const mtimeNsec = buf.readUInt32BE(offset + 12);
-		const mode = buf.readUInt32BE(offset + 24);
-		const fileSize = buf.readUInt32BE(offset + 36);
-		const oid = buf.subarray(offset + 40, offset + 40 + oidLength).toString("hex");
-		const flags = buf.readUInt16BE(offset + 40 + oidLength);
-
-		const assumeValid = (flags & 0x8000) !== 0;
-		const extended = (flags & 0x4000) !== 0;
-		const stage = (flags >> 12) & 0x3;
-
-		let namePos = offset + 42 + oidLength;
-		let intentToAdd = false;
-		let skipWorktree = false;
-
-		if (version >= 3 && extended) {
-			if (namePos + 2 > buf.length) break;
-			const extFlags = buf.readUInt16BE(namePos);
-			intentToAdd = (extFlags & 0x2000) !== 0;
-			skipWorktree = (extFlags & 0x4000) !== 0;
-			namePos += 2;
-		}
-
-		let entryPath: string;
-		if (version === 4) {
-			let b = buf[namePos++] ?? 0;
-			let stripLen = b & 0x7f;
-			while ((b & 0x80) !== 0 && namePos < buf.length) {
-				b = buf[namePos++] ?? 0;
-				stripLen = ((stripLen + 1) << 7) | (b & 0x7f);
-			}
-			const nul = buf.indexOf(0, namePos);
-			if (nul < 0) break;
-			const suffix = buf.toString("utf8", namePos, nul);
-			const prefixLen = Math.max(0, prevPath.length - stripLen);
-			entryPath = prevPath.slice(0, prefixLen) + suffix;
-			prevPath = entryPath;
-			offset = nul + 1;
+		const parsed = readGitIndexEntry(buf, offset, version, oidLength, prevPath);
+		if (!parsed) break;
+		offset = parsed.nextOffset;
+		prevPath = parsed.prevPath;
+		if (parsed.entry.stage > 0) {
+			conflictedPaths.add(parsed.entry.path);
 		} else {
-			const nul = buf.indexOf(0, namePos);
-			if (nul < 0) break;
-			entryPath = buf.toString("utf8", namePos, nul);
-			const entryLen = (nul - entryStart + 8) & ~7;
-			offset = entryStart + entryLen;
-		}
-
-		if (stage > 0) {
-			conflictedPaths.add(entryPath);
-		} else {
-			stage0.set(entryPath, {
-				path: entryPath,
-				mode,
-				mtimeSec,
-				mtimeNsec,
-				fileSize,
-				oid,
-				stage,
-				assumeValid,
-				intentToAdd,
-				skipWorktree,
-			});
+			stage0.set(parsed.entry.path, parsed.entry);
 		}
 	}
 
@@ -891,7 +919,7 @@ function compileIgnorePattern(rawPattern: string, baseDir: string): IgnoreRule |
 			} else {
 				rx += "\\[";
 			}
-		} else if (".+^$()|\\{}".includes(ch)) {
+		} else if (String.raw`.+^$()|\{}`.includes(ch)) {
 			rx += `\\${ch}`;
 		} else {
 			rx += ch;

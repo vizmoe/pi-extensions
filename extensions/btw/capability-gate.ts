@@ -60,34 +60,55 @@ function normalizeRepoPath(rawPath: string, cwd: string): string | undefined {
 	return rel && !rel.startsWith("..") ? rel : abs;
 }
 
+function readShellToken(command: string, start: number): { token: string; quoted: boolean; next: number } | undefined {
+	let i = start;
+	while (i < command.length && (command[i] === " " || command[i] === "\t")) i++;
+	if (i >= command.length) return undefined;
+	const ch = command[i]!;
+	if (ch === '"' || ch === "'") {
+		const end = command.indexOf(ch, i + 1);
+		if (end < 0) return undefined;
+		return { token: command.slice(i, end + 1), quoted: true, next: end + 1 };
+	}
+	let j = i;
+	while (j < command.length && !/[\s|;&]/.test(command[j]!)) j++;
+	if (j === i) return undefined;
+	return { token: command.slice(i, j), quoted: false, next: j };
+}
+
+function addMutatedPath(raw: string | undefined, cwd: string, found: Set<string>, skipDevNull = false): void {
+	if (!raw || (skipDevNull && raw === "/dev/null")) return;
+	const norm = normalizeRepoPath(raw, cwd);
+	if (norm) found.add(norm);
+}
+
 /**
  * Heuristic extraction of file paths likely mutated by a shell command (`>`, `>>`, `tee`, `rm`, `mv`, `cp`, `sed -i`, `touch`).
  */
 export function extractShellMutatedPaths(command: string, cwd: string): string[] {
 	const found = new Set<string>();
-	const redirectRe = /(?:^|[^0-9])>>?\s*("[^"]+"|'[^']+'|[^\s|;&]+)/g;
-	for (const match of command.matchAll(redirectRe)) {
-		const raw = match[1];
-		if (!raw || raw === "/dev/null") continue;
-		const norm = normalizeRepoPath(raw, cwd);
-		if (norm) found.add(norm);
+
+	for (const match of command.matchAll(/(?:^|[^0-9])>>?\s*/g)) {
+		const tok = readShellToken(command, match.index + match[0].length);
+		addMutatedPath(tok?.token, cwd, found, true);
 	}
 
-	const cmdTargetRe =
-		/\b(?:tee(?:\s+-a)?|touch|rm(?:\s+-[rf]+)?|sed\s+-i(?:\s+['"][^'"]*['"])?\s+['"][^'"]*['"])\s+("[^"]+"|'[^']+'|[^\s|;&]+)/g;
-	for (const match of command.matchAll(cmdTargetRe)) {
-		const raw = match[1];
-		if (!raw) continue;
-		const norm = normalizeRepoPath(raw, cwd);
-		if (norm) found.add(norm);
+	for (const match of command.matchAll(/\b(?:tee(?:\s+-a)?|touch|rm(?:\s+-[rf]+)?)\s+/g)) {
+		const tok = readShellToken(command, match.index + match[0].length);
+		addMutatedPath(tok?.token, cwd, found);
 	}
 
-	const pairCmdRe = /\b(?:mv|cp)(?:\s+-[a-zA-Z]+)*\s+(?:"[^"]+"|'[^']+'|[^\s|;&]+)\s+("[^"]+"|'[^']+'|[^\s|;&]+)/g;
-	for (const match of command.matchAll(pairCmdRe)) {
-		const raw = match[1];
-		if (!raw) continue;
-		const norm = normalizeRepoPath(raw, cwd);
-		if (norm) found.add(norm);
+	for (const match of command.matchAll(/\bsed\s+-i\S*\s+/g)) {
+		const first = readShellToken(command, match.index + match[0].length);
+		const second = first ? readShellToken(command, first.next) : undefined;
+		const third = first?.quoted && second?.quoted ? readShellToken(command, second.next) : undefined;
+		addMutatedPath((third ?? second)?.token, cwd, found);
+	}
+
+	for (const match of command.matchAll(/\b(?:mv|cp)(?:\s+-[a-zA-Z]+)*\s+/g)) {
+		const src = readShellToken(command, match.index + match[0].length);
+		const dst = src ? readShellToken(command, src.next) : undefined;
+		addMutatedPath(dst?.token, cwd, found);
 	}
 
 	return [...found];

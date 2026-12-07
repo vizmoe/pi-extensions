@@ -789,11 +789,16 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		if (this.model.collapsed) {
 			const expandLabel = "[Expand]";
-			const glimpseLabel =
-				this.model.glimpseState === "open" ? "[Glimpse live]" : this.model.glimpseState === "closed" ? "[Glimpse]" : "";
+			let glimpseLabel = "";
+			if (this.model.glimpseState === "open") {
+				glimpseLabel = "[Glimpse live]";
+			} else if (this.model.glimpseState === "closed") {
+				glimpseLabel = "[Glimpse]";
+			}
 			const rightPlain = glimpseLabel ? `${glimpseLabel} ${expandLabel}` : expandLabel;
 			const leftBudget = Math.max(8, innerWidth - rightPlain.length - 1);
-			const lead = `${styledIcon(t, ICONS.progress, "accent")}${t.fg("text", truncateAscii(this.model.request.title, Math.max(4, leftBudget - 10)))} ${t.fg("dim", `${answered}/${answerable}`)}`;
+			const progressText = `${answered}/${answerable}`;
+			const lead = `${styledIcon(t, ICONS.progress, "accent")}${t.fg("text", truncateAscii(this.model.request.title, Math.max(4, leftBudget - 10)))} ${t.fg("dim", progressText)}`;
 			const gap = Math.max(1, innerWidth - visibleWidth(lead) - rightPlain.length);
 			const rightStart = 2 + visibleWidth(lead) + gap;
 			const rightRenderedParts: string[] = [];
@@ -1121,6 +1126,39 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 	}
 
+	private renderSubmitQuestionRow(
+		out: string[],
+		q: InterviewQuestion,
+		index: number,
+		answer: ReturnType<typeof buildAnswersFromDrafts>[string] | undefined,
+		innerWidth: number,
+		frameLine: (content: string) => string,
+	): void {
+		const t = this.theme;
+		const draft = this.model.drafts[q.id];
+		const answered = isQuestionAnswered(q, draft);
+		const summary = formatAnswerSummary(q, answer);
+		let statusGlyph = t.fg("dim", "·");
+		let valTone: "text" | "amber" | "dim" = "dim";
+		if (answered) {
+			statusGlyph = t.fg("success", "+");
+			valTone = "text";
+		} else if (q.required) {
+			statusGlyph = paintTone(t, "amber", "!");
+			valTone = "amber";
+		}
+		const labelText = `${index + 1}.${truncateAscii(q.label, 18)}:`;
+		const head = `${statusGlyph} ${t.fg("muted", labelText)} `;
+		const valBudget = Math.max(6, innerWidth - visibleWidth(head));
+		this.hitRegions.push({ row: out.length, x0: 2, x1: 2 + innerWidth, action: "tab", index });
+		out.push(frameLine(`${head}${paintTone(t, valTone, truncateAscii(summary, valBudget))}`));
+		const trimmedNote = draft?.note.trim();
+		if (trimmedNote) {
+			const noteText = `note: ${truncateAscii(trimmedNote, Math.max(6, innerWidth - 10))}`;
+			out.push(frameLine(`    ${t.fg("dim", noteText)}`));
+		}
+	}
+
 	private renderSubmitBody(out: string[], innerWidth: number, frameLine: (content: string) => string): void {
 		const t = this.theme;
 		const answers = buildAnswersFromDrafts(this.model.request, this.model.drafts);
@@ -1131,21 +1169,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 		for (let i = 0; i < this.model.request.questions.length; i++) {
 			const q = this.model.request.questions[i]!;
 			if (q.type === "info") continue;
-			const draft = this.model.drafts[q.id];
-			const answered = isQuestionAnswered(q, draft);
-			const summary = formatAnswerSummary(q, answers[q.id]);
-			const statusGlyph = answered ? t.fg("success", "+") : q.required ? paintTone(t, "amber", "!") : t.fg("dim", "·");
-			const head = `${statusGlyph} ${t.fg("muted", `${i + 1}.${truncateAscii(q.label, 18)}:`)} `;
-			const valBudget = Math.max(6, innerWidth - visibleWidth(head));
-			const valTone = answered ? "text" : q.required ? "amber" : "dim";
-			const rowIdx = out.length;
-			this.hitRegions.push({ row: rowIdx, x0: 2, x1: 2 + innerWidth, action: "tab", index: i });
-			out.push(frameLine(`${head}${paintTone(t, valTone, truncateAscii(summary, valBudget))}`));
-			if (draft?.note.trim()) {
-				out.push(
-					frameLine(`    ${t.fg("dim", `note: ${truncateAscii(draft.note.trim(), Math.max(6, innerWidth - 10))}`)}`),
-				);
-			}
+			this.renderSubmitQuestionRow(out, q, i, answers[q.id], innerWidth, frameLine);
 		}
 
 		if (

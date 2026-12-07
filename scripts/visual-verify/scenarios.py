@@ -32,6 +32,11 @@ from terminal import (
     slice_btw_modal_cells,
 )
 
+ISO_UTC_FMT = "%Y-%m-%dT%H:%M:%SZ"
+DEFAULT_TEST_MODEL = "codex/gpt-6.2-astra"
+DEV_NULL = "/dev/null"
+STATUS_JSON_NAME = "status.json"
+
 
 @dataclass
 class ScenarioSpec:
@@ -43,6 +48,12 @@ class ScenarioSpec:
     cols: int
     deterministic: bool
     runner: Callable[[RunContext], dict[str, Any]]
+
+
+ISO_UTC_FMT = "%Y-%m-%dT%H:%M:%SZ"
+DEFAULT_TEST_MODEL = "codex/gpt-6.2-astra"
+DEV_NULL = "/dev/null"
+STATUS_JSON_NAME = "status.json"
 
 
 @dataclass
@@ -118,7 +129,7 @@ def make_codex_payload(
                         "used": used_pct,
                         "remaining": 100 - used_pct,
                         "resetsAt": time.strftime(
-                            "%Y-%m-%dT%H:%M:%SZ",
+                            ISO_UTC_FMT,
                             time.gmtime((now_ms + reset_delta_ms) / 1000),
                         ),
                         "credits": True,
@@ -128,7 +139,7 @@ def make_codex_payload(
                 "resets": {
                     "count": 2,
                     "until": time.strftime(
-                        "%Y-%m-%dT%H:%M:%SZ",
+                        ISO_UTC_FMT,
                         time.gmtime((now_ms + exp_delta_ms) / 1000),
                     ),
                 },
@@ -158,7 +169,7 @@ def write_rich_session(
             "parentId": None,
             "timestamp": ts1,
             "provider": "magpie",
-            "modelId": "codex/gpt-6.2-astra",
+            "modelId": DEFAULT_TEST_MODEL,
         },
         {
             "type": "thinking_level_change",
@@ -205,7 +216,7 @@ def write_rich_session(
                     ],
                     "api": "openai-responses",
                     "provider": "magpie",
-                    "model": "codex/gpt-6.2-astra",
+                    "model": DEFAULT_TEST_MODEL,
                     "stopReason": "stop",
                     "timestamp": 1796511980000,
                     "durationMs": 14200,
@@ -232,7 +243,7 @@ def write_rich_session(
                 "timestamp": ts3,
                 "kind": "subagent",
                 "provider": "magpie",
-                "model": "codex/gpt-6.2-astra",
+                "model": DEFAULT_TEST_MODEL,
                 "usage": {
                     "input": 12400,
                     "output": 620,
@@ -279,7 +290,7 @@ def write_rich_session(
                     ],
                     "api": "openai-responses",
                     "provider": "magpie",
-                    "model": "codex/gpt-6.2-astra",
+                    "model": DEFAULT_TEST_MODEL,
                     "stopReason": "stop",
                     "timestamp": 1796512092000,
                     "durationMs": 6593,
@@ -444,7 +455,7 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
     srv = MockMagpieServer(make_codex_payload())
     try:
         demo_repo = build_clean_demo_repo(tmp)
-        adir = make_temp_agent_dir(tmp, srv.url, fast_picks=["codex/gpt-6.2-astra"])
+        adir = make_temp_agent_dir(tmp, srv.url, fast_picks=[DEFAULT_TEST_MODEL])
         rich_sess = tmp / "rich.jsonl"
         write_rich_session(rich_sess, str(demo_repo), session_name="refactor-auth")
         sub_ext = tmp / "sub_s02.mjs"
@@ -477,7 +488,7 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
             ],
             env_overrides={
                 "PI_CODING_AGENT_DIR": str(adir),
-                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_GLOBAL": DEV_NULL,
             },
             settle_sec=2.8,
         )
@@ -572,7 +583,7 @@ def _run_s04(ctx: RunContext) -> dict[str, Any]:
         main_repo, wt_auth, _ = build_git_worktree_sandbox(tmp)
         adir = make_temp_agent_dir(tmp, srv.url)
         common = ["--no-session", "--no-extensions", "--agent-dir", str(adir)]
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         s_main, rc1 = run_pi_pty(
             str(ctx.repo_root),
@@ -631,7 +642,7 @@ def _run_s05(ctx: RunContext) -> dict[str, Any]:
         _, _, wt_conflict = build_git_worktree_sandbox(tmp)
         adir = make_temp_agent_dir(tmp, srv.url)
         common = ["--no-session", "--no-extensions", "--agent-dir", str(adir)]
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         s_conf, rc1 = run_pi_pty(
             str(ctx.repo_root),
@@ -692,7 +703,7 @@ def _run_s06(ctx: RunContext) -> dict[str, Any]:
     try:
         demo_repo = build_clean_demo_repo(tmp)
         adir = make_temp_agent_dir(tmp, srv.url)
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
         levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
         sections: list[dict[str, Any]] = []
         batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
@@ -799,7 +810,7 @@ def _run_s07(ctx: RunContext) -> dict[str, Any]:
                     ],
                     env_overrides={
                         "PI_CODING_AGENT_DIR": str(adir),
-                        "GIT_CONFIG_GLOBAL": "/dev/null",
+                        "GIT_CONFIG_GLOBAL": DEV_NULL,
                     },
                     settle_sec=2.3,
                 )
@@ -842,7 +853,7 @@ def _run_s08(ctx: RunContext) -> dict[str, Any]:
             "--session",
             str(rich_sess),
         ]
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         s_auto, rc1 = run_pi_pty(
             str(ctx.repo_root),
@@ -932,7 +943,7 @@ def _run_s09(ctx: RunContext) -> dict[str, Any]:
             "--session",
             str(rich_sess),
         ]
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         widths = [160, 120, 88, 64, 52]
         sections: list[dict[str, Any]] = []
@@ -991,14 +1002,14 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
     try:
         demo_repo = build_clean_demo_repo(tmp)
         adir = make_temp_agent_dir(tmp, srv.url)
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         # Write 5 concurrent subagent status dirs
         now_ms = int(time.time() * 1000)
         d1, d2, d3, d4, d5 = [tmp / f"run-{i}" for i in range(1, 6)]
         for d in (d1, d2, d3, d4, d5):
             d.mkdir()
-        (d1 / "status.json").write_text(
+        (d1 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r1",
@@ -1020,7 +1031,7 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        (d2 / "status.json").write_text(
+        (d2 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r2",
@@ -1043,7 +1054,7 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        (d3 / "status.json").write_text(
+        (d3 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r3",
@@ -1055,7 +1066,7 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
                             "childId": "r3-c",
                             "agent": "reviewer",
                             "phase": "audit",
-                            "model": "codex/gpt-6.2-astra",
+                            "model": DEFAULT_TEST_MODEL,
                             "description": "Check worktree concurrency and watcher races",
                             "status": "running",
                             "progressText": "Found 2 lock ordering issues",
@@ -1065,7 +1076,7 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        (d4 / "status.json").write_text(
+        (d4 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r4",
@@ -1084,7 +1095,7 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        (d5 / "status.json").write_text(
+        (d5 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r5",
@@ -1245,7 +1256,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
     try:
         demo_repo = build_clean_demo_repo(tmp)
         adir = make_temp_agent_dir(tmp, srv.url)
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
         sched_dir = demo_repo / ".pi" / "subagents" / "schedules"
         now_ms = int(time.time() * 1000)
 
@@ -1289,7 +1300,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
                     "kind": "interval",
                     "every": "6h",
                     "nextRunAt": time.strftime(
-                        "%Y-%m-%dT%H:%M:%SZ",
+                        ISO_UTC_FMT,
                         time.gmtime((now_ms + 14 * 60_000 + 30_000) / 1000),
                     ),
                 },
@@ -1328,7 +1339,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
                     "kind": "interval",
                     "every": "6h",
                     "nextRunAt": time.strftime(
-                        "%Y-%m-%dT%H:%M:%SZ",
+                        ISO_UTC_FMT,
                         time.gmtime((now_ms + 3 * 60_000 + 30_000) / 1000),
                     ),
                 },
@@ -1344,7 +1355,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
                     "kind": "interval",
                     "every": "1d",
                     "nextRunAt": time.strftime(
-                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 90 * 60_000) / 1000)
+                        ISO_UTC_FMT, time.gmtime((now_ms + 90 * 60_000) / 1000)
                     ),
                 },
             },
@@ -1353,7 +1364,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
         for d in (d1, d2, d3):
             d.mkdir()
         now2 = int(time.time() * 1000)
-        (d1 / "status.json").write_text(
+        (d1 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r-sched-1",
@@ -1379,7 +1390,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        (d2 / "status.json").write_text(
+        (d2 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r-wrap-2",
@@ -1402,7 +1413,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        (d3 / "status.json").write_text(
+        (d3 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r-budget-3",
@@ -1469,7 +1480,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
         d4.mkdir()
         d5.mkdir()
         now3 = int(time.time() * 1000)
-        (d4 / "status.json").write_text(
+        (d4 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r-crit-1",
@@ -1493,7 +1504,7 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        (d5 / "status.json").write_text(
+        (d5 / STATUS_JSON_NAME).write_text(
             json.dumps(
                 {
                     "runId": "r-crit-2",
@@ -1629,7 +1640,7 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
                             "baseUrl": f"{srv.url}/v1",
                             "models": [
                                 {
-                                    "id": "codex/gpt-6.2-astra",
+                                    "id": DEFAULT_TEST_MODEL,
                                     "name": "GPT-6.2 Astra (Mock Stream)",
                                     "reasoning": True,
                                     "contextWindow": 500000,
@@ -1650,7 +1661,7 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         captured: dict[str, Any] = {
             "r1": [],
@@ -1868,7 +1879,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
                             "baseUrl": f"{srv.url}/v1",
                             "models": [
                                 {
-                                    "id": "codex/gpt-6.2-astra",
+                                    "id": DEFAULT_TEST_MODEL,
                                     "name": "GPT-6.2 Astra (Mock Multi-Turn)",
                                     "reasoning": True,
                                     "contextWindow": 500000,
@@ -1889,7 +1900,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         captured: dict[str, Any] = {
             "r1": [],
@@ -1958,7 +1969,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
                 "parentId": None,
                 "timestamp": ts,
                 "provider": "magpie",
-                "modelId": "codex/gpt-6.2-astra",
+                "modelId": DEFAULT_TEST_MODEL,
             },
             {
                 "type": "thinking_level_change",
@@ -1988,7 +1999,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
                     "content": [{"type": "text", "text": "Done"}],
                     "api": "openai-completions",
                     "provider": "magpie",
-                    "model": "codex/gpt-6.2-astra",
+                    "model": DEFAULT_TEST_MODEL,
                     "stopReason": "stop",
                     "timestamp": t0 + 3000,
                     "durationMs": 2800,
@@ -2047,7 +2058,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
                     "content": [{"type": "text", "text": "Step 1"}],
                     "api": "openai-completions",
                     "provider": "magpie",
-                    "model": "codex/gpt-6.2-astra",
+                    "model": DEFAULT_TEST_MODEL,
                     "stopReason": "toolUse",
                     "timestamp": t0 + 14000,
                     "durationMs": 3200,
@@ -2091,7 +2102,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
                     "content": [{"type": "text", "text": "Step 2"}],
                     "api": "openai-completions",
                     "provider": "magpie",
-                    "model": "codex/gpt-6.2-astra",
+                    "model": DEFAULT_TEST_MODEL,
                     "stopReason": "toolUse",
                     "timestamp": t0 + 21000,
                     "durationMs": 4100,
@@ -2121,7 +2132,7 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
                     "content": [{"type": "text", "text": "Cut off..."}],
                     "api": "openai-completions",
                     "provider": "magpie",
-                    "model": "codex/gpt-6.2-astra",
+                    "model": DEFAULT_TEST_MODEL,
                     "stopReason": "length",
                     "timestamp": t0 + 28000,
                     "durationMs": 5500,
@@ -2241,7 +2252,7 @@ def _write_btw_mock_models(
 ) -> None:
     models: list[dict[str, Any]] = [
         {
-            "id": "codex/gpt-6.2-astra",
+            "id": DEFAULT_TEST_MODEL,
             "name": "GPT-6.2 Astra (Mock BTW)",
             "reasoning": True,
             "contextWindow": 500000,
@@ -2308,7 +2319,7 @@ def _write_btw_parent_session(
             "parentId": None,
             "timestamp": ts,
             "provider": "magpie",
-            "modelId": "codex/gpt-6.2-astra",
+            "modelId": DEFAULT_TEST_MODEL,
         },
         {
             "type": "thinking_level_change",
@@ -2350,7 +2361,7 @@ def _write_btw_parent_session(
                     ],
                     "api": "openai-completions",
                     "provider": "magpie",
-                    "model": "codex/gpt-6.2-astra",
+                    "model": DEFAULT_TEST_MODEL,
                     "stopReason": "stop",
                     "timestamp": t0 + i * 2000 + 800,
                     "durationMs": 800,
@@ -2387,7 +2398,7 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
     parent_model = {
         "provider": "magpie",
         "api": "openai-completions",
-        "model": "codex/gpt-6.2-astra",
+        "model": DEFAULT_TEST_MODEL,
     }
 
     t_drift = {
@@ -2428,7 +2439,7 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "timestamp": base_ts + 400,
                 "role": "assistant",
                 "provider": "magpie",
-                "model": "codex/gpt-6.2-astra",
+                "model": DEFAULT_TEST_MODEL,
                 "cacheHitRatio": 0.55,
                 "toolCalls": [
                     {
@@ -2457,7 +2468,7 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "timestamp": base_ts + 1200,
                 "role": "assistant",
                 "provider": "magpie",
-                "model": "codex/gpt-6.2-astra",
+                "model": DEFAULT_TEST_MODEL,
                 "cacheHitRatio": 0.82,
                 "text": "1. Clock skew grace window must clamp negative remaining TTL to zero.\n2. Concurrent refresh requests should coalesce on a single in-flight promise.\n3. Revoked refresh tokens must clear cached credentials before surfacing 401.\n4. Session branch switches must isolate per-branch ledger counters.",
             },
@@ -2472,7 +2483,7 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "timestamp": base_ts + 2000,
                 "role": "assistant",
                 "provider": "magpie",
-                "model": "codex/gpt-6.2-astra",
+                "model": DEFAULT_TEST_MODEL,
                 "cacheHitRatio": 0.88,
                 "text": "Keep the gate pure in auth-policy.ts, add single-flight refresh locking, and verify with unit + PTY checks.\nNo schema migrations are needed for existing stored sessions.",
             },
@@ -2526,9 +2537,9 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "timestamp": base_ts + 1100,
                 "role": "debate_round",
                 "debateRound": 1,
-                "debateSpeaker": "codex/gpt-6.2-astra",
+                "debateSpeaker": DEFAULT_TEST_MODEL,
                 "provider": "magpie",
-                "model": "codex/gpt-6.2-astra",
+                "model": DEFAULT_TEST_MODEL,
                 "text": "Yes for same-model turns: reusing parent prompt_cache_key avoids cold prefix recomputation on every side question.",
             },
             {
@@ -2591,7 +2602,7 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "timestamp": base_ts + 1400,
                 "role": "assistant",
                 "provider": "magpie",
-                "model": "codex/gpt-6.2-astra",
+                "model": DEFAULT_TEST_MODEL,
                 "viaSubagentRunId": "sub9f42a1",
                 "cacheHitRatio": 0.75,
                 "text": "Refactored token parser into pure boundary helpers and added 6 regression tests (all green).",
@@ -2637,7 +2648,7 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "timestamp": base_ts - 4500,
                 "role": "assistant",
                 "provider": "magpie",
-                "model": "codex/gpt-6.2-astra",
+                "model": DEFAULT_TEST_MODEL,
                 "text": "Legacy invoices round per-line to 4 decimals before summing.",
             },
         ],
@@ -2720,7 +2731,7 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
     try:
         demo_repo = build_clean_demo_repo(tmp)
         adir = make_temp_agent_dir(tmp, srv.url)
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         captured: dict[str, Any] = {
             "r1": [],
@@ -2943,7 +2954,7 @@ def _run_s15(ctx: RunContext) -> dict[str, Any]:
         _write_btw_mock_models(adir, srv.url)
         parent_sess = tmp / "s15_parent.jsonl"
         _write_btw_parent_session(parent_sess, str(demo_repo), "test-s15-btw", turns=1)
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         captured: dict[str, Any] = {
             "r1": [],
@@ -3160,7 +3171,7 @@ def _run_s16(ctx: RunContext) -> dict[str, Any]:
         parent_sess = tmp / "s16_parent.jsonl"
         _write_btw_parent_session(parent_sess, str(demo_repo), "test-s16-btw", turns=2)
         _seed_btw_store(adir, "test-s16-btw", str(demo_repo))
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
 
         captured: dict[str, Any] = {
             "r1": [],
@@ -3372,7 +3383,7 @@ def _run_s17(ctx: RunContext) -> dict[str, Any]:
         parent_sess = tmp / "s17_parent.jsonl"
         _write_btw_parent_session(parent_sess, str(demo_repo), "test-s17-btw", turns=2)
         _seed_btw_store(adir, "test-s17-btw", str(demo_repo))
-        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": DEV_NULL}
         common = [
             "--tui-mode",
             "fullscreen",

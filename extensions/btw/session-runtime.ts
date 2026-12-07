@@ -467,9 +467,13 @@ export class BtwChildSessionRuntime {
 							.join(" ")
 					: "";
 			const isBlocked = /Blocked by BTW read-only capability gate/i.test(resultText);
-			this.currentTools = this.currentTools.map((t) =>
-				t.id === ev.toolCallId ? { ...t, status: isBlocked ? "blocked" : ev.isError ? "error" : "ok" } : t,
-			);
+			let nextStatus: "blocked" | "error" | "ok" = "ok";
+			if (isBlocked) {
+				nextStatus = "blocked";
+			} else if (ev.isError) {
+				nextStatus = "error";
+			}
+			this.currentTools = this.currentTools.map((t) => (t.id === ev.toolCallId ? { ...t, status: nextStatus } : t));
 			this.callbacks.onToolActivity?.(this.currentTools);
 			return;
 		}

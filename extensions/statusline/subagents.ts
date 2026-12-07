@@ -410,6 +410,17 @@ function extractToolSpecs(args: Record<string, unknown>): ToolPromptSpec[] {
 	return specs;
 }
 
+function resolveToolStartedAtMs(
+	tool: string | undefined,
+	explicitStartedAt: number | undefined,
+	existing: { currentTool?: string; currentToolStartedAtMs?: number } | undefined,
+	nowMs: number,
+): number | undefined {
+	if (!tool) return undefined;
+	if (explicitStartedAt !== undefined) return explicitStartedAt;
+	return tool === existing?.currentTool ? existing.currentToolStartedAtMs : nowMs;
+}
+
 function extractBudgetAlert(
 	step: Record<string, unknown> | undefined,
 	run: Record<string, unknown> | undefined,
@@ -435,10 +446,10 @@ function extractBudgetAlert(
 		const tokens = asRecord(usageBudget.tokens);
 		if (usageBudget.exhausted === true) {
 			const reason = asNonEmptyString(usageBudget.reason);
-			return {
-				label: reason === "costUsd" ? "cost limit" : reason === "tokens" ? "tok limit" : "budget hit",
-				severity: "error",
-			};
+			let label = "budget hit";
+			if (reason === "costUsd") label = "cost limit";
+			else if (reason === "tokens") label = "tok limit";
+			return { label, severity: "error" };
 		}
 		if (cost) {
 			const used = asFiniteNumber(cost.used) ?? 0;
@@ -1178,10 +1189,7 @@ export class SubagentTracker {
 				progressUpdatedAtMs: asFiniteNumber(p.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,
 				currentTool: tool,
 				currentToolArgs: tool ? toolArgs : undefined,
-				currentToolStartedAtMs: tool
-					? (asFiniteNumber(p.currentToolStartedAt) ??
-						(tool === existing?.currentTool ? existing?.currentToolStartedAtMs : now))
-					: undefined,
+				currentToolStartedAtMs: resolveToolStartedAtMs(tool, asFiniteNumber(p.currentToolStartedAt), existing, now),
 				longRunningTool: tool ? longRunningTool : false,
 				state: existing?.state === "attention" ? "attention" : state,
 				startedAtMs: existing?.startedAtMs ?? now,
@@ -1708,10 +1716,12 @@ export class SubagentTracker {
 				progressUpdatedAtMs: asFiniteNumber(step.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,
 				currentTool: tool,
 				currentToolArgs: tool ? toolArgs : undefined,
-				currentToolStartedAtMs: tool
-					? (asFiniteNumber(step.currentToolStartedAt) ??
-						(tool === existing?.currentTool ? existing?.currentToolStartedAtMs : nowMs))
-					: undefined,
+				currentToolStartedAtMs: resolveToolStartedAtMs(
+					tool,
+					asFiniteNumber(step.currentToolStartedAt),
+					existing,
+					nowMs,
+				),
 				longRunningTool: tool ? stepActivityLong : false,
 				scheduleOrigin: resolvedScheduleOrigin,
 				deadlineAtMs: resolvedDeadline,

@@ -322,22 +322,23 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 					for (let i = 0; i < maxVisible; i++) {
 						const q = answerable[i]!;
 						const ans = outcome.answers[q.id];
-						const prefix = `  ${theme.fg("muted", `${q.label}:`)} `;
+						const labelWithColon = `${q.label}:`;
+						const prefix = `  ${theme.fg("muted", labelWithColon)} `;
 						const summary = formatAnswerSummary(q, ans);
 						lines.push(
 							`${prefix}${theme.fg("text", truncateAscii(summary, Math.max(8, width - visibleWidth(prefix))))}`,
 						);
 						if (options.expanded && ans?.note) {
-							lines.push(`    ${theme.fg("dim", `note: ${truncateAscii(ans.note, Math.max(8, width - 10))}`)}`);
+							const noteText = `note: ${truncateAscii(ans.note, Math.max(8, width - 10))}`;
+							lines.push(`    ${theme.fg("dim", noteText)}`);
 						}
 					}
 					if (!options.expanded && answerable.length > maxVisible) {
 						lines.push(theme.fg("dim", `  +${answerable.length - maxVisible} more answer(s)`));
 					}
 					if (outcome.globalNote) {
-						lines.push(
-							`  ${theme.fg("dim", `global note: ${truncateAscii(outcome.globalNote, Math.max(8, width - 15))}`)}`,
-						);
+						const globalNoteText = `global note: ${truncateAscii(outcome.globalNote, Math.max(8, width - 15))}`;
+						lines.push(`  ${theme.fg("dim", globalNoteText)}`);
 					}
 				} else if (outcome.action === "decline") {
 					const head = `${styledIcon(theme, ICONS.warning, "amber")}${paintTone(theme, "amber", "declined")}${sep}${theme.fg("muted", truncateAscii(request.title, Math.max(8, width - 28)))}${sep}${theme.fg("dim", outcome.surface)}`;

@@ -174,10 +174,12 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				formatElapsed(e.startedAtMs, Date.now()),
 			];
 			if (e.primaryToolName) {
-				eParts.push(`tool=${e.primaryToolName}${e.activeToolCount > 1 ? ` x${e.activeToolCount}` : ""}`);
+				const countSuffix = e.activeToolCount > 1 ? ` x${e.activeToolCount}` : "";
+				eParts.push(`tool=${e.primaryToolName}${countSuffix}`);
 			}
 			if (e.completedToolCalls > 0 || e.toolErrorCount > 0) {
-				eParts.push(`${e.completedToolCalls} tools${e.toolErrorCount > 0 ? ` (${e.toolErrorCount} err)` : ""}`);
+				const errSuffix = e.toolErrorCount > 0 ? ` (${e.toolErrorCount} err)` : "";
+				eParts.push(`${e.completedToolCalls} tools${errSuffix}`);
 			}
 			if (e.retryCount > 0) {
 				eParts.push(`${e.retryCount} retr${e.retryCount === 1 ? "y" : "ies"}`);
@@ -202,18 +204,17 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			const showBreakdown =
 				breakdown.length > 1 ||
 				(r.durationMs !== undefined && r.inferenceMs !== undefined && Math.abs(r.durationMs - r.inferenceMs) >= 500);
-			const dur = r.durationMs
-				? ` ${formatDurationCompact(r.durationMs)}${showBreakdown && breakdown.length > 0 ? ` (${breakdown.join(", ")})` : ""}`
-				: "";
+			const breakdownSuffix = showBreakdown && breakdown.length > 0 ? ` (${breakdown.join(", ")})` : "";
+			const dur = r.durationMs ? ` ${formatDurationCompact(r.durationMs)}${breakdownSuffix}` : "";
 			const turns = r.responses > 1 ? ` ${r.responses}t` : "";
 			const promptTotal = r.input + r.cacheRead + r.cacheWrite;
 			const cacheHit =
 				promptTotal > 0 && r.cacheRead > 0 ? ` · cache ${Math.round((r.cacheRead / promptTotal) * 100)}%` : "";
 			const extras: string[] = [];
 			if (r.toolCalls && r.toolCalls > 0) {
-				extras.push(
-					`${r.toolCalls} tool${r.toolCalls === 1 ? "" : "s"}${r.toolErrors ? ` (${r.toolErrors} err)` : ""}`,
-				);
+				const toolPlural = r.toolCalls === 1 ? "" : "s";
+				const errSuffix = r.toolErrors ? ` (${r.toolErrors} err)` : "";
+				extras.push(`${r.toolCalls} tool${toolPlural}${errSuffix}`);
 			} else if (r.toolErrors && r.toolErrors > 0) {
 				extras.push(`${r.toolErrors} tool err`);
 			}

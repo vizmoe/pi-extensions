@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +7,6 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import {
-	discoverAndLoadExtensions,
 	type ExtensionAPI,
 	type ExtensionContext,
 	Theme,
@@ -808,15 +808,22 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 			assertVisualInvariants(resComp.render(72), 72, `renderResult expanded=${expanded}`);
 		}
 
-		// Real Pi 1.8.0 extension loader verification!
-		const loaded = await discoverAndLoadExtensions(
-			[join(process.cwd(), "extensions/interview/index.ts")],
-			process.cwd(),
+		// Real Pi 1.8.0 extension loader verification (run in isolated child without NODE_V8_COVERAGE so jiti's
+		// transpiled duplicate module does not overwrite V8's in-process TypeScript line coverage map).
+		const childEnv = { ...process.env };
+		delete childEnv.NODE_V8_COVERAGE;
+		const loaderScript = [
+			'import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";',
+			"const loaded = await discoverAndLoadExtensions([process.argv[1]], process.cwd());",
+			"if (loaded.errors.length > 0) { console.error(JSON.stringify(loaded.errors)); process.exit(2); }",
+			'const ext = loaded.extensions.find((e) => e.tools.has("interview"));',
+			'if (!ext || !ext.commands.has("interview")) { console.error("missing interview tool/command"); process.exit(3); }',
+		].join("\n");
+		execFileSync(
+			process.execPath,
+			["--input-type=module", "-e", loaderScript, join(process.cwd(), "extensions/interview/index.ts")],
+			{ cwd: process.cwd(), env: childEnv, stdio: "pipe" },
 		);
-		assert.equal(loaded.errors.length, 0, `Pi extension loader errors: ${JSON.stringify(loaded.errors)}`);
-		const interviewExt = loaded.extensions.find((ext) => ext.tools.has("interview"));
-		assert.ok(interviewExt, "Expected real Pi 1.8.0 loader to register the interview tool");
-		assert.ok(interviewExt.commands.has("interview"));
 	});
 
 	it("preserves draft on Esc cancel and recovers full answers via /interview resume (delivering tool-origin answers via sendUserMessage)", async () => {

@@ -157,146 +157,170 @@ function padPlain(text: string, cols: number): string {
 	return w < cols ? `${clipped}${" ".repeat(cols - w)}` : clipped;
 }
 
+function stripHtmlTagsLinear(raw: string): string {
+	let out = "";
+	let inTag = false;
+	for (const ch of raw) {
+		if (ch === "<") {
+			inTag = true;
+			out += " ";
+		} else if (ch === ">") {
+			inTag = false;
+		} else if (!inTag) {
+			out += ch;
+		}
+	}
+	return out.replace(/\s+/g, " ").trim();
+}
+
+function renderMarkdownMediaLines(content: string, theme: Theme, prefix: string, bodyWidth: number): string[] {
+	const lines: string[] = [];
+	for (const raw of content.split(/\r?\n/).slice(0, 8)) {
+		const trimmed = raw.trim();
+		if (trimmed.startsWith("#")) {
+			const heading = trimmed.replace(/^#+\s*/, "");
+			lines.push(`${prefix}${theme.fg("accent", truncateAscii(heading, bodyWidth))}`);
+		} else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+			const bullet = `· ${trimmed.slice(2)}`;
+			lines.push(`${prefix}${theme.fg("muted", truncateAscii(bullet, bodyWidth))}`);
+		} else if (trimmed.startsWith("> ")) {
+			lines.push(`${prefix}${theme.fg("dim", truncateAscii(trimmed, bodyWidth))}`);
+		} else {
+			lines.push(`${prefix}${theme.fg("text", truncateAscii(raw, bodyWidth))}`);
+		}
+	}
+	return lines;
+}
+
+function renderDiffMediaLines(content: string, theme: Theme, prefix: string, bodyWidth: number): string[] {
+	const lines: string[] = [];
+	for (const raw of content.split(/\r?\n/).slice(0, 10)) {
+		const clipped = truncateAscii(raw, bodyWidth);
+		let tone: "dim" | "accent" | "success" | "error" | "muted" = "muted";
+		if (raw.startsWith("+++") || raw.startsWith("---")) tone = "dim";
+		else if (raw.startsWith("@@")) tone = "accent";
+		else if (raw.startsWith("+")) tone = "success";
+		else if (raw.startsWith("-")) tone = "error";
+		lines.push(`${prefix}${theme.fg(tone, clipped)}`);
+	}
+	return lines;
+}
+
+function renderTableMediaLines(
+	block: Extract<InterviewMediaBlock, { kind: "table" }>,
+	theme: Theme,
+	prefix: string,
+	bodyWidth: number,
+): string[] {
+	const colCount = Math.max(1, block.headers.length);
+	const usable = Math.max(colCount * 4, bodyWidth - (colCount - 1) * 3);
+	const natural = block.headers.map((h, ci) => {
+		let maxW = visibleWidth(h);
+		for (const r of block.rows) {
+			maxW = Math.max(maxW, visibleWidth(r[ci] ?? ""));
+		}
+		return Math.max(4, maxW);
+	});
+	const totalNat = natural.reduce((a, b) => a + b, 0);
+	const widths = totalNat <= usable ? natural : natural.map((w) => Math.max(4, Math.floor((w / totalNat) * usable)));
+
+	const formatRow = (cells: readonly string[], tone: "accent" | "text") =>
+		cells
+			.slice(0, colCount)
+			.map((c, idx) => theme.fg(tone, padPlain(c ?? "", widths[idx] ?? 4)))
+			.join(theme.fg("borderMuted", " │ "));
+
+	const divider = theme.fg("borderMuted", widths.map((w) => "─".repeat(w)).join("─┼─"));
+	const lines: string[] = [`${prefix}${formatRow(block.headers, "accent")}`, `${prefix}${divider}`];
+	for (const row of block.rows.slice(0, 6)) {
+		lines.push(`${prefix}${formatRow(row, "text")}`);
+	}
+	return lines;
+}
+
+function renderChartMediaLines(
+	block: Extract<InterviewMediaBlock, { kind: "chart" }>,
+	theme: Theme,
+	prefix: string,
+	bodyWidth: number,
+): string[] {
+	const primary = block.series[0];
+	if (!primary) return [];
+	const lines: string[] = [];
+	const maxVal = Math.max(1, ...primary.values.map((v) => Math.abs(v)));
+	const labelWidth = Math.min(16, Math.max(4, ...block.labels.map((l) => visibleWidth(l))));
+	const barWidth = Math.max(6, Math.min(20, bodyWidth - labelWidth - 14));
+	const unit = block.unit ? ` ${block.unit}` : "";
+	const count = Math.min(block.labels.length, primary.values.length, 6);
+	for (let i = 0; i < count; i++) {
+		const val = primary.values[i] ?? 0;
+		const pct = Math.max(0, Math.min(100, (Math.abs(val) / maxVal) * 100));
+		const lbl = theme.fg("muted", padPlain(block.labels[i] ?? "", labelWidth));
+		const bar = renderBar(theme, pct, barWidth, "accent");
+		const valStr = theme.fg("text", `${val}${unit}`);
+		lines.push(`${prefix}${lbl} ${bar} ${valStr}`);
+	}
+	return lines;
+}
+
+function renderImageMediaLines(
+	block: Extract<InterviewMediaBlock, { kind: "image" }>,
+	theme: Theme,
+	prefix: string,
+	bodyWidth: number,
+): string[] {
+	if (block.error) {
+		const errText = truncateAscii(`image unavailable: ${block.error}`, bodyWidth);
+		return [`${prefix}${paintTone(theme, "amber", errText)}`];
+	}
+	const desc = block.alt ?? (block.src.startsWith("data:") ? "inline image" : basename(block.src));
+	const label = truncateAscii(`${desc} (open Glimpse/Web to view)`, bodyWidth - 4);
+	return [`${prefix}${theme.fg("accent", ICONS.folder)}${iconGap(ICONS.folder)}${theme.fg("muted", label)}`];
+}
+
+function renderMediaBodyLines(block: InterviewMediaBlock, theme: Theme, prefix: string, bodyWidth: number): string[] {
+	switch (block.kind) {
+		case "markdown":
+			return renderMarkdownMediaLines(block.content, theme, prefix, bodyWidth);
+		case "code":
+			return block.content
+				.split(/\r?\n/)
+				.slice(0, 8)
+				.map((raw) => `${prefix}${theme.fg("muted", truncateAscii(raw, bodyWidth))}`);
+		case "diff":
+			return renderDiffMediaLines(block.content, theme, prefix, bodyWidth);
+		case "table":
+			return renderTableMediaLines(block, theme, prefix, bodyWidth);
+		case "mermaid": {
+			const diagramLines =
+				block.asciiLines && block.asciiLines.length > 0 ? block.asciiLines : block.content.split(/\r?\n/);
+			return diagramLines.slice(0, 10).map((dl) => `${prefix}${theme.fg("muted", truncateAscii(dl, bodyWidth))}`);
+		}
+		case "chart":
+			return renderChartMediaLines(block, theme, prefix, bodyWidth);
+		case "image":
+			return renderImageMediaLines(block, theme, prefix, bodyWidth);
+		case "html": {
+			const plainSnippet = stripHtmlTagsLinear(block.content);
+			const summary = plainSnippet
+				? `${plainSnippet} (sandboxed HTML -- view in Glimpse/Web)`
+				: "Sandboxed HTML block -- view in Glimpse/Web";
+			return [`${prefix}${theme.fg("muted", truncateAscii(summary, bodyWidth))}`];
+		}
+	}
+}
+
 /**
  * Render any `InterviewMediaBlock` into zero-bold, zero-overflow TUI lines (Terminal-first).
  */
 export function renderMediaBlockToTuiLines(block: InterviewMediaBlock, theme: Theme, innerWidth: number): string[] {
-	const lines: string[] = [];
 	const titleLabel = block.title ? `${block.title} [${block.kind}]` : `[${block.kind}]`;
-	lines.push(theme.fg("dim", truncateAscii(titleLabel, innerWidth)));
-
 	const bodyWidth = Math.max(12, innerWidth - 4);
 	const prefix = `  ${theme.fg("borderMuted", "│")} `;
-
-	switch (block.kind) {
-		case "markdown": {
-			const rawLines = block.content.split(/\r?\n/).slice(0, 8);
-			for (const raw of rawLines) {
-				const trimmed = raw.trim();
-				if (trimmed.startsWith("#")) {
-					const heading = trimmed.replace(/^#+\s*/, "");
-					lines.push(`${prefix}${theme.fg("accent", truncateAscii(heading, bodyWidth))}`);
-				} else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-					lines.push(`${prefix}${theme.fg("muted", truncateAscii(`· ${trimmed.slice(2)}`, bodyWidth))}`);
-				} else if (trimmed.startsWith("> ")) {
-					lines.push(`${prefix}${theme.fg("dim", truncateAscii(trimmed, bodyWidth))}`);
-				} else {
-					lines.push(`${prefix}${theme.fg("text", truncateAscii(raw, bodyWidth))}`);
-				}
-			}
-			break;
-		}
-
-		case "code": {
-			const rawLines = block.content.split(/\r?\n/).slice(0, 8);
-			for (const raw of rawLines) {
-				lines.push(`${prefix}${theme.fg("muted", truncateAscii(raw, bodyWidth))}`);
-			}
-			break;
-		}
-
-		case "diff": {
-			const rawLines = block.content.split(/\r?\n/).slice(0, 10);
-			for (const raw of rawLines) {
-				const clipped = truncateAscii(raw, bodyWidth);
-				if (raw.startsWith("+++") || raw.startsWith("---")) {
-					lines.push(`${prefix}${theme.fg("dim", clipped)}`);
-				} else if (raw.startsWith("@@")) {
-					lines.push(`${prefix}${theme.fg("accent", clipped)}`);
-				} else if (raw.startsWith("+")) {
-					lines.push(`${prefix}${theme.fg("success", clipped)}`);
-				} else if (raw.startsWith("-")) {
-					lines.push(`${prefix}${theme.fg("error", clipped)}`);
-				} else {
-					lines.push(`${prefix}${theme.fg("muted", clipped)}`);
-				}
-			}
-			break;
-		}
-
-		case "table": {
-			const colCount = Math.max(1, block.headers.length);
-			const sepOverhead = (colCount - 1) * 3;
-			const usable = Math.max(colCount * 4, bodyWidth - sepOverhead);
-			const natural = block.headers.map((h, ci) => {
-				let maxW = visibleWidth(h);
-				for (const r of block.rows) {
-					maxW = Math.max(maxW, visibleWidth(r[ci] ?? ""));
-				}
-				return Math.max(4, maxW);
-			});
-			const totalNat = natural.reduce((a, b) => a + b, 0);
-			const widths =
-				totalNat <= usable ? natural : natural.map((w) => Math.max(4, Math.floor((w / totalNat) * usable)));
-
-			const formatRow = (cells: readonly string[], tone: "accent" | "text") =>
-				cells
-					.slice(0, colCount)
-					.map((c, idx) => theme.fg(tone, padPlain(c ?? "", widths[idx] ?? 4)))
-					.join(theme.fg("borderMuted", " │ "));
-
-			lines.push(`${prefix}${formatRow(block.headers, "accent")}`);
-			lines.push(`${prefix}${theme.fg("borderMuted", widths.map((w) => "─".repeat(w)).join("─┼─"))}`);
-			for (const row of block.rows.slice(0, 6)) {
-				lines.push(`${prefix}${formatRow(row, "text")}`);
-			}
-			break;
-		}
-
-		case "mermaid": {
-			const diagramLines =
-				block.asciiLines && block.asciiLines.length > 0 ? block.asciiLines : block.content.split(/\r?\n/);
-			for (const dl of diagramLines.slice(0, 10)) {
-				lines.push(`${prefix}${theme.fg("muted", truncateAscii(dl, bodyWidth))}`);
-			}
-			break;
-		}
-
-		case "chart": {
-			const primary = block.series[0];
-			if (primary) {
-				const maxVal = Math.max(1, ...primary.values.map((v) => Math.abs(v)));
-				const labelWidth = Math.min(16, Math.max(4, ...block.labels.map((l) => visibleWidth(l))));
-				const barWidth = Math.max(6, Math.min(20, bodyWidth - labelWidth - 14));
-				const unit = block.unit ? ` ${block.unit}` : "";
-				for (let i = 0; i < Math.min(block.labels.length, primary.values.length, 6); i++) {
-					const val = primary.values[i] ?? 0;
-					const pct = Math.max(0, Math.min(100, (Math.abs(val) / maxVal) * 100));
-					const lbl = theme.fg("muted", padPlain(block.labels[i] ?? "", labelWidth));
-					const bar = renderBar(theme, pct, barWidth, "accent");
-					const valStr = theme.fg("text", `${val}${unit}`);
-					lines.push(`${prefix}${lbl} ${bar} ${valStr}`);
-				}
-			}
-			break;
-		}
-
-		case "image": {
-			const desc = block.alt ?? (block.src.startsWith("data:") ? "inline image" : basename(block.src));
-			if (block.error) {
-				lines.push(
-					`${prefix}${paintTone(theme, "amber", truncateAscii(`image unavailable: ${block.error}`, bodyWidth))}`,
-				);
-			} else {
-				lines.push(
-					`${prefix}${theme.fg("accent", ICONS.folder)}${iconGap(ICONS.folder)}${theme.fg("muted", truncateAscii(`${desc} (open Glimpse/Web to view)`, bodyWidth - 4))}`,
-				);
-			}
-			break;
-		}
-
-		case "html": {
-			const plainSnippet = block.content
-				.replace(/<[^>]+>/g, " ")
-				.replace(/\s+/g, " ")
-				.trim();
-			const summary = plainSnippet
-				? `${plainSnippet} (sandboxed HTML -- view in Glimpse/Web)`
-				: "Sandboxed HTML block -- view in Glimpse/Web";
-			lines.push(`${prefix}${theme.fg("muted", truncateAscii(summary, bodyWidth))}`);
-			break;
-		}
-	}
+	const lines: string[] = [
+		theme.fg("dim", truncateAscii(titleLabel, innerWidth)),
+		...renderMediaBodyLines(block, theme, prefix, bodyWidth),
+	];
 
 	if (block.caption) {
 		lines.push(`  ${theme.fg("dim", truncateAscii(block.caption, Math.max(8, innerWidth - 2)))}`);
