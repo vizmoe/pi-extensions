@@ -17,7 +17,7 @@ def render_markdown_report(run_meta: dict[str, Any], results: list[dict[str, Any
     changed = sum(1 for r in results if (r.get("diff") or {}).get("changedPixels", 0) > 0)
 
     lines: list[str] = [
-        "# Pi Statusline Visual Verification Report",
+        "# Pi Extensions Visual Verification Report",
         "",
         f"- **Timestamp**: `{run_meta['timestamp']}`",
         f"- **Branch / Commit**: `{run_meta['gitBranch']}` @ `{run_meta['gitSha']}`{' (dirty)' if run_meta['gitDirty'] else ''}",
@@ -117,7 +117,7 @@ def render_html_report(run_meta: dict[str, Any], results: list[dict[str, Any]]) 
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Pi Statusline Visual Verify · {html.escape(run_meta['gitSha'])}</title>
+<title>Pi Extensions Visual Verify · {html.escape(run_meta['gitSha'])}</title>
 <style>
   :root {{
     --bg: #12100f;
@@ -467,7 +467,7 @@ def render_html_report(run_meta: dict[str, Any], results: list[dict[str, Any]]) 
 <header>
   <div class="header-top">
     <div class="title-wrap">
-      <h1>Pi Statusline Visual Verification</h1>
+      <h1>Pi Extensions Visual Verification</h1>
       <span class="sha">{html.escape(run_meta['gitBranch'])} @ {html.escape(run_meta['gitSha'])}</span>
       {'<span class="dirty">dirty working tree</span>' if run_meta['gitDirty'] else ''}
     </div>

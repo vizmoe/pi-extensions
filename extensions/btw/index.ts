@@ -1,0 +1,1488 @@
+import { randomUUID } from "node:crypto";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import {
+	buildSessionContext,
+	type ExtensionAPI,
+	type ExtensionCommandContext,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import type { OverlayOptions, TUI } from "@earendil-works/pi-tui";
+import {
+	BTW_LEDGER_CHANGED_EVENT,
+	BTW_LEDGER_READY_EVENT,
+	BTW_LEDGER_REPLY_PREFIX,
+	BTW_LEDGER_REQUEST_EVENT,
+	BTW_OPEN_EVENT,
+	type BtwLedgerReply,
+	type BtwLedgerRequest,
+	type BtwLedgerSnapshot,
+	type BtwLedgerThreadEntry,
+	type BtwOpenRequest,
+} from "../shared/btw-protocol.ts";
+import { FileOverlapTracker } from "./capability-gate.ts";
+import { loadBtwConfig } from "./config.ts";
+import {
+	buildDebateContextBrief,
+	captureParentPrefixSnapshot,
+	sameModelIdentity,
+} from "./prefix-fork.ts";
+import { BtwChildSessionRuntime, ParentCacheWarmthTracker } from "./session-runtime.ts";
+import {
+	buildMultiModelDebateScript,
+	type DirectDebateModel,
+	formatSelectiveReintegration,
+	promoteBtwToSubagent,
+	readPromotedRunOutput,
+	resolveDebateTransport,
+	runDirectMultiModelDebate,
+	SubagentRpcClient,
+} from "./subagent-bridge.ts";
+import {
+	BtwThreadStore,
+	computeAnchorDrift,
+	extractIncrementalParentUpdates,
+} from "./store.ts";
+import {
+	addBtwUsage,
+	type BtwConfig,
+	type BtwDebateTransport,
+	type BtwExchangeEntry,
+	type BtwLayoutMode,
+	type BtwParentPrefixSnapshot,
+	type BtwThreadRecord,
+	type BtwToolActivity,
+	cloneBtwUsage,
+	truncateAscii,
+} from "./types.ts";
+import {
+	applyOverlayLayoutOptions,
+	BtwWorkspacePane,
+	type BtwWorkspaceViewState,
+} from "./workspace-ui.ts";
+
+const VALID_THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const LAYOUT_ORDER: readonly BtwLayoutMode[] = ["center", "full"];
+
+function parseFlagTokens(raw: string): { flags: Map<string, string | boolean>; rest: string } {
+	const flags = new Map<string, string | boolean>();
+	const restParts: string[] = [];
+	const tokens = raw.trim().split(/\s+/).filter(Boolean);
+	let stopFlags = false;
+
+	for (const tok of tokens) {
+		if (stopFlags) {
+			restParts.push(tok);
+			continue;
+		}
+		if (tok === "--") {
+			stopFlags = true;
+			continue;
+		}
+		if (tok.startsWith("--") && tok.length > 2) {
+			const eqIdx = tok.indexOf("=");
+			if (eqIdx !== -1) {
+				flags.set(tok.slice(2, eqIdx).toLowerCase(), tok.slice(eqIdx + 1));
+			} else {
+				flags.set(tok.slice(2).toLowerCase(), true);
+			}
+			continue;
+		}
+		restParts.push(tok);
+	}
+
+	return { flags, rest: restParts.join(" ").trim() };
+}
+
+function resolveModelSpec(ctx: ExtensionContext, spec: string): Model<Api> | undefined {
+	const trimmed = spec.trim();
+	if (!trimmed) return undefined;
+	const slash = trimmed.indexOf("/");
+	if (slash !== -1) {
+		const provider = trimmed.slice(0, slash);
+		const modelId = trimmed.slice(slash + 1);
+		const exact = ctx.modelRegistry.find(provider, modelId);
+		if (exact) return exact;
+	}
+	const all = ctx.modelRegistry.getAvailable();
+	const exactId = all.find((m) => m.id === trimmed || `${m.provider}/${m.id}` === trimmed);
+	if (exactId) return exactId;
+	const lower = trimmed.toLowerCase();
+	return all.find((m) => m.id.toLowerCase().includes(lower) || `${m.provider}/${m.id}`.toLowerCase().includes(lower));
+}
+
+export default function btwExtension(pi: ExtensionAPI): void {
+	let activeCtx: ExtensionContext | undefined;
+	let config: BtwConfig = loadBtwConfig(process.cwd(), false);
+	let store = new BtwThreadStore({ rootDir: config.storageDir, persistEphemeral: config.persistEphemeral });
+	const overlapTracker = new FileOverlapTracker();
+	const parentCacheTracker = new ParentCacheWarmthTracker(config.parentCacheTtlMs);
+	const rpc = new SubagentRpcClient(pi.events);
+
+	let parentPrefixSnapshot: BtwParentPrefixSnapshot | undefined;
+	let activeThread: BtwThreadRecord | undefined;
+	let activeRuntime: BtwChildSessionRuntime | undefined;
+	let activeDebateAbort: AbortController | undefined;
+	let activePane: BtwWorkspacePane | undefined;
+	let activeTui: TUI | undefined;
+	let paneOverlayOptions: OverlayOptions | undefined;
+	let closeOverlayDone: (() => void) | undefined;
+	let savedDraft = "";
+	let layoutMode: BtwLayoutMode = config.defaultLayout;
+	let statusMessage: string | undefined;
+	let statusTimer: ReturnType<typeof setTimeout> | undefined;
+	let isDebating = false;
+	let debateStreamingText = "";
+	const unreadThreadIds = new Set<string>();
+
+	const isPaneVisible = (): boolean => {
+		const handle = activePane?.getHandle();
+		return Boolean(activePane && handle && !handle.isHidden());
+	};
+
+	const buildLedgerSnapshot = (sessionId: string): BtwLedgerSnapshot => {
+		const visible = isPaneVisible();
+		const summaries = store.listThreads({ parentSessionId: sessionId, includeEphemeral: true });
+		const threads: BtwLedgerThreadEntry[] = [];
+		for (const summary of summaries) {
+			const rec = store.getThread(summary.id);
+			if (!rec) continue;
+			const isActiveStreaming =
+				(activeRuntime?.thread.id === rec.id && activeRuntime.isStreaming()) ||
+				(isDebating && activeThread?.id === rec.id);
+			const isUnread = !visible && unreadThreadIds.has(rec.id);
+			const hasDraft = !visible && activeThread?.id === rec.id && savedDraft.trim().length > 0;
+			threads.push({
+				threadId: rec.id,
+				...(rec.title ? { title: rec.title } : {}),
+				anchorLeafId: rec.anchor.anchorLeafId,
+				mode: rec.mode,
+				streaming: isActiveStreaming,
+				...(isActiveStreaming ? { streamingLabel: isDebating ? "debate" : "streaming" } : {}),
+				...(isUnread ? { unread: true } : {}),
+				...(hasDraft ? { hasDraft: true } : {}),
+				...(rec.promotedRunId ? { promotedRunId: rec.promotedRunId } : {}),
+				localUsage: cloneBtwUsage(rec.localUsage),
+				...(rec.lastCacheHitRatio !== undefined ? { lastCacheHitRatio: rec.lastCacheHitRatio } : {}),
+			});
+		}
+		return {
+			version: 1,
+			sessionId,
+			...(!visible && (savedDraft.trim().length > 0 || unreadThreadIds.size > 0) ? { minimized: true } : {}),
+			threads,
+		};
+	};
+
+	const emitLedgerChanged = (ctx: ExtensionContext | undefined = activeCtx): void => {
+		if (!ctx) return;
+		const snapshot = buildLedgerSnapshot(ctx.sessionManager.getSessionId());
+		pi.events.emit(BTW_LEDGER_CHANGED_EVENT, snapshot);
+	};
+
+	const setTransientStatus = (msg: string | undefined, clearAfterMs = 4_000): void => {
+		if (statusTimer) {
+			clearTimeout(statusTimer);
+			statusTimer = undefined;
+		}
+		statusMessage = msg;
+		refreshPane();
+		if (msg && clearAfterMs > 0) {
+			statusTimer = setTimeout(() => {
+				statusMessage = undefined;
+				statusTimer = undefined;
+				refreshPane();
+			}, clearAfterMs);
+			statusTimer.unref?.();
+		}
+	};
+
+	const emitSessionUsage = (ctx: ExtensionContext, _thread?: BtwThreadRecord): void => {
+		emitLedgerChanged(ctx);
+	};
+
+	const resolveThreadModel = (ctx: ExtensionContext, thread: BtwThreadRecord): Model<Api> | undefined => {
+		if (thread.modelOverride) {
+			const found = ctx.modelRegistry.find(thread.modelOverride.provider, thread.modelOverride.id);
+			if (found) return found;
+		}
+		return ctx.model;
+	};
+
+	const resolveThreadThinking = (ctx: ExtensionContext, thread: BtwThreadRecord): ThinkingLevel => {
+		return thread.thinkingOverride ?? ctx.thinkingLevel ?? pi.getThinkingLevel();
+	};
+
+	const buildViewState = (ctx: ExtensionContext, thread: BtwThreadRecord): BtwWorkspaceViewState => {
+		const touchedSinceFork = overlapTracker.getTouchedFilesSince(thread.anchor.forkedAtMs);
+		const drift = computeAnchorDrift(thread, ctx.sessionManager, touchedSinceFork);
+		const model = resolveThreadModel(ctx, thread);
+		const sameModelCache =
+			!thread.modelOverride || sameModelIdentity(thread.anchor.parentModel, model);
+		const preview = activeRuntime?.thread.id === thread.id ? activeRuntime.getStreamingPreview() : undefined;
+		const streaming = isDebating || Boolean(activeRuntime?.isStreaming());
+		const streamingText = isDebating ? debateStreamingText : preview?.text ?? "";
+		const streamingTools: readonly BtwToolActivity[] = isDebating ? [] : preview?.tools ?? [];
+
+		return {
+			thread,
+			drift,
+			parentCache: parentCacheTracker.getStatus(),
+			streaming,
+			streamingText,
+			streamingTools,
+			statusMessage,
+			layoutMode,
+			modelProvider: model?.provider ?? "",
+			modelId: model?.id ?? "no model",
+			availableProviderCount: ctx.modelRegistry.getAvailable().length > 0 ? new Set(ctx.modelRegistry.getAvailable().map((m) => m.provider)).size : 1,
+			sameModelCache,
+		};
+	};
+
+	const refreshPane = (): void => {
+		if (!activePane || !activeCtx || !activeThread) return;
+		activePane.setState(buildViewState(activeCtx, activeThread));
+	};
+
+	const disposeRuntime = (): void => {
+		if (activeRuntime) {
+			activeRuntime.dispose();
+			activeRuntime = undefined;
+		}
+	};
+
+	/**
+	 * Truly close the centered overlay (`done()` -> `overlayHandle.hide()`), removing it from
+	 * Pi's `overlayStack` so keyboard focus, mouse scrollbars, text selection, and `switchTuiMode`
+	 * return 100% natively to the main session while preserving the active thread & unsent draft.
+	 */
+	const closePane = (clearDraft = false): void => {
+		if (clearDraft) {
+			savedDraft = "";
+		} else if (activePane) {
+			savedDraft = activePane.getDraft();
+		}
+		if (closeOverlayDone) {
+			const done = closeOverlayDone;
+			closeOverlayDone = undefined;
+			activePane = undefined;
+			activeTui = undefined;
+			paneOverlayOptions = undefined;
+			done();
+		}
+		emitLedgerChanged(activeCtx);
+	};
+
+	const ensureThread = (ctx: ExtensionContext, forceNew = false): BtwThreadRecord => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (!forceNew && activeThread && activeThread.anchor.parentSessionId === sessionId) {
+			return activeThread;
+		}
+		disposeRuntime();
+		const now = Date.now();
+		const leafId = ctx.sessionManager.getLeafId();
+		const branchEntries = ctx.sessionManager.getBranch();
+		const parentModel =
+			parentPrefixSnapshot?.sessionId === sessionId && parentPrefixSnapshot.model
+				? parentPrefixSnapshot.model
+				: ctx.model
+					? { provider: ctx.model.provider, api: ctx.model.api, model: ctx.model.id }
+					: undefined;
+
+		const created = store.createThread({
+			cwd: ctx.sessionManager.getCwd() || ctx.cwd,
+			anchor: {
+				parentSessionId: sessionId,
+				parentSessionFile: ctx.sessionManager.getSessionFile() ?? null,
+				anchorLeafId: leafId,
+				forkedAtMs: now,
+				parentMessageCount: branchEntries.length,
+				parentModel,
+			},
+			nowMs: now,
+		});
+		activeThread = created;
+		refreshPane();
+		return created;
+	};
+
+	const ensureChildRuntime = async (ctx: ExtensionContext, thread: BtwThreadRecord): Promise<BtwChildSessionRuntime> => {
+		if (activeRuntime && activeRuntime.thread.id === thread.id) {
+			return activeRuntime;
+		}
+		disposeRuntime();
+		const model = resolveThreadModel(ctx, thread);
+		if (!model) {
+			throw new Error("No active model available for BTW. Configure a model first.");
+		}
+		const thinkingLevel = resolveThreadThinking(ctx, thread);
+		const prefixForSession =
+			parentPrefixSnapshot && parentPrefixSnapshot.sessionId === thread.anchor.parentSessionId
+				? parentPrefixSnapshot
+				: undefined;
+
+		const runtime = await BtwChildSessionRuntime.create({
+			ctx,
+			thread,
+			config,
+			parentPrefix: prefixForSession,
+			model,
+			thinkingLevel,
+			callbacks: {
+				onStreamStart: () => {
+					emitLedgerChanged(ctx);
+					refreshPane();
+				},
+				onStreamEnd: () => {
+					emitLedgerChanged(ctx);
+					refreshPane();
+				},
+				onTextDelta: () => refreshPane(),
+				onThinkingDelta: () => refreshPane(),
+				onToolActivity: () => refreshPane(),
+				onTurnComplete: (exchange) => {
+					store.appendExchange(thread.id, exchange);
+					if (!isPaneVisible()) {
+						unreadThreadIds.add(thread.id);
+					}
+					emitSessionUsage(ctx, thread);
+					refreshPane();
+				},
+				onError: (errMsg) => {
+					store.appendExchange(thread.id, {
+						id: `btw-err-${randomUUID().slice(0, 8)}`,
+						timestamp: Date.now(),
+						role: "system_note",
+						text: `BTW error: ${errMsg}`,
+					});
+					emitLedgerChanged(ctx);
+					setTransientStatus(`Error: ${errMsg}`, 6_000);
+					refreshPane();
+				},
+			},
+		});
+		activeRuntime = runtime;
+		return runtime;
+	};
+
+	const sendFollowUp = async (ctx: ExtensionContext, text: string): Promise<void> => {
+		const trimmed = text.trim();
+		if (!trimmed) return;
+
+		// Support inline `/btw:*` commands typed directly inside the BTW composer
+		if (trimmed.startsWith("/btw:") || trimmed.startsWith("/btw ")) {
+			await dispatchInlineBtwCommand(ctx, trimmed);
+			return;
+		}
+
+		const thread = ensureThread(ctx);
+		const userEntry: BtwExchangeEntry = {
+			id: `btw-u-${randomUUID().slice(0, 8)}`,
+			timestamp: Date.now(),
+			role: "user",
+			text: trimmed,
+		};
+		store.appendExchange(thread.id, userEntry);
+		refreshPane();
+
+		// If this thread was promoted to a live `pi-subagents` run, steer/resume it over EventBus RPC!
+		if (thread.mode === "promoted" && thread.promotedRunId) {
+			setTransientStatus(`Steering promoted subagent ${thread.promotedRunId.slice(0, 8)}...`, 3_000);
+			const steered = await rpc.steer(thread.promotedRunId, trimmed, "auto");
+			if (steered.ok) {
+				store.appendExchange(thread.id, {
+					id: `btw-s-${randomUUID().slice(0, 8)}`,
+					timestamp: Date.now(),
+					role: "system_note",
+					text: steered.text || `Steered promoted subagent ${thread.promotedRunId}.`,
+					viaSubagentRunId: thread.promotedRunId,
+				});
+				refreshPane();
+				return;
+			}
+			// If the promoted run already settled, revive it cleanly via RPC `resume`
+			const resumed = await rpc.resume(thread.promotedRunId, trimmed);
+			if (resumed.ok) {
+				if (resumed.runId) thread.promotedRunId = resumed.runId;
+				if (resumed.asyncDir) thread.promotedAsyncDir = resumed.asyncDir;
+				store.persistThread(thread);
+				store.appendExchange(thread.id, {
+					id: `btw-r-${randomUUID().slice(0, 8)}`,
+					timestamp: Date.now(),
+					role: "system_note",
+					text: resumed.text || `Resumed promoted subagent ${thread.promotedRunId}.`,
+					viaSubagentRunId: thread.promotedRunId,
+				});
+				refreshPane();
+				return;
+			}
+			setTransientStatus(`Promoted subagent steer/resume failed: ${resumed.error ?? steered.error}`, 6_000);
+			return;
+		}
+
+		const runtime = await ensureChildRuntime(ctx, thread);
+		await runtime.prompt(trimmed);
+	};
+
+	const runPromotion = async (ctx: ExtensionContext, rawArgs = ""): Promise<void> => {
+		const thread = ensureThread(ctx);
+		const { flags, rest } = parseFlagTokens(rawArgs);
+		const agent =
+			(typeof flags.get("agent") === "string" ? (flags.get("agent") as string) : undefined) ||
+			config.defaultPromoteAgent;
+		const explicitWorktree = flags.get("worktree") === true;
+		const disableWorktree = flags.get("no-worktree") === true;
+
+		const available = await rpc.isAvailable(1_000);
+		if (!available) {
+			const msg = "pi-subagents RPC is unavailable. Install/enable npm:pi-subagents to promote BTW threads.";
+			setTransientStatus(msg, 6_000);
+			ctx.ui.notify(msg, "warning");
+			return;
+		}
+
+		const overlap = overlapTracker.shouldIsolateWorktree(thread.anchor.forkedAtMs);
+		const useWorktree = explicitWorktree || (!disableWorktree && config.autoWorktreeOnOverlap && overlap.isolate);
+		const targetModel = resolveThreadModel(ctx, thread);
+		const sameModel = sameModelIdentity(thread.anchor.parentModel, targetModel);
+		const modelSpec = thread.modelOverride ? `${thread.modelOverride.provider}/${thread.modelOverride.id}` : undefined;
+
+		setTransientStatus(`Promoting to pi-subagents (${agent}${useWorktree ? ", worktree" : ""})...`, 5_000);
+		const res = await promoteBtwToSubagent(rpc, thread, {
+			agent,
+			goal: rest || undefined,
+			worktree: useWorktree,
+			overlapReason: overlap.reason,
+			overlapFiles: overlap.touchedFiles,
+			modelSpec,
+			preferForkContext: sameModel,
+		});
+
+		if (!res.ok) {
+			const msg = `Promotion failed: ${res.error ?? "unknown error"}`;
+			setTransientStatus(msg, 6_000);
+			ctx.ui.notify(msg, "error");
+			return;
+		}
+
+		disposeRuntime();
+		const runId = res.runId ?? `sub-${randomUUID().slice(0, 8)}`;
+		store.markPromoted(thread.id, {
+			runId,
+			agent,
+			worktree: useWorktree,
+			asyncDir: res.asyncDir,
+		});
+		emitLedgerChanged(ctx);
+		store.appendExchange(thread.id, {
+			id: `btw-p-${randomUUID().slice(0, 8)}`,
+			timestamp: Date.now(),
+			role: "system_note",
+			text:
+				`Promoted to pi-subagents run ${runId} (agent=${agent}, context=${sameModel && thread.anchor.parentSessionFile ? "fork" : "fresh"}${useWorktree ? `, worktree=true: ${overlap.reason ?? "requested"}` : ""}). ` +
+				`Further messages in this pane will steer/resume the promoted subagent directly.`,
+			viaSubagentRunId: runId,
+		});
+		setTransientStatus(`Promoted -> ${runId.slice(0, 8)} (${agent})`, 5_000);
+		refreshPane();
+	};
+
+	const runDebate = async (ctx: ExtensionContext, rawArgs: string): Promise<void> => {
+		const thread = ensureThread(ctx);
+		const { flags, rest } = parseFlagTokens(rawArgs);
+		const topic = rest || thread.exchanges[thread.exchanges.length - 1]?.text || "Evaluate the current approach and risks.";
+		const roundsRaw = flags.get("rounds");
+		const rounds =
+			typeof roundsRaw === "string" && Number.isFinite(Number(roundsRaw))
+				? Math.max(1, Math.min(5, Math.round(Number(roundsRaw))))
+				: config.debateDefaultRounds;
+		const viaRaw = flags.get("via");
+		const requestedTransport: BtwDebateTransport =
+			viaRaw === "subagents" || viaRaw === "direct" || viaRaw === "auto" ? viaRaw : config.debateTransport;
+
+		const modelsCsv = typeof flags.get("models") === "string" ? (flags.get("models") as string) : "";
+		const requestedSpecs = modelsCsv
+			? modelsCsv.split(",").map((s) => s.trim()).filter(Boolean)
+			: [...config.debateDefaultModels];
+
+		const resolvedModels: DirectDebateModel[] = [];
+		const seenKeys = new Set<string>();
+		const addModel = (m: Model<Api> | undefined) => {
+			if (!m) return;
+			const key = `${m.provider}/${m.id}`;
+			if (seenKeys.has(key)) return;
+			seenKeys.add(key);
+			resolvedModels.push({ label: key, model: m });
+		};
+
+		for (const spec of requestedSpecs) {
+			addModel(resolveModelSpec(ctx, spec));
+		}
+		if (resolvedModels.length < 2) {
+			addModel(resolveThreadModel(ctx, thread));
+			for (const avail of ctx.modelRegistry.getAvailable()) {
+				addModel(avail);
+				if (resolvedModels.length >= 2) break;
+			}
+		}
+
+		if (resolvedModels.length === 0) {
+			setTransientStatus("No available models for debate.", 5_000);
+			return;
+		}
+
+		thread.mode = "debate";
+		thread.debateConfig = {
+			models: resolvedModels.map((m) => m.label),
+			rounds,
+			transport: requestedTransport,
+		};
+		store.persistThread(thread);
+
+		const parentMessages = buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages;
+		const brief = buildDebateContextBrief(topic, thread.exchanges, parentMessages);
+
+		store.appendExchange(thread.id, {
+			id: `btw-du-${randomUUID().slice(0, 8)}`,
+			timestamp: Date.now(),
+			role: "user",
+			text: `[Multi-Model Debate | ${resolvedModels.map((m) => m.label).join(" vs ")} | ${rounds}r]\n${topic}`,
+		});
+		refreshPane();
+
+		const subagentsAvailable = requestedTransport !== "direct" ? await rpc.isAvailable(800) : false;
+		const transport = resolveDebateTransport(requestedTransport, subagentsAvailable);
+
+		if (transport === "subagents") {
+			const script = buildMultiModelDebateScript({
+				topic,
+				contextBrief: brief,
+				models: resolvedModels.map((m) => m.label),
+				rounds,
+			});
+			setTransientStatus(`Dispatching multi-model debate via pi-subagents (${resolvedModels.length} models)...`, 5_000);
+			const spawned = await rpc.spawn({ script, context: "fresh" });
+			if (!spawned.ok) {
+				setTransientStatus(`Subagent debate failed: ${spawned.error}`, 6_000);
+				return;
+			}
+			const runId = spawned.runId ?? `deb-${randomUUID().slice(0, 8)}`;
+			thread.promotedRunId = runId;
+			if (spawned.asyncDir) thread.promotedAsyncDir = spawned.asyncDir;
+			store.persistThread(thread);
+			store.appendExchange(thread.id, {
+				id: `btw-ds-${randomUUID().slice(0, 8)}`,
+				timestamp: Date.now(),
+				role: "system_note",
+				text: `Multi-model debate workflow launched via pi-subagents (run=${runId}, models=${resolvedModels.map((m) => m.label).join(", ")}).`,
+				viaSubagentRunId: runId,
+			});
+			refreshPane();
+			return;
+		}
+
+		// Direct in-process streaming Multi-Model Debate
+		activeDebateAbort?.abort();
+		const controller = new AbortController();
+		activeDebateAbort = controller;
+		isDebating = true;
+		debateStreamingText = "";
+		emitLedgerChanged(ctx);
+		setTransientStatus(`Debating across ${resolvedModels.length} models (${rounds} rounds)...`, 0);
+
+		try {
+			const result = await runDirectMultiModelDebate({
+				modelRegistry: ctx.modelRegistry,
+				models: resolvedModels,
+				topic,
+				contextBrief: brief,
+				rounds,
+				signal: controller.signal,
+				callbacks: {
+					onSpeakerStart: (round, speaker) => {
+						debateStreamingText = `[R${round} ${speaker}] thinking...`;
+						refreshPane();
+					},
+					onSpeakerDelta: (round, speaker, text) => {
+						debateStreamingText = `[R${round} ${speaker}]\n${text}`;
+						refreshPane();
+					},
+					onSpeakerDone: (entry) => {
+						store.appendExchange(thread.id, entry);
+						refreshPane();
+					},
+				},
+			});
+			addBtwUsage(thread.localUsage, result.usage);
+			store.persistThread(thread);
+			if (!isPaneVisible()) {
+				unreadThreadIds.add(thread.id);
+			}
+			emitSessionUsage(ctx, thread);
+			setTransientStatus(`Debate settled (${result.entries.length} turns).`, 4_000);
+		} finally {
+			isDebating = false;
+			debateStreamingText = "";
+			if (activeDebateAbort === controller) activeDebateAbort = undefined;
+			emitLedgerChanged(ctx);
+			refreshPane();
+		}
+	};
+
+	const syncDriftIncremental = async (ctx: ExtensionContext): Promise<void> => {
+		const thread = ensureThread(ctx);
+		const delta = extractIncrementalParentUpdates(thread, ctx.sessionManager);
+		if (!delta) {
+			setTransientStatus("No linear main-session updates to import (or anchor is orphaned; use /btw:refork).", 4_000);
+			return;
+		}
+		thread.anchor.lastImportedLeafId = delta.toLeafId;
+		store.appendExchange(thread.id, {
+			id: `btw-sync-${randomUUID().slice(0, 8)}`,
+			timestamp: Date.now(),
+			role: "system_note",
+			text: delta.text,
+		});
+		if (activeRuntime && activeRuntime.thread.id === thread.id) {
+			// Dispose so next turn seeds cleanly with the tail-appended update
+			disposeRuntime();
+		}
+		setTransientStatus(`Imported ${delta.count} main update(s) at tail (BTW prefix kept).`, 4_000);
+		refreshPane();
+	};
+
+	const injectToMainEditor = (ctx: ExtensionContext, scope: "last" | "summary" | "all" = "last"): void => {
+		const thread = activeThread;
+		if (!thread) {
+			ctx.ui.notify("No active BTW thread to inject.", "warning");
+			return;
+		}
+		const formatted = formatSelectiveReintegration(thread, scope);
+		if (!formatted) {
+			setTransientStatus("No BTW output to inject yet.", 3_000);
+			return;
+		}
+		const existing = ctx.ui.getEditorText().trim();
+		const nextText = existing ? `${existing}\n\n${formatted}` : formatted;
+		ctx.ui.setEditorText(nextText);
+		// Close the centered modal cleanly so the main editor is immediately unobstructed & focused
+		closePane();
+		ctx.ui.notify(`Injected BTW (${scope}) into main editor.`, "info");
+	};
+
+	const copyLastReply = (ctx: ExtensionContext, scope: "last" | "summary" | "all" = "last"): void => {
+		const thread = activeThread;
+		if (!thread) {
+			setTransientStatus("No active BTW thread to copy.", 3_000);
+			return;
+		}
+		const formatted = formatSelectiveReintegration(thread, scope);
+		if (!formatted) {
+			setTransientStatus("No BTW output to copy yet.", 3_000);
+			return;
+		}
+		let copied = false;
+		if (activeTui) {
+			try {
+				const b64 = Buffer.from(formatted, "utf8").toString("base64");
+				activeTui.terminal.write(`\x1b]52;c;${b64}\x07`);
+				copied = true;
+			} catch {
+				copied = false;
+			}
+		}
+		if (copied) {
+			setTransientStatus(`Copied BTW (${scope}) to clipboard.`, 3_000);
+		} else {
+			ctx.ui.notify(`BTW (${scope}):\n${truncateAscii(formatted, 400)}`, "info");
+		}
+	};
+
+	const cycleLayout = (): void => {
+		const idx = LAYOUT_ORDER.indexOf(layoutMode);
+		layoutMode = LAYOUT_ORDER[(idx + 1) % LAYOUT_ORDER.length]!;
+		setTransientStatus(`View -> ${layoutMode}`, 2_000);
+		refreshPane();
+	};
+
+	const openOrFocusPane = async (
+		ctx: ExtensionContext,
+		options: { focus?: boolean; openDrawer?: boolean; drawerQuery?: string; drawerAll?: boolean } = {},
+	): Promise<void> => {
+		activeCtx = ctx;
+		const thread = ensureThread(ctx);
+		unreadThreadIds.delete(thread.id);
+
+		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+
+		if (activePane) {
+			const handle = activePane.getHandle();
+			handle?.setHidden(false);
+			if (options.openDrawer) {
+				activePane.openThreadsDrawer(options.drawerQuery ?? "", Boolean(options.drawerAll));
+			}
+			refreshPane();
+			if (options.focus !== false) {
+				handle?.focus();
+			}
+			emitLedgerChanged(ctx);
+			return;
+		}
+
+		// Capturing centered modal sheet (no `nonCapturing`): owns keyboard exclusively while visible
+		const overlayOpts: OverlayOptions = {};
+		paneOverlayOptions = overlayOpts;
+
+		void ctx.ui.custom<void>(
+			(tui, theme, _keybindings, done) => {
+				activeTui = tui;
+				closeOverlayDone = done;
+				applyOverlayLayoutOptions(
+					overlayOpts,
+					layoutMode,
+					tui.terminal.columns || 120,
+					tui.terminal.rows || 32,
+				);
+
+				const pane = new BtwWorkspacePane({
+					tui,
+					theme,
+					config,
+					overlayOptions: overlayOpts,
+					initialState: buildViewState(ctx, thread),
+					callbacks: {
+						onSubmit: (text) => {
+							if (!activeCtx) return;
+							void sendFollowUp(activeCtx, text);
+						},
+						onAbort: () => {
+							if (activeDebateAbort) {
+								activeDebateAbort.abort();
+								setTransientStatus("Debate aborted.", 3_000);
+								return;
+							}
+							if (activeRuntime?.isStreaming()) {
+								void activeRuntime.abort();
+								setTransientStatus("BTW stream aborted.", 3_000);
+							}
+						},
+						onClose: () => {
+							closePane();
+						},
+						onLayoutCycle: () => cycleLayout(),
+						onPromote: () => {
+							if (!activeCtx) return;
+							void runPromotion(activeCtx);
+						},
+						onDebatePrompt: () => {
+							if (!activePane) return;
+							activePane.setDraft("/btw:debate ");
+							activePane.getHandle()?.focus();
+						},
+						onSyncDrift: () => {
+							if (!activeCtx) return;
+							void syncDriftIncremental(activeCtx);
+						},
+						onInject: () => {
+							if (!activeCtx) return;
+							injectToMainEditor(activeCtx, "last");
+						},
+						onCopy: () => {
+							if (!activeCtx) return;
+							copyLastReply(activeCtx, "last");
+						},
+						onNewThread: () => {
+							if (!activeCtx) return;
+							savedDraft = "";
+							ensureThread(activeCtx, true);
+							setTransientStatus("Started new BTW fork.", 2_500);
+						},
+						onSelectThread: (threadId) => {
+							const loaded = store.getThread(threadId);
+							if (!loaded) return;
+							disposeRuntime();
+							activeThread = loaded;
+							savedDraft = "";
+							unreadThreadIds.delete(loaded.id);
+							setTransientStatus(`Resumed ${loaded.title ?? loaded.id}`, 3_000);
+							emitLedgerChanged(activeCtx);
+							refreshPane();
+						},
+						onRenameThread: (threadId, newTitle) => {
+							const renamed = store.renameThread(threadId, newTitle);
+							if (renamed) {
+								if (activeThread?.id === renamed.id) activeThread = renamed;
+								setTransientStatus(`Renamed -> ${newTitle}`, 3_000);
+								refreshPane();
+							}
+						},
+						onDeleteThread: (threadId) => {
+							const deletingActive = activeThread?.id === threadId;
+							unreadThreadIds.delete(threadId);
+							if (store.deleteThread(threadId)) {
+								if (deletingActive && activeCtx) {
+									disposeRuntime();
+									activeThread = undefined;
+									savedDraft = "";
+									ensureThread(activeCtx, true);
+								}
+								emitLedgerChanged(activeCtx);
+								setTransientStatus(`Deleted thread ${threadId}`, 3_000);
+								refreshPane();
+							}
+						},
+						onDraftChange: () => {
+							savedDraft = activePane?.getDraft() ?? "";
+							emitLedgerChanged(activeCtx);
+						},
+						searchThreads: (query, allSessions) =>
+							store.searchThreads(query, {
+								parentSessionId: activeCtx?.sessionManager.getSessionId(),
+								includeAllSessions: allSessions,
+							}),
+					},
+				});
+
+				activePane = pane;
+				if (savedDraft) {
+					pane.setDraft(savedDraft);
+				}
+				if (options.openDrawer) {
+					pane.openThreadsDrawer(options.drawerQuery ?? "", Boolean(options.drawerAll));
+				}
+				return pane;
+			},
+			{
+				overlay: true,
+				overlayOptions: overlayOpts,
+				onHandle: (handle) => {
+					activePane?.attachHandle(handle);
+					if (options.focus !== false) {
+						handle.focus();
+					}
+					emitLedgerChanged(activeCtx);
+				},
+			},
+		);
+	};
+
+	const dispatchInlineBtwCommand = async (ctx: ExtensionContext, raw: string): Promise<void> => {
+		const spaceIdx = raw.indexOf(" ");
+		const cmd = (spaceIdx === -1 ? raw : raw.slice(0, spaceIdx)).trim().toLowerCase();
+		const args = spaceIdx === -1 ? "" : raw.slice(spaceIdx + 1).trim();
+
+		switch (cmd) {
+			case "/btw:new":
+				ensureThread(ctx, true);
+				if (args) await sendFollowUp(ctx, args);
+				return;
+			case "/btw:name":
+				if (args && activeThread) {
+					store.renameThread(activeThread.id, args);
+					setTransientStatus(`Named -> ${args}`, 3_000);
+					refreshPane();
+				}
+				return;
+			case "/btw:save":
+				if (activeThread) {
+					store.saveThread(activeThread.id);
+					setTransientStatus(`Saved ${activeThread.id}`, 3_000);
+					refreshPane();
+				}
+				return;
+			case "/btw:promote":
+				await runPromotion(ctx, args);
+				return;
+			case "/btw:debate":
+				await runDebate(ctx, args);
+				return;
+			case "/btw:sync":
+				await syncDriftIncremental(ctx);
+				return;
+			case "/btw:refork":
+				ensureThread(ctx, true);
+				setTransientStatus("Re-forked from current main leaf.", 3_000);
+				return;
+			case "/btw:inject": {
+				const scope = args === "all" || args === "summary" || args === "last" ? args : "last";
+				injectToMainEditor(ctx, scope);
+				return;
+			}
+			case "/btw:copy": {
+				const scope = args === "all" || args === "summary" || args === "last" ? args : "last";
+				copyLastReply(ctx, scope);
+				return;
+			}
+			case "/btw:layout":
+				if (args === "center" || args === "full") {
+					layoutMode = args;
+					refreshPane();
+				} else if (args === "split" || args === "float") {
+					layoutMode = "center";
+					refreshPane();
+				} else {
+					cycleLayout();
+				}
+				return;
+			case "/btw:list":
+			case "/btw:search": {
+				const parsed = parseFlagTokens(args);
+				await openOrFocusPane(ctx, {
+					focus: true,
+					openDrawer: true,
+					drawerQuery: parsed.rest,
+					drawerAll: parsed.flags.get("all") === true,
+				});
+				return;
+			}
+			case "/btw:resume": {
+				if (!args) {
+					await openOrFocusPane(ctx, { focus: true, openDrawer: true });
+					return;
+				}
+				const found = store.findThread(args, ctx.sessionManager.getSessionId());
+				if (!found) {
+					setTransientStatus(`BTW thread not found: ${args}`, 3_500);
+					return;
+				}
+				disposeRuntime();
+				activeThread = found;
+				savedDraft = "";
+				unreadThreadIds.delete(found.id);
+				setTransientStatus(`Resumed ${found.title ?? found.id}`, 3_000);
+				emitLedgerChanged(ctx);
+				refreshPane();
+				return;
+			}
+			case "/btw:delete": {
+				const target = args ? store.findThread(args, ctx.sessionManager.getSessionId()) : activeThread;
+				if (!target) {
+					setTransientStatus("No matching BTW thread to delete.", 3_500);
+					return;
+				}
+				const wasActive = activeThread?.id === target.id;
+				unreadThreadIds.delete(target.id);
+				store.deleteThread(target.id);
+				if (wasActive) {
+					disposeRuntime();
+					activeThread = undefined;
+					closePane(true);
+				} else {
+					emitLedgerChanged(ctx);
+					setTransientStatus(`Deleted ${target.title ?? target.id}`, 3_000);
+					refreshPane();
+				}
+				return;
+			}
+			case "/btw:model": {
+				const thread = ensureThread(ctx);
+				if (!args || args === "reset") {
+					thread.modelOverride = undefined;
+					disposeRuntime();
+					store.persistThread(thread);
+					setTransientStatus("BTW model reset to parent model.", 3_500);
+					refreshPane();
+					return;
+				}
+				const model = resolveModelSpec(ctx, args);
+				if (!model) {
+					setTransientStatus(`Model not found: ${args}`, 3_500);
+					return;
+				}
+				thread.modelOverride = { provider: model.provider, id: model.id, api: model.api };
+				disposeRuntime();
+				store.persistThread(thread);
+				const same = sameModelIdentity(thread.anchor.parentModel, model);
+				setTransientStatus(
+					same ? `BTW model -> ${model.provider}/${model.id} (cache warm)` : `BTW model -> ${model.provider}/${model.id} (cross-model cold cache)`,
+					4_000,
+				);
+				refreshPane();
+				return;
+			}
+			case "/btw:thinking": {
+				const thread = ensureThread(ctx);
+				const val = args.toLowerCase();
+				if (!val || val === "reset") {
+					thread.thinkingOverride = undefined;
+					disposeRuntime();
+					store.persistThread(thread);
+					setTransientStatus("BTW thinking reset to parent setting.", 3_000);
+					refreshPane();
+					return;
+				}
+				if (!VALID_THINKING_LEVELS.has(val as ThinkingLevel)) {
+					setTransientStatus("Thinking must be: off|minimal|low|medium|high|xhigh|max|reset", 4_000);
+					return;
+				}
+				thread.thinkingOverride = val as ThinkingLevel;
+				activeRuntime?.setThinkingLevel(thread.thinkingOverride);
+				store.persistThread(thread);
+				setTransientStatus(`BTW thinking -> ${val}`, 3_000);
+				refreshPane();
+				return;
+			}
+			case "/btw:close":
+				closePane();
+				return;
+			default:
+				setTransientStatus(`Unknown inline command: ${cmd}`, 3_500);
+		}
+	};
+
+	const handleBtwEntry = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+		activeCtx = ctx;
+		const trimmed = args.trim();
+		if (ctx.mode !== "tui" || !ctx.hasUI) {
+			if (!trimmed) {
+				ctx.ui.notify("Pass a question inline when running /btw outside TUI mode.", "info");
+				return;
+			}
+			await sendFollowUp(ctx, trimmed);
+			const last = activeThread?.exchanges[activeThread.exchanges.length - 1];
+			if (last) {
+				pi.sendMessage({
+					customType: "pi-btw-note",
+					content: last.text,
+					display: true,
+					details: { threadId: activeThread?.id },
+				});
+			}
+			return;
+		}
+
+		await openOrFocusPane(ctx, { focus: true });
+		if (trimmed) {
+			// Run asynchronously so the main editor remains free while BTW streams
+			void sendFollowUp(ctx, trimmed);
+		}
+	};
+
+	// --- Slash Commands ---
+
+	pi.registerCommand("btw", {
+		description: "Open centered read-only BTW sidechain sheet (prefix-cache reusing fork). Usage: /btw [question]",
+		handler: handleBtwEntry,
+	});
+
+	pi.registerCommand("side", {
+		description: "Alias for /btw centered sidechain sheet. Usage: /side [question]",
+		handler: handleBtwEntry,
+	});
+
+	pi.registerCommand("btw:new", {
+		description: "Start a fresh BTW sidechain anchored at the current parent session leaf.",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			ensureThread(ctx, true);
+			await openOrFocusPane(ctx, { focus: true });
+			if (args.trim()) void sendFollowUp(ctx, args.trim());
+		},
+	});
+
+	pi.registerCommand("btw:name", {
+		description: "Name and persist the current BTW thread. Usage: /btw:name <title>",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const title = args.trim();
+			if (!title) {
+				ctx.ui.notify("Usage: /btw:name <title>", "warning");
+				return;
+			}
+			const thread = ensureThread(ctx);
+			store.renameThread(thread.id, title);
+			setTransientStatus(`Saved thread as "${title}"`, 3_000);
+			ctx.ui.notify(`BTW thread ${thread.id} saved as "${title}".`, "info");
+		},
+	});
+
+	pi.registerCommand("btw:save", {
+		description: "Persist the current ephemeral BTW thread.",
+		handler: async (_args, ctx) => {
+			activeCtx = ctx;
+			const thread = ensureThread(ctx);
+			store.saveThread(thread.id);
+			setTransientStatus(`Saved ${thread.title ?? thread.id}`, 3_000);
+			ctx.ui.notify(`BTW thread ${thread.id} saved.`, "info");
+		},
+	});
+
+	pi.registerCommand("btw:list", {
+		description: "List BTW threads bound to this session (pass --all for all sessions).",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const { flags, rest } = parseFlagTokens(args);
+			const all = flags.get("all") === true;
+			if (ctx.mode === "tui" && ctx.hasUI) {
+				await openOrFocusPane(ctx, { focus: true, openDrawer: true, drawerQuery: rest, drawerAll: all });
+				return;
+			}
+			const items = store.listThreads({ parentSessionId: ctx.sessionManager.getSessionId(), includeAllSessions: all });
+			const lines = items.map(
+				(s) => `${s.id} [${s.mode}/${s.lifecycle}] ${s.title ?? "(untitled)"} @${s.anchorLeafId?.slice(0, 6) ?? "root"} - ${s.preview}`,
+			);
+			ctx.ui.notify(lines.length > 0 ? lines.join("\n") : "No BTW threads found.", "info");
+		},
+	});
+
+	pi.registerCommand("btw:search", {
+		description: "Search BTW threads by title, anchor, or transcript content. Usage: /btw:search [--all] <query>",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const { flags, rest } = parseFlagTokens(args);
+			const all = flags.get("all") === true;
+			if (ctx.mode === "tui" && ctx.hasUI) {
+				await openOrFocusPane(ctx, { focus: true, openDrawer: true, drawerQuery: rest, drawerAll: all });
+				return;
+			}
+			const hits = store.searchThreads(rest, {
+				parentSessionId: ctx.sessionManager.getSessionId(),
+				includeAllSessions: all,
+			});
+			const lines = hits.map((h) => `${h.summary.id} (${h.summary.title ?? "untitled"}): ${h.snippet}`);
+			ctx.ui.notify(lines.length > 0 ? lines.join("\n") : "No matching BTW threads.", "info");
+		},
+	});
+
+	pi.registerCommand("btw:resume", {
+		description: "Resume a BTW thread by ID or title. Usage: /btw:resume <id-or-name>",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const query = args.trim();
+			if (!query) {
+				await openOrFocusPane(ctx, { focus: true, openDrawer: true });
+				return;
+			}
+			const found = store.findThread(query, ctx.sessionManager.getSessionId());
+			if (!found) {
+				ctx.ui.notify(`BTW thread not found: ${query}`, "warning");
+				return;
+			}
+			disposeRuntime();
+			activeThread = found;
+			await openOrFocusPane(ctx, { focus: true });
+			setTransientStatus(`Resumed ${found.title ?? found.id}`, 3_500);
+		},
+	});
+
+	pi.registerCommand("btw:delete", {
+		description: "Delete a BTW thread without touching parent session history. Usage: /btw:delete <id-or-name>",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const query = args.trim();
+			const target = query ? store.findThread(query, ctx.sessionManager.getSessionId()) : activeThread;
+			if (!target) {
+				ctx.ui.notify("No matching BTW thread to delete.", "warning");
+				return;
+			}
+			const wasActive = activeThread?.id === target.id;
+			store.deleteThread(target.id);
+			if (wasActive) {
+				disposeRuntime();
+				activeThread = undefined;
+				closePane(true);
+			}
+			emitLedgerChanged(ctx);
+			ctx.ui.notify(`Deleted BTW thread ${target.title ?? target.id}.`, "info");
+		},
+	});
+
+	pi.registerCommand("btw:promote", {
+		description: "Promote current read-only BTW thread to a write-capable pi-subagents run. Usage: /btw:promote [--worktree] [--agent=worker] [goal]",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			await openOrFocusPane(ctx, { focus: true });
+			void runPromotion(ctx, args);
+		},
+	});
+
+	pi.registerCommand("btw:debate", {
+		description: "Run multi-model cross-examination debate. Usage: /btw:debate [--models=m1,m2] [--rounds=2] [--via=direct|subagents] <topic>",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			await openOrFocusPane(ctx, { focus: true });
+			void runDebate(ctx, args);
+		},
+	});
+
+	pi.registerCommand("btw:sync", {
+		description: "Import incremental main-session updates at the tail of the BTW thread (preserves BTW prefix cache).",
+		handler: async (_args, ctx) => {
+			activeCtx = ctx;
+			await syncDriftIncremental(ctx);
+		},
+	});
+
+	pi.registerCommand("btw:refork", {
+		description: "Re-anchor a fresh BTW thread from the current main session leaf.",
+		handler: async (_args, ctx) => {
+			activeCtx = ctx;
+			ensureThread(ctx, true);
+			await openOrFocusPane(ctx, { focus: true });
+			setTransientStatus("Re-forked from latest main leaf.", 3_000);
+		},
+	});
+
+	pi.registerCommand("btw:inject", {
+		description: "Selectively reintegrate BTW output into the main editor and minimize. Usage: /btw:inject [last|summary|all]",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const scope = args.trim() === "all" || args.trim() === "summary" ? (args.trim() as "all" | "summary") : "last";
+			injectToMainEditor(ctx, scope);
+		},
+	});
+
+	pi.registerCommand("btw:copy", {
+		description: "Copy BTW output to clipboard via OSC 52. Usage: /btw:copy [last|summary|all]",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const scope = args.trim() === "all" || args.trim() === "summary" ? (args.trim() as "all" | "summary") : "last";
+			copyLastReply(ctx, scope);
+		},
+	});
+
+	pi.registerCommand("btw:model", {
+		description: "Override the BTW-only model (cross-model crosses cache boundary). Usage: /btw:model [provider/id | reset]",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const thread = ensureThread(ctx);
+			const spec = args.trim();
+			if (!spec || spec === "reset") {
+				thread.modelOverride = undefined;
+				disposeRuntime();
+				store.persistThread(thread);
+				setTransientStatus("BTW model reset to parent model (prefix cache eligible).", 4_000);
+				refreshPane();
+				return;
+			}
+			const model = resolveModelSpec(ctx, spec);
+			if (!model) {
+				ctx.ui.notify(`Model not found: ${spec}`, "warning");
+				return;
+			}
+			thread.modelOverride = { provider: model.provider, id: model.id, api: model.api };
+			disposeRuntime();
+			store.persistThread(thread);
+			const same = sameModelIdentity(thread.anchor.parentModel, model);
+			setTransientStatus(
+				same ? `BTW model -> ${model.provider}/${model.id} (cache warm)` : `BTW model -> ${model.provider}/${model.id} (cross-model cold cache)`,
+				4_500,
+			);
+			refreshPane();
+		},
+	});
+
+	pi.registerCommand("btw:thinking", {
+		description: "Override BTW-only thinking effort. Usage: /btw:thinking [off|minimal|low|medium|high|xhigh|max|reset]",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const thread = ensureThread(ctx);
+			const val = args.trim().toLowerCase();
+			if (!val || val === "reset") {
+				thread.thinkingOverride = undefined;
+				disposeRuntime();
+				store.persistThread(thread);
+				setTransientStatus("BTW thinking reset to parent setting.", 3_000);
+				refreshPane();
+				return;
+			}
+			if (!VALID_THINKING_LEVELS.has(val as ThinkingLevel)) {
+				ctx.ui.notify("Thinking level must be one of: off, minimal, low, medium, high, xhigh, max, reset.", "warning");
+				return;
+			}
+			thread.thinkingOverride = val as ThinkingLevel;
+			activeRuntime?.setThinkingLevel(thread.thinkingOverride);
+			store.persistThread(thread);
+			setTransientStatus(`BTW thinking -> ${val}`, 3_000);
+			refreshPane();
+		},
+	});
+
+	pi.registerCommand("btw:close", {
+		description: "Close the BTW modal and return focus cleanly to the main conversation (preserves thread & draft).",
+		handler: async () => {
+			closePane();
+		},
+	});
+
+	pi.registerCommand("btw:layout", {
+		description: "Switch BTW sheet layout. Usage: /btw:layout [center|full]",
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const val = args.trim().toLowerCase();
+			if (val === "center" || val === "full") {
+				layoutMode = val;
+			} else if (val === "split" || val === "float") {
+				layoutMode = "center";
+			} else {
+				cycleLayout();
+			}
+			if (activePane) {
+				setTransientStatus(`View -> ${layoutMode}`, 2_000);
+				refreshPane();
+			} else {
+				await openOrFocusPane(ctx, { focus: true });
+			}
+		},
+	});
+
+	// --- Promoted Subagent Live Lifecycle Feed ---
+
+	const unsubRpcLifecycle = rpc.onLifecycle((ev) => {
+		if (!activeThread || !activeThread.promotedRunId) return;
+		if (ev.runId && ev.runId !== activeThread.promotedRunId) return;
+
+		if (ev.asyncDir && !activeThread.promotedAsyncDir) {
+			activeThread.promotedAsyncDir = ev.asyncDir;
+			store.persistThread(activeThread);
+		}
+
+		if (ev.kind === "async-complete" || ev.kind === "process-terminal") {
+			const disk = readPromotedRunOutput(ev.asyncDir ?? activeThread.promotedAsyncDir);
+			const outputText = disk?.output || ev.text || `Promoted subagent ${activeThread.promotedRunId} finished (${ev.state ?? "done"}).`;
+			store.appendExchange(activeThread.id, {
+				id: `btw-subdone-${randomUUID().slice(0, 8)}`,
+				timestamp: Date.now(),
+				role: "assistant",
+				text: truncateAscii(outputText, 8_000),
+				viaSubagentRunId: activeThread.promotedRunId,
+			});
+			if (!isPaneVisible()) {
+				unreadThreadIds.add(activeThread.id);
+				emitLedgerChanged(activeCtx);
+			}
+			setTransientStatus(`Promoted run ${activeThread.promotedRunId.slice(0, 8)} settled.`, 4_000);
+			refreshPane();
+		} else if (ev.kind === "jobs-changed" || ev.kind === "child-status") {
+			if (ev.state) {
+				setTransientStatus(`Subagent ${activeThread.promotedRunId.slice(0, 8)}: ${ev.state}`, 3_000);
+			}
+			refreshPane();
+		}
+	});
+
+	// --- Level-Triggered Ledger & Statusline Ambient Re-Entry Bus ---
+
+	const unsubLedgerReq = pi.events.on(BTW_LEDGER_REQUEST_EVENT, (raw: unknown) => {
+		const req = raw as Partial<BtwLedgerRequest> | undefined;
+		if (!req || typeof req.requestId !== "string" || !req.requestId.trim()) return;
+		const sessionId =
+			typeof req.sessionId === "string" && req.sessionId.trim().length > 0
+				? req.sessionId.trim()
+				: activeCtx?.sessionManager.getSessionId() ?? "";
+		const reply: BtwLedgerReply = {
+			version: 1,
+			requestId: req.requestId,
+			snapshot: buildLedgerSnapshot(sessionId),
+		};
+		pi.events.emit(`${BTW_LEDGER_REPLY_PREFIX}${req.requestId}`, reply);
+	});
+
+	const unsubBtwOpen = pi.events.on(BTW_OPEN_EVENT, (raw: unknown) => {
+		if (!activeCtx) return;
+		const req = raw as Partial<BtwOpenRequest> | undefined;
+		if (req?.threadId) {
+			const loaded = store.getThread(req.threadId);
+			if (loaded) {
+				if (activeThread?.id !== loaded.id) disposeRuntime();
+				activeThread = loaded;
+			}
+		}
+		void openOrFocusPane(activeCtx, { focus: true });
+	});
+
+	// --- Parent Lifecycle Hooks ---
+
+	pi.on("session_start", (_event, ctx) => {
+		activeCtx = ctx;
+		config = loadBtwConfig(ctx.cwd, ctx.isProjectTrusted());
+		store = new BtwThreadStore({ rootDir: config.storageDir, persistEphemeral: config.persistEphemeral });
+		store.pruneEphemeral(config.ephemeralMaxAgeMs);
+		layoutMode = config.defaultLayout;
+		parentCacheTracker.setTtlMs(config.parentCacheTtlMs);
+		parentCacheTracker.touchParent();
+		overlapTracker.reset();
+		parentPrefixSnapshot = undefined;
+		unreadThreadIds.clear();
+		savedDraft = "";
+		disposeRuntime();
+		activeThread = undefined;
+		pi.events.emit(BTW_LEDGER_READY_EVENT, { version: 1, sessionId: ctx.sessionManager.getSessionId() });
+		emitLedgerChanged(ctx);
+	});
+
+	pi.on("context_with_system", (event, ctx) => {
+		activeCtx = ctx;
+		parentPrefixSnapshot = captureParentPrefixSnapshot(
+			event.messages,
+			ctx.sessionManager.getSessionId(),
+			ctx.sessionManager.getLeafId(),
+			ctx.model,
+		);
+		parentCacheTracker.touchParent();
+		return undefined;
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		activeCtx = ctx;
+		parentCacheTracker.touchParent();
+		refreshPane();
+	});
+
+	pi.on("agent_end", (_event, ctx) => {
+		activeCtx = ctx;
+		parentCacheTracker.touchParent();
+		refreshPane();
+	});
+
+	pi.on("tool_execution_start", (event, ctx) => {
+		activeCtx = ctx;
+		overlapTracker.onParentToolStart(event.toolCallId, event.toolName, event.args, ctx.cwd);
+		refreshPane();
+	});
+
+	pi.on("tool_execution_end", (event, ctx) => {
+		activeCtx = ctx;
+		overlapTracker.onParentToolEnd(event.toolCallId);
+		refreshPane();
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		activeCtx = ctx;
+		emitLedgerChanged(ctx);
+		refreshPane();
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		activeCtx = ctx;
+		parentCacheTracker.touchParent();
+		refreshPane();
+	});
+
+	pi.on("cache_warming_decision", (event) => {
+		// Keep the parent prompt cache warm while the operator is active in BTW or a BTW stream runs in background
+		const btwBusy = isPaneVisible() || Boolean(activeRuntime?.isStreaming()) || isDebating;
+		if (config.keepParentCacheWarm && btwBusy && event.action === "stop") {
+			return { action: "warm" };
+		}
+		return undefined;
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		activeDebateAbort?.abort();
+		activeDebateAbort = undefined;
+		disposeRuntime();
+		closePane(true);
+		unreadThreadIds.clear();
+		unsubRpcLifecycle();
+		unsubLedgerReq();
+		unsubBtwOpen();
+		rpc.dispose();
+		if (statusTimer) {
+			clearTimeout(statusTimer);
+			statusTimer = undefined;
+		}
+		store.clearInMemoryEphemeralForSession(ctx.sessionManager.getSessionId());
+	});
+}

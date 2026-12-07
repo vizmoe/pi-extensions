@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Visual verification CLI for pi-extensions statusline.
+Visual verification CLI for pi-extensions (`pi-statusline` & `pi-btw`).
 
 Launches real Pi 1.8.0 in isolated PTYs across targeted or full scenario suites,
 renders 2x Retina screenshots via macOS CoreText using the user's live Rex font,
@@ -115,7 +115,11 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Real Pi 1.8.0 PTY visual verification & HTML/Markdown report generator.",
     )
-    p.add_argument("--all", action="store_true", help="Run all 13 scenarios (S01–S13) regardless of git diff.")
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help=f"Run all {len(SCENARIOS)} scenarios ({SCENARIOS[0].id}–{SCENARIOS[-1].id}) regardless of git diff.",
+    )
     p.add_argument("--scenario", "-s", type=str, default="", help="Comma-separated scenario IDs, e.g. S10,S11.")
     p.add_argument("--baseline", action="store_true", help="Save/update baseline images from this run.")
     p.add_argument("--workers", "-w", type=int, default=4, help="Parallel worker count (default: 4).")

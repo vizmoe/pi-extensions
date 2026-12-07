@@ -6,7 +6,8 @@ import type {
 	Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { loadStatuslineConfig, readAutoCompactEnabled } from "./config.ts";
+import { BTW_OPEN_EVENT } from "../shared/btw-protocol.ts";
+import { loadStatuslineConfig } from "./config.ts";
 import {
 	formatCompactNumber,
 	formatCost,
@@ -19,8 +20,10 @@ import {
 import { EMPTY_GIT_SNAPSHOT, GitStatusMonitor } from "./git.ts";
 import { findHitBox, hitBoxKey, renderStatuslineWithLayout, subagentUsesDifferentModel } from "./layout.ts";
 import { QuotaManager } from "./quota/index.ts";
+import { isMagpieModel, readMagpieFastPicks, resolveModelFastModeCapability } from "./quota/magpie.ts";
 import { isActiveSubagentState, SubagentTracker } from "./subagents.ts";
 import type {
+	FastModeSnapshot,
 	FooterHitBox,
 	FooterInteractionState,
 	LayoutMode,
@@ -40,10 +43,50 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let activeCtx: ExtensionContext | undefined;
 	let activeTui: TUI | undefined;
 	let config: StatuslineConfig = loadStatuslineConfig(process.cwd(), false);
-	let autoCompactEnabled = true;
+	let magpieFastPicks: ReadonlySet<string> = readMagpieFastPicks();
+	const fastModeOverrides = new Map<string, boolean>();
+	const observedServiceTiers = new Map<string, boolean>();
 	let enabled = config.enabled;
 	let stateVersion = 0;
 	let latestResponseId: string | undefined;
+
+	const modelFastKey = (provider: string, id: string): string =>
+		`${provider.toLowerCase()}/${id.trim().toLowerCase()}`;
+
+	const resolveFastModeSnapshot = (model: ExtensionContext["model"]): FastModeSnapshot | undefined => {
+		if (!config.fastMode.enabled || !model) return undefined;
+		const resolved = resolveModelFastModeCapability(
+			model,
+			quotaManager?.getMagpieFastCapableModels(),
+			magpieFastPicks,
+		);
+		if (!resolved.supported) return undefined;
+		const key = modelFastKey(model.provider, model.id);
+		const override = fastModeOverrides.get(key);
+		if (override !== undefined) {
+			return { supported: true, enabled: override, source: "override" };
+		}
+		if (!isMagpieModel(model.provider, model.baseUrl) && observedServiceTiers.has(key)) {
+			return { supported: true, enabled: observedServiceTiers.get(key)!, source: "observed" };
+		}
+		return { supported: true, enabled: resolved.enabled, source: resolved.source };
+	};
+
+	const refreshMagpieFastPicks = (): void => {
+		const prev = magpieFastPicks;
+		const next = readMagpieFastPicks();
+		// If the user explicitly toggled a model in Magpie settings.json, clear any stale local override for it.
+		for (const key of Array.from(fastModeOverrides.keys())) {
+			const slash = key.indexOf("/");
+			if (slash <= 0) continue;
+			const provider = key.slice(0, slash);
+			const modelId = key.slice(slash + 1);
+			if (provider === "magpie" && prev.has(modelId) !== next.has(modelId)) {
+				fastModeOverrides.delete(key);
+			}
+		}
+		magpieFastPicks = next;
+	};
 
 	function extractLatestResponseId(ctx: ExtensionContext): string | undefined {
 		const branch = ctx.sessionManager.getBranch();
@@ -132,7 +175,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		if (u.execution) {
 			const e = u.execution;
 			const eParts: string[] = [
-				e.turnNumber > 0 ? `T${e.turnNumber} ${e.phase}` : e.phase,
+				e.turnNumber > 0 ? `${e.turnNumber}t ${e.phase}` : e.phase,
 				formatElapsed(e.startedAtMs, Date.now()),
 			];
 			if (e.primaryToolName) {
@@ -217,16 +260,36 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		}
 		const hasSubagentSpend =
 			u.sessionTotal.subagentCost > 0 || u.sessionTotal.subagentTokens > 0 || u.sessionTotal.subagentRuns > 0;
-		const subagentSplit = hasSubagentSpend
-			? (() => {
-					const parentCost = Math.max(0, u.sessionTotal.cost - u.sessionTotal.subagentCost);
-					const subCount = Math.max(1, u.sessionTotal.subagentRuns);
-					const tokSuffix =
-						u.sessionTotal.subagentTokens > 0 ? ` / ${formatCompactNumber(u.sessionTotal.subagentTokens)}` : "";
-					return `parent ${formatCost(parentCost)} + ${subCount} subagent${subCount === 1 ? "" : "s"} ${formatCost(u.sessionTotal.subagentCost)}${tokSuffix}`;
-				})()
-			: undefined;
-		const totalDetail = [sessMeta.join(", "), subagentSplit].filter(Boolean).join(" · ");
+		const hasBtwSpend =
+			(u.sessionTotal.btwCost ?? 0) > 0 || (u.sessionTotal.btwTokens ?? 0) > 0 || (u.sessionTotal.btwTurns ?? 0) > 0;
+		const splitBreakdown =
+			hasSubagentSpend || hasBtwSpend
+				? (() => {
+						const btwCost = u.sessionTotal.btwCost ?? 0;
+						const parentCost = Math.max(0, u.sessionTotal.cost - u.sessionTotal.subagentCost - btwCost);
+						const segs: string[] = [`parent ${formatCost(parentCost)}`];
+						if (hasBtwSpend) {
+							const turns = Math.max(1, u.sessionTotal.btwTurns ?? 0);
+							const btwTok =
+								(u.sessionTotal.btwTokens ?? 0) > 0
+									? ` / ${formatCompactNumber(u.sessionTotal.btwTokens ?? 0)}`
+									: "";
+							segs.push(`btw (${turns}t) ${formatCost(btwCost)}${btwTok}`);
+						}
+						if (hasSubagentSpend) {
+							const subCount = Math.max(1, u.sessionTotal.subagentRuns);
+							const tokSuffix =
+								u.sessionTotal.subagentTokens > 0
+									? ` / ${formatCompactNumber(u.sessionTotal.subagentTokens)}`
+									: "";
+							segs.push(
+								`${subCount} subagent${subCount === 1 ? "" : "s"} ${formatCost(u.sessionTotal.subagentCost)}${tokSuffix}`,
+							);
+						}
+						return segs.join(" + ");
+					})()
+				: undefined;
+		const totalDetail = [sessMeta.join(", "), splitBreakdown].filter(Boolean).join(" · ");
 		parts.push(`Total: ${formatCost(u.sessionTotal.cost)}${totalDetail ? ` (${totalDetail})` : ""}`);
 		return parts.join(" | ");
 	};
@@ -276,7 +339,9 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		const schedSummary = sc
 			? ` | Schedules: ${sc.activeCount} active${sc.pausedCount > 0 ? `, ${sc.pausedCount} paused` : ""}${sc.nextRunAtMs ? ` (next: ${sc.nextName ?? "run"} in ${formatResetCountdown(sc.nextRunAtMs, nowMs)})` : ""}`
 			: "";
-		ctx.ui.notify(`Quota: ${qSummary} | Git: ${gSummary} | ${telemetry}${subSummary}${schedSummary}`, "info");
+		const fm = resolveFastModeSnapshot(ctx.model);
+		const fastSummary = fm ? ` | Fast: ${fm.enabled ? "on" : "off"} (${fm.source})` : "";
+		ctx.ui.notify(`Quota: ${qSummary}${fastSummary} | Git: ${gSummary} | ${telemetry}${subSummary}${schedSummary}`, "info");
 	};
 
 	const disableFocusReporting = () => {
@@ -558,6 +623,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
 				gitMonitor?.setCwd(effectiveCwd);
 				subagents.setCwd(effectiveCwd);
+				subagents.setSessionId(ctx.sessionManager.getSessionId());
 				const gitSnap = gitMonitor?.getSnapshot() ?? EMPTY_GIT_SNAPSHOT;
 				// If gitMonitor hasn't resolved yet, fall back to footerData's immediate branch signal
 				const effectiveGit =
@@ -601,10 +667,10 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 									tokens: effectiveTokens,
 									contextWindow,
 									percent: effectivePercent,
-									autoCompactEnabled,
 									compactionCount: usage.compactionCount,
 								}
 							: undefined,
+					fastMode: resolveFastModeSnapshot(model),
 					quota: quotaManager?.getSnapshot(),
 					outputRate: usage.outputRate,
 					ttft: usage.ttft,
@@ -630,6 +696,22 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 							cycleThinking(1);
 						}
 						bumpAndRender();
+						break;
+					}
+					case "fast_mode": {
+						const model = liveCtx.model;
+						if (!model) break;
+						const key = modelFastKey(model.provider, model.id);
+						if (isRight) {
+							fastModeOverrides.delete(key);
+							refreshMagpieFastPicks();
+							triggerFlash("fast_mode", "auto");
+						} else {
+							const current = resolveFastModeSnapshot(model);
+							const nextEnabled = !(current?.enabled ?? false);
+							fastModeOverrides.set(key, nextEnabled);
+							triggerFlash("fast_mode", nextEnabled ? "fast" : "off");
+						}
 						break;
 					}
 					case "quota": {
@@ -665,7 +747,16 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 						liveCtx.ui.notify(formatTelemetrySummary(liveCtx), "info");
 						break;
 					}
+					case "btw": {
+						if (isRight) {
+							liveCtx.ui.notify(formatTelemetrySummary(liveCtx), "info");
+						} else {
+							pi.events.emit(BTW_OPEN_EVENT, { version: 1 });
+						}
+						break;
+					}
 					case "last_round":
+					case "rounds":
 					case "ttft":
 					case "tokens_per_second":
 					case "session_total": {
@@ -836,6 +927,19 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 						bumpAndRender();
 						return { handled: true, render: true };
 					}
+					if (hit.id === "fast_mode") {
+						const liveCtx = activeCtx ?? ctx;
+						const model = liveCtx.model;
+						if (model) {
+							const key = modelFastKey(model.provider, model.id);
+							const current = resolveFastModeSnapshot(model);
+							const nextEnabled = !(current?.enabled ?? false);
+							fastModeOverrides.set(key, nextEnabled);
+							triggerFlash("fast_mode", nextEnabled ? "fast" : "off");
+							return { handled: true, render: true };
+						}
+						return undefined;
+					}
 					if (hit.id === "quota") {
 						const nextMode: QuotaDisplayMode = config.quota.display === "remaining" ? "used" : "remaining";
 						config = { ...config, quota: { ...config.quota, display: nextMode } };
@@ -902,9 +1006,11 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					}
 					const modelSig = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
 					const thinkSig = ctx.thinkingLevel ?? pi.getThinkingLevel();
+					const fm = resolveFastModeSnapshot(ctx.model);
+					const fastSig = fm ? `${fm.enabled ? 1 : 0}:${fm.source}` : "";
 					const branchSig = footerData.getGitBranch() ?? "";
 					const hoverSig = isFullscreen ? (hoveredKey ?? "") : "";
-					const renderKey = `${stateVersion}|${leafId}|${entryCount}|${modelSig}|${thinkSig}|${branchSig}|${extSig}|${hoverSig}|${flashSig}`;
+					const renderKey = `${stateVersion}|${leafId}|${entryCount}|${modelSig}|${thinkSig}|${fastSig}|${branchSig}|${extSig}|${hoverSig}|${flashSig}`;
 
 					if (cachedWidth === width && cachedKey === renderKey && cachedLines.length > 0) {
 						return cachedLines;
@@ -943,6 +1049,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		const effectiveCwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		subagents.attach(pi.events);
 		subagents.setCwd(effectiveCwd);
+		subagents.setSessionId(ctx.sessionManager.getSessionId());
 
 		if (config.git.enabled) {
 			gitMonitor = new GitStatusMonitor({
@@ -959,6 +1066,10 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			getConfig: () => config.quota,
 			onChange: () => {
 				scheduleCountdownTick();
+				bumpAndRender();
+			},
+			onMagpieMetaChange: () => {
+				refreshMagpieFastPicks();
 				bumpAndRender();
 			},
 		});
@@ -982,7 +1093,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		latestResponseId = extractLatestResponseId(ctx);
 
 		config = loadStatuslineConfig(ctx.cwd, ctx.isProjectTrusted());
-		autoCompactEnabled = readAutoCompactEnabled(ctx.cwd, ctx.isProjectTrusted());
+		refreshMagpieFastPicks();
 		enabled = config.enabled;
 
 		if (ctx.mode !== "tui" || !ctx.hasUI) return;
@@ -1002,8 +1113,39 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	pi.on("model_select", (_event, ctx) => {
 		activeCtx = ctx;
 		usageTracker.invalidate();
+		refreshMagpieFastPicks();
 		quotaManager?.syncModel(false);
 		bumpAndRender();
+	});
+
+	pi.on("before_provider_request", (event, ctx) => {
+		activeCtx = ctx;
+		const model = ctx.model;
+		if (!model) return;
+		if (model.api !== "openai-responses" && model.api !== "openai-codex-responses") return;
+		const key = modelFastKey(model.provider, model.id);
+		const override = fastModeOverrides.get(key);
+		if (override === undefined) return;
+		if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return;
+		return {
+			...(event.payload as Record<string, unknown>),
+			service_tier: override ? "priority" : "default",
+		};
+	});
+
+	pi.on("provider_stream_event", (event) => {
+		if (event.api !== "openai-responses" && event.api !== "openai-codex-responses") return;
+		const data = event.data as { type?: unknown; response?: { service_tier?: unknown } } | undefined;
+		if (!data || (data.type !== "response.created" && data.type !== "response.completed")) return;
+		const rawTier = typeof data.response?.service_tier === "string" ? data.response.service_tier.trim().toLowerCase() : undefined;
+		if (!rawTier) return;
+		const isFast = rawTier === "priority" || rawTier === "fast";
+		if (!isFast && rawTier !== "default") return;
+		const key = modelFastKey(event.provider, event.model);
+		if (observedServiceTiers.get(key) !== isFast) {
+			observedServiceTiers.set(key, isFast);
+			bumpAndRender();
+		}
 	});
 
 	pi.on("thinking_level_select", (_event, ctx) => {
@@ -1204,6 +1346,10 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				"refresh",
 				"toggle",
 				"info",
+				"fast on",
+				"fast off",
+				"fast toggle",
+				"fast auto",
 				"mode auto",
 				"mode compact",
 				"mode balanced",
@@ -1223,9 +1369,44 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 			if (sub === "refresh") {
 				subagents.refresh();
+				refreshMagpieFastPicks();
 				await Promise.all([gitMonitor?.refresh(), quotaManager?.refresh(true, true)]);
 				bumpAndRender();
 				ctx.ui.notify("Statusline refreshed", "info");
+				return;
+			}
+
+			if (sub === "fast") {
+				const model = ctx.model;
+				const current = resolveFastModeSnapshot(model);
+				if (!model || !current?.supported) {
+					ctx.ui.notify("Current model does not support Fast Mode", "warning");
+					return;
+				}
+				const mode = parts[1]?.toLowerCase() ?? "toggle";
+				const key = modelFastKey(model.provider, model.id);
+				if (mode === "on") {
+					fastModeOverrides.set(key, true);
+					bumpAndRender();
+					ctx.ui.notify(`Fast Mode: on (${model.id})`, "info");
+				} else if (mode === "off") {
+					fastModeOverrides.set(key, false);
+					bumpAndRender();
+					ctx.ui.notify(`Fast Mode: off (${model.id})`, "info");
+				} else if (mode === "toggle") {
+					const nextEnabled = !current.enabled;
+					fastModeOverrides.set(key, nextEnabled);
+					bumpAndRender();
+					ctx.ui.notify(`Fast Mode: ${nextEnabled ? "on" : "off"} (${model.id})`, "info");
+				} else if (mode === "auto") {
+					fastModeOverrides.delete(key);
+					refreshMagpieFastPicks();
+					bumpAndRender();
+					const restored = resolveFastModeSnapshot(model);
+					ctx.ui.notify(`Fast Mode: auto (${restored?.enabled ? "on" : "off"} via ${restored?.source ?? "default"})`, "info");
+				} else {
+					ctx.ui.notify("Usage: /statusline fast <on|off|toggle|auto>", "warning");
+				}
 				return;
 			}
 

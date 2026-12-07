@@ -5,12 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+	fetchMagpieFastCapableModelsHttp,
 	fetchMagpieQuotasHttp,
 	type MagpieQuotaEntryRaw,
 	type MagpieRoutingGroup,
+	readMagpieFastPicks,
 	readMagpieQuotasFromDisk,
 	readMagpieRoutingGroups,
 	readRecentMagpieRoute,
+	resolveMagpieModelsEndpoint,
+	resolveModelFastModeCapability,
 	selectMagpieQuota,
 } from "../extensions/statusline/quota/magpie.ts";
 
@@ -282,6 +286,101 @@ describe("Magpie native quota provider", () => {
 			);
 			assert.equal(entries.length, SAMPLE_ENTRIES.length);
 		} finally {
+			await new Promise<void>((r) => server.close(() => r()));
+		}
+	});
+
+	it("detects Fast Mode capability & active state from Magpie /v1/models, settings.json fastPicks, and direct providers", async () => {
+		assert.equal(
+			resolveMagpieModelsEndpoint("http://127.0.0.1:3425/v1", null),
+			"http://127.0.0.1:3425/v1/models",
+		);
+		assert.equal(
+			resolveMagpieModelsEndpoint(undefined, "http://127.0.0.1:3425/v1/magpie/quotas"),
+			"http://127.0.0.1:3425/v1/models",
+		);
+
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-fast-"));
+		const server = createServer((req, res) => {
+			assert.equal(req.url, "/v1/models");
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					data: [
+						{ id: "codex/gpt-6.2-astra", service_tiers: [{ id: "priority", name: "Fast" }] },
+						{ id: "codex/gpt-6-luna", service_tiers: [{ id: "priority", name: "Fast" }] },
+						{ id: "grok/grok-4.7" },
+						{ id: "group/auto-deepseek-flash", service_tiers: [] },
+					],
+				}),
+			);
+		});
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+		const addr = server.address();
+		assert.ok(addr && typeof addr === "object");
+
+		try {
+			writeFileSync(
+				join(dir, "settings.json"),
+				JSON.stringify({
+					fastPicks: {
+						pi: ["codex/gpt-6.2-astra"],
+					},
+				}),
+			);
+			const picks = readMagpieFastPicks(dir, "pi");
+			assert.equal(picks.has("codex/gpt-6.2-astra"), true);
+			assert.equal(picks.has("codex/gpt-6-luna"), false);
+
+			const capable = await fetchMagpieFastCapableModelsHttp(
+				`http://127.0.0.1:${addr.port}/v1/models`,
+				"magpie",
+				AbortSignal.timeout(2_000),
+			);
+			assert.equal(capable.has("codex/gpt-6.2-astra"), true);
+			assert.equal(capable.has("codex/gpt-6-luna"), true);
+			assert.equal(capable.has("grok/grok-4.7"), false);
+
+			// Magpie Codex with fastPicks enabled -> supported & enabled
+			assert.deepEqual(
+				resolveModelFastModeCapability({ provider: "magpie", id: "codex/gpt-6.2-astra" }, capable, picks),
+				{ supported: true, enabled: true, source: "magpie" },
+			);
+			// Magpie Codex without fastPicks -> supported & disabled
+			assert.deepEqual(
+				resolveModelFastModeCapability({ provider: "magpie", id: "codex/gpt-6-luna" }, capable, picks),
+				{ supported: true, enabled: false, source: "magpie" },
+			);
+			// Magpie non-Codex model without service_tiers -> unsupported (hidden)
+			assert.deepEqual(
+				resolveModelFastModeCapability({ provider: "magpie", id: "grok/grok-4.7" }, capable, picks),
+				{ supported: false, enabled: false, source: "magpie" },
+			);
+			assert.deepEqual(
+				resolveModelFastModeCapability({ provider: "magpie", id: "group/auto-deepseek-flash" }, capable, picks),
+				{ supported: false, enabled: false, source: "magpie" },
+			);
+			// Direct openai-codex provider -> supported
+			assert.deepEqual(
+				resolveModelFastModeCapability({ provider: "openai-codex", id: "gpt-6.2-astra", api: "openai-codex-responses" }, undefined, new Set()),
+				{ supported: true, enabled: false, source: "default" },
+			);
+			// Direct anthropic provider -> unsupported (hidden)
+			assert.deepEqual(
+				resolveModelFastModeCapability({ provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages" }, undefined, new Set()),
+				{ supported: false, enabled: false, source: "default" },
+			);
+			// Explicit samplingParams.service_tier = "priority" -> supported & enabled
+			assert.deepEqual(
+				resolveModelFastModeCapability(
+					{ provider: "openai", id: "gpt-6.2-astra", api: "openai-responses", samplingParams: { service_tier: "priority" } },
+					undefined,
+					new Set(),
+				),
+				{ supported: true, enabled: true, source: "model" },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 			await new Promise<void>((r) => server.close(() => r()));
 		}
 	});

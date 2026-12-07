@@ -147,6 +147,16 @@ function subagentCostSignature(subagentCost: SubagentCostSnapshot | undefined): 
 			parts.push(`a:${a.runId}:${u.input}:${u.output}:${u.cacheRead}:${u.cacheWrite}:${u.cost.toFixed(6)}:${u.runs}`);
 		}
 	}
+	if (subagentCost.btwLedger) {
+		const bl = subagentCost.btwLedger;
+		const tSig = bl.threads
+			.map(
+				(t) =>
+					`${t.threadId}@${t.anchorLeafId ?? "r"}:${t.localUsage.input}:${t.localUsage.output}:${t.localUsage.cacheRead}:${t.localUsage.cacheWrite}:${t.localUsage.cost.toFixed(6)}:${t.localUsage.turns}:${t.streaming ? 1 : 0}:${t.unread ? 1 : 0}:${t.hasDraft ? 1 : 0}`,
+			)
+			.join(",");
+		parts.push(`btw:${bl.sessionId}:${bl.minimized ? 1 : 0}:${tSig}`);
+	}
 	return parts.join(";");
 }
 
@@ -287,6 +297,7 @@ export function applySubagentCostOverlay(
 	base: SessionUsageSnapshot,
 	branchEntries: readonly SessionEntry[],
 	subagentCost: SubagentCostSnapshot | undefined,
+	activeSessionId?: string,
 ): SessionUsageSnapshot {
 	if (!subagentCost) return base;
 	const { ledger: branchPersisted, settledRunIds: branchSettledRunIds } =
@@ -336,6 +347,67 @@ export function applySubagentCostOverlay(
 			if (rpcRunIds?.has(item.runId) || branchSettledRunIds.has(item.runId)) continue;
 			const u = item.usage;
 			addDelta(u.input, u.output, u.cacheRead, u.cacheWrite, u.cost, u.runs);
+		}
+	}
+
+	if (subagentCost.btwLedger) {
+		const ledger = subagentCost.btwLedger;
+		// Enforce session isolation and branch-scoped provenance (only count BTW threads anchored on active branch)
+		if (!activeSessionId || ledger.sessionId === activeSessionId) {
+			const branchEntryIds = new Set<string>();
+			for (const e of branchEntries) {
+				if (e.id) branchEntryIds.add(e.id);
+			}
+			let btwInput = 0;
+			let btwOutput = 0;
+			let btwCacheRead = 0;
+			let btwCacheWrite = 0;
+			let btwCost = 0;
+			let btwTurns = 0;
+			let btwThreads = 0;
+			let btwStreaming = 0;
+			let btwUnread = 0;
+			let btwHasDraft = false;
+
+			for (const t of ledger.threads) {
+				if (t.anchorLeafId !== null && !branchEntryIds.has(t.anchorLeafId)) continue;
+				if (t.streaming) btwStreaming += 1;
+				if (t.unread) btwUnread += 1;
+				if (t.hasDraft) btwHasDraft = true;
+				const u = t.localUsage;
+				const tTok = u.input + u.output + u.cacheRead + u.cacheWrite;
+				if (tTok > 0 || u.cost > 0 || u.turns > 0) {
+					btwInput += u.input;
+					btwOutput += u.output;
+					btwCacheRead += u.cacheRead;
+					btwCacheWrite += u.cacheWrite;
+					btwCost += u.cost;
+					btwTurns += u.turns;
+					btwThreads += 1;
+				}
+			}
+
+			const btwTotalTokens = btwInput + btwOutput + btwCacheRead + btwCacheWrite;
+			if (btwTotalTokens > 0 || btwCost > 0 || btwTurns > 0) {
+				out.input += btwInput;
+				out.output += btwOutput;
+				out.cacheRead += btwCacheRead;
+				out.cacheWrite += btwCacheWrite;
+				out.cost += btwCost;
+				out.btwTokens = (out.btwTokens ?? 0) + btwTotalTokens;
+				out.btwCost = (out.btwCost ?? 0) + btwCost;
+				out.btwTurns = (out.btwTurns ?? 0) + btwTurns;
+				out.btwThreads = (out.btwThreads ?? 0) + btwThreads;
+			}
+			if (btwStreaming > 0) {
+				out.btwStreaming = btwStreaming;
+			}
+			if (btwUnread > 0) {
+				out.btwUnread = btwUnread;
+			}
+			if (btwHasDraft) {
+				out.btwHasDraft = true;
+			}
 		}
 	}
 
@@ -1163,7 +1235,7 @@ export class UsageTracker {
 
 		const baseSessionTotal = computeSessionUsage(entries);
 		const sessionTotal: SessionUsageSnapshot = {
-			...applySubagentCostOverlay(baseSessionTotal, branch, subagentCost),
+			...applySubagentCostOverlay(baseSessionTotal, branch, subagentCost, sessionId),
 			userRounds,
 		};
 

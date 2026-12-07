@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
@@ -115,6 +116,7 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 		model: {
 			provider: "magpie",
 			id: "codex/gpt-6.2-astra",
+			api: "openai-responses",
 			reasoning: true,
 			contextWindow: 500_000,
 		},
@@ -194,9 +196,12 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 	statuslineExtension(fakePi as never);
 
 	const emit = (name: string, event: unknown) => {
+		let result: unknown;
 		for (const fn of handlers.get(name) ?? []) {
-			fn(event, fakeCtx);
+			const r = fn(event, fakeCtx);
+			if (r !== undefined) result = r;
 		}
+		return result;
 	};
 
 	emit("session_start", {});
@@ -205,6 +210,10 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 		emit,
 		events: fakeEvents,
 		getFooter: () => mountedFooter!,
+		setModel: (next: typeof fakeCtx.model) => {
+			fakeCtx.model = next;
+			emit("model_select", {});
+		},
 		terminalWrites,
 		notifications,
 		getThinking: () => currentThinking,
@@ -286,9 +295,9 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			assert.equal(liveLines.length, 3, "Active run renders 3 stratified rows");
 			const liveRow0 = stripVTControlCharacters(liveLines[0]!);
 			const liveRow1 = stripVTControlCharacters(liveLines[1]!);
-			// Live streaming context update bumped 120k -> 150k, Row 2 shows live execution T1 streaming + TTFT
+			// Live streaming context update bumped 120k -> 150k, Row 2 shows live execution R1 · 1t streaming + TTFT
 			assert.match(liveRow0, /150k\/500k/);
-			assert.match(liveRow1, /T1 streaming/);
+			assert.match(liveRow1, /R1 · 1t streaming/);
 			assert.match(liveRow1, /\uF251  \d+(?:ms|s) ttft/);
 
 			// Settle run -> Row 2 transitions cleanly back to settled Last Round + TTFT + tok/s
@@ -299,8 +308,9 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const row0 = stripVTControlCharacters(initialLines[0]!);
 			const row1 = stripVTControlCharacters(initialLines[1]!);
 			const row2 = stripVTControlCharacters(initialLines[2]!);
+			assert.match(row1, /\uF1DA  R1 · \uF062 12k \uF063 320/);
 			assert.match(row1, /\uF251  \d+(?:ms|s) ttft/);
-			assert.match(row1, /\uF51E  32k  \uF0E6  1r  \$0\.160$/);
+			assert.match(row1, /\uF51E  32k  \$0\.160$/);
 
 			// Find `high` thinking badge position on row 0
 			const thinkCol = row0.indexOf("high");
@@ -357,6 +367,66 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 		}
 	});
 
+	it("toggles Fast Mode on click, injects service_tier in before_provider_request, and hides Fast Mode on unsupported providers", () => {
+		const prevXdg = process.env.XDG_CONFIG_HOME;
+		const tmpXdg = mkdtempSync(join(tmpdir(), "pi-sl-xdg-"));
+		mkdirSync(join(tmpXdg, "magpie"), { recursive: true });
+		writeFileSync(join(tmpXdg, "magpie", "settings.json"), JSON.stringify({ fastPicks: { pi: [] } }));
+		process.env.XDG_CONFIG_HOME = tmpXdg;
+
+		const fs = createHarness("fullscreen");
+		try {
+			const footer = fs.getFooter();
+			const row0OffRaw = footer.render(160)[0]!;
+			const row0Off = stripVTControlCharacters(row0OffRaw);
+			assert.match(row0Off, /· \u{F06D5}/u, "Codex model with Fast Mode off renders dim outline lightning icon");
+			assert.doesNotMatch(row0Off, /\u{F0241}/u);
+			assert.doesNotMatch(row0Off, /\b(?:fast|off)\b/i);
+			assert.equal(row0OffRaw.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);
+
+			// No override yet -> before_provider_request leaves payload untouched
+			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
+
+			// Left-click fast_mode -> toggles ON (filled lightning), flashes [fast], and injects service_tier: "priority"
+			const fastCol = row0Off.indexOf("\u{F06D5}");
+			assert.ok(fastCol > 0);
+			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "left" }));
+			const row0OnRaw = footer.render(160)[0]!;
+			const row0On = stripVTControlCharacters(row0OnRaw);
+			assert.match(row0On, /\u{F0241} \[fast\]/u);
+			assert.doesNotMatch(row0On, /\u{F06D5}/u);
+			const priorityPayload = fs.emit("before_provider_request", {
+				type: "before_provider_request",
+				payload: { model: "codex/gpt-6.2-astra" },
+			}) as { service_tier?: string };
+			assert.equal(priorityPayload.service_tier, "priority");
+
+			// Right-click fast_mode -> resets back to auto (Magpie default = off, outline lightning)
+			footer.handleMouse?.(mouseEv("click", fastCol, 0, { button: "right" }));
+			const row0AutoRaw = footer.render(160)[0]!;
+			const row0Auto = stripVTControlCharacters(row0AutoRaw);
+			assert.match(row0Auto, /\u{F06D5} \[auto\]/u);
+			assert.equal(row0AutoRaw.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);
+			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
+
+			// Switching to unsupported provider hides Fast Mode completely
+			fs.setModel({
+				provider: "magpie",
+				id: "grok/grok-4.7",
+				api: "openai-responses",
+				reasoning: true,
+				contextWindow: 256_000,
+			});
+			const row0Grok = stripVTControlCharacters(footer.render(160)[0]!);
+			assert.doesNotMatch(row0Grok, /[\u{F0241}\u{F06D5}]/u, "Unsupported providers must not show Fast Mode");
+		} finally {
+			fs.cleanup();
+			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = prevXdg;
+			rmSync(tmpXdg, { recursive: true, force: true });
+		}
+	});
+
 	it("includes RPC settled and live in-flight subagent spend in Row 2 total and right-click parent/subagent breakdown", async () => {
 		const fs = createHarness("fullscreen");
 		try {
@@ -392,7 +462,8 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				if (row1.includes("$0.600")) break;
 			}
 			// Parent ($0.160 / 32.3k) + RPC async child ($0.440 / 48k) = $0.600 / 80k
-			assert.match(row1, /\uF51E  80k  \uF0E6  1r  \$0\.600$/);
+			assert.match(row1, /\uF1DA  R1 · /);
+			assert.match(row1, /\uF51E  80k  \$0\.600$/);
 
 			// Right-click session_total -> discloses parent vs subagent spend breakdown
 			const totalCol = row1.indexOf("$0.600");
@@ -420,7 +491,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				},
 			});
 			const liveRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
-			assert.match(liveRow1, /\uF51E  100k  \uF0E6  1r  \$0\.850$/);
+			assert.match(liveRow1, /\uF51E  100k  \$0\.850$/);
 
 			// Ending foreground tool drops live overlay cleanly
 			fs.emit("tool_execution_end", {
@@ -430,7 +501,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				isError: false,
 			});
 			const settledRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
-			assert.match(settledRow1, /\uF51E  80k  \uF0E6  1r  \$0\.600$/);
+			assert.match(settledRow1, /\uF51E  80k  \$0\.600$/);
 		} finally {
 			fs.cleanup();
 		}

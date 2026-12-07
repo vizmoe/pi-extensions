@@ -19,7 +19,8 @@
   ],
   "pi": {
     "extensions": [
-      "./extensions/statusline/index.ts"
+      "./extensions/statusline/index.ts",
+      "./extensions/btw/index.ts"
     ]
   },
   "scripts": {

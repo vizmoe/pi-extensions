@@ -145,7 +145,7 @@ function buildContextSegment(
 	cfg: StatuslineConfig["context"],
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.context) return undefined;
-	const { tokens, contextWindow, percent, autoCompactEnabled } = snap.context;
+	const { tokens, contextWindow, percent } = snap.context;
 	if (contextWindow <= 0 && tokens === null) return undefined;
 
 	const tone = contextSeverityColor(percent);
@@ -153,15 +153,8 @@ function buildContextSegment(
 	const gap = iconGap(ICONS.context);
 	const winStr = contextWindow > 0 ? formatCompactNumber(contextWindow) : "?";
 	const compactCount = snap.context.compactionCount ?? 0;
-	const compactLabel = compactCount > 0 ? paintTone(theme, compactCount >= 3 ? "muted" : "dim", `c${compactCount}`) : "";
-	let autoBadge = "";
-	if (cfg.showAutoCompact && autoCompactEnabled) {
-		autoBadge = compactLabel
-			? ` ${theme.fg("muted", ICONS.autoCompact)}${iconGap(ICONS.autoCompact)}${compactLabel}`
-			: ` ${theme.fg("muted", ICONS.autoCompact)}`;
-	} else if (compactLabel) {
-		autoBadge = ` ${compactLabel}`;
-	}
+	const compactBadge =
+		compactCount > 0 ? ` ${paintTone(theme, compactCount >= 3 ? "muted" : "dim", `c${compactCount}`)}` : "";
 
 	if (percent === null || tokens === null) {
 		const ratio = theme.fg("muted", `?/${winStr}`);
@@ -172,7 +165,7 @@ function buildContextSegment(
 			zone: "left",
 			droppable: false,
 			variants: {
-				full: `${icon}${gap}${ratio} ${pct}${autoBadge}`,
+				full: `${icon}${gap}${ratio} ${pct}${compactBadge}`,
 				compact: `${icon}${gap}${ratio} ${pct}`,
 				minimal: `${icon}${gap}${theme.fg("muted", "?")}`,
 			},
@@ -191,9 +184,31 @@ function buildContextSegment(
 		zone: "left",
 		droppable: false,
 		variants: {
-			full: `${icon}${gap}${bar}${ratioText} ${pctText}${autoBadge}`,
+			full: `${icon}${gap}${bar}${ratioText} ${pctText}${compactBadge}`,
 			compact: `${icon}${gap}${ratioText} ${pctText}`,
 			minimal: `${icon}${gap}${paintTone(theme, tone, formatContextPercent(percent))}`,
+		},
+	};
+}
+
+function buildFastModeSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["fastMode"],
+): RenderedSegment | undefined {
+	if (!cfg.enabled || !snap.fastMode?.supported) return undefined;
+	const icon = snap.fastMode.enabled
+		? paintTone(theme, "amber", ICONS.fastModeOn)
+		: theme.fg("dim", ICONS.fastModeOff);
+	return {
+		id: "fast_mode",
+		priority: 4,
+		zone: "left",
+		droppable: true,
+		variants: {
+			full: icon,
+			compact: icon,
+			minimal: icon,
 		},
 	};
 }
@@ -343,7 +358,7 @@ function buildQuotaSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon}${quotaGap}${providerTag} ${winParts.join(theme.fg("dim", " / "))}${extraText}${staleTag}${peersSuffix}`,
+			full: `${icon}${quotaGap}${providerTag} ${winParts.join(theme.fg("dim", " | "))}${extraText}${staleTag}${peersSuffix}`,
 			compact: `${icon}${quotaGap}${compactWin}${staleTag}`,
 			minimal,
 		},
@@ -435,12 +450,15 @@ function buildExecutionSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["execution"],
+	showRounds: boolean,
 	zone: RowZone = "left",
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.execution) return undefined;
 	const e = snap.execution;
 	const elapsed = formatElapsed(e.startedAtMs, snap.nowMs);
-	const turnPrefix = e.turnNumber > 0 ? `${theme.fg("text", `T${e.turnNumber}`)} ` : "";
+	const userRounds = showRounds ? snap.sessionTotal.userRounds : undefined;
+	const roundPrefix = userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
+	const turnPrefix = e.turnNumber > 0 ? `${theme.fg("text", `${e.turnNumber}t`)} ` : "";
 
 	let icon: string = ICONS.spinner;
 	let tone: import("./icons.ts").SemanticTone = "accent";
@@ -527,8 +545,8 @@ function buildExecutionSegment(
 		mailFull = ` ${theme.fg("syntaxVariable", iconLabel(ICONS.queued, mailLabel))}`;
 	}
 
-	const headFull = `${paintTone(theme, tone, icon)}${gap}${turnPrefix}${paintTone(theme, tone, phaseLabel)}`;
-	const headCompact = `${paintTone(theme, tone, icon)}${gap}${turnPrefix}${paintTone(theme, tone, minPhaseLabel)}`;
+	const headFull = `${paintTone(theme, tone, icon)}${gap}${roundPrefix}${turnPrefix}${paintTone(theme, tone, phaseLabel)}`;
+	const headCompact = `${paintTone(theme, tone, icon)}${gap}${roundPrefix}${turnPrefix}${paintTone(theme, tone, minPhaseLabel)}`;
 	const elapsedStr = theme.fg("dim", elapsed);
 
 	return {
@@ -539,7 +557,7 @@ function buildExecutionSegment(
 		variants: {
 			full: `${headFull} ${elapsedStr}${errFull}${mailFull}`,
 			compact: `${headCompact} ${elapsedStr}${errCompact}`,
-			minimal: `${paintTone(theme, tone, icon)}${gap}${e.turnNumber > 0 ? theme.fg("text", `T${e.turnNumber}`) : paintTone(theme, tone, minPhaseLabel)} ${elapsedStr}`,
+			minimal: `${paintTone(theme, tone, icon)}${gap}${roundPrefix}${e.turnNumber > 0 ? theme.fg("text", `${e.turnNumber}t`) : paintTone(theme, tone, minPhaseLabel)} ${elapsedStr}`,
 		},
 	};
 }
@@ -548,12 +566,15 @@ function buildLastRoundSegment(
 	theme: Theme,
 	snap: StatusSnapshot,
 	cfg: StatuslineConfig["lastRound"],
+	showRounds: boolean,
 	zone: RowZone = "center",
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.lastRound) return undefined;
 	const r = snap.lastRound;
 	const icon = theme.fg("mdLink", ICONS.lastRound);
 	const gap = iconGap(ICONS.lastRound);
+	const userRounds = showRounds ? snap.sessionTotal.userRounds : undefined;
+	const roundPrefix = userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
 	const costStr = paintTone(theme, costTone(r.cost, "round"), formatCost(r.cost));
 	const durStr = cfg.showDuration && r.durationMs ? formatDurationCompact(r.durationMs) : "";
 	const durPart = durStr ? ` ${theme.fg("dim", durStr)}` : "";
@@ -597,10 +618,70 @@ function buildLastRoundSegment(
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon}${gap}${tokenParts.join(" ")} ${costStr}${durPart}${turnsPart}${toolErrFull}${outcomeMark}`,
-			compact: `${icon}${gap}${inPart} ${outPart} ${costStr}${durPart}${turnsPart}${toolErrCompact}${outcomeMark}`,
-			minimal: `${icon}${gap}${costStr}${durPart}${outcomeMark}`,
+			full: `${icon}${gap}${roundPrefix}${tokenParts.join(" ")} ${costStr}${durPart}${turnsPart}${toolErrFull}${outcomeMark}`,
+			compact: `${icon}${gap}${roundPrefix}${inPart} ${outPart} ${costStr}${durPart}${turnsPart}${toolErrCompact}${outcomeMark}`,
+			minimal: `${icon}${gap}${roundPrefix}${costStr}${durPart}${outcomeMark}`,
 		},
+	};
+}
+
+function buildRoundsSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["sessionTotal"],
+	zone: RowZone = "left",
+): RenderedSegment | undefined {
+	if (!cfg.enabled) return undefined;
+	const rounds = snap.sessionTotal.userRounds;
+	if (!rounds || rounds <= 0) return undefined;
+
+	const label = theme.fg("dim", `R${rounds}`);
+	const full = `${theme.fg("syntaxVariable", ICONS.rounds)}${iconGap(ICONS.rounds)}${label}`;
+	return {
+		id: "rounds",
+		priority: 4,
+		zone,
+		droppable: true,
+		variants: {
+			full,
+			compact: full,
+			minimal: label,
+		},
+	};
+}
+
+function buildBtwSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	zone: RowZone = "right",
+): RenderedSegment | undefined {
+	const s = snap.sessionTotal;
+	const streaming = s.btwStreaming ?? 0;
+	const unread = s.btwUnread ?? 0;
+	const hasDraft = s.btwHasDraft === true;
+	if (streaming <= 0 && unread <= 0 && !hasDraft) return undefined;
+
+	let full: string;
+	let compact: string;
+	if (streaming > 0) {
+		const label = streaming > 1 ? `btw x${streaming}` : "btw";
+		full = `${theme.fg("accent", ICONS.spinner)}${iconGap(ICONS.spinner)}${theme.fg("accent", label)}`;
+		compact = full;
+	} else if (unread > 0) {
+		const label = unread > 1 ? `btw (${unread})` : "btw ready";
+		full = `${theme.fg("success", ICONS.clean)}${iconGap(ICONS.clean)}${theme.fg("accent", label)}`;
+		compact = `${theme.fg("success", ICONS.clean)}${iconGap(ICONS.clean)}${theme.fg("accent", unread > 1 ? `btw:${unread}` : "btw")}`;
+	} else {
+		full = `${theme.fg("accent", ICONS.rounds)}${iconGap(ICONS.rounds)}${theme.fg("muted", "btw draft")}`;
+		compact = `${theme.fg("accent", ICONS.rounds)}${iconGap(ICONS.rounds)}${theme.fg("muted", "btw")}`;
+	}
+
+	return {
+		id: "btw",
+		priority: 3,
+		zone,
+		droppable: true,
+		variants: { full, compact, minimal: compact },
 	};
 }
 
@@ -619,18 +700,9 @@ function buildSessionTotalSegment(
 	const gap = iconGap(ICONS.sessionTotal);
 	const costStr = paintTone(theme, spendTone, formatCost(s.cost));
 
-	const roundsBadge =
-		s.userRounds && s.userRounds > 0
-			? `${theme.fg("syntaxVariable", ICONS.rounds)}${iconGap(ICONS.rounds)}${theme.fg("dim", `${s.userRounds}r`)}`
-			: "";
-
-	let fullText: string;
-	if (cfg.showTokens) {
-		const tokPart = `${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}`;
-		fullText = roundsBadge ? `${tokPart}  ${roundsBadge}  ${costStr}` : `${tokPart}  ${costStr}`;
-	} else {
-		fullText = roundsBadge ? `${icon}${gap}${roundsBadge}  ${costStr}` : `${icon}${gap}${costStr}`;
-	}
+	const fullText = cfg.showTokens
+		? `${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}  ${costStr}`
+		: `${icon}${gap}${costStr}`;
 
 	return {
 		id: "session_total",
@@ -1399,7 +1471,9 @@ interface ActiveItem {
 
 function endsWithWideIcon(styled: string): boolean {
 	const plain = stripVTControlCharacters(styled);
-	return plain.length > 0 && isWideIcon(plain[plain.length - 1]!);
+	if (plain.length === 0) return false;
+	const lastChar = Array.from(plain).at(-1);
+	return lastChar !== undefined && isWideIcon(lastChar);
 }
 
 function measureZone(items: readonly ActiveItem[], sepWidth: number): number {
@@ -1686,6 +1760,7 @@ export function renderStatuslineWithLayout(
 	const model = buildModelSegment(theme, snap);
 	const thinking = buildThinkingSegment(theme, snap);
 	const context = buildContextSegment(theme, snap, config.context);
+	const fastMode = buildFastModeSegment(theme, snap, config.fastMode);
 	const cwd = buildCwdSegment(theme, snap, config.showCwd);
 	const git = buildGitSegment(theme, snap, config.git);
 	const schedules = buildSchedulesSegment(theme, snap, config.subagents, "right");
@@ -1695,10 +1770,12 @@ export function renderStatuslineWithLayout(
 
 	if (effectiveMaxLines <= 1) {
 		// Single-line compact mode: inline compact subagent summary on the same line
-		const execution = buildExecutionSegment(theme, snap, config.execution, "center");
-		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, "center");
+		const execution = buildExecutionSegment(theme, snap, config.execution, config.sessionTotal.enabled, "center");
+		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "center");
+		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
+		const btwBadge = buildBtwSegment(theme, snap, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		const subagentsInline = buildSubagentInlineSegment(theme, snap, config.subagents, "right");
@@ -1707,10 +1784,13 @@ export function renderStatuslineWithLayout(
 				model,
 				thinking,
 				context,
+				fastMode,
 				execution,
 				lastRound,
+				rounds,
 				ttft,
 				tps,
+				btwBadge,
 				sessionTotal,
 				quota,
 				git,
@@ -1722,34 +1802,38 @@ export function renderStatuslineWithLayout(
 		);
 	} else if (effectiveMaxLines >= 3) {
 		// Stratified 3-line base mode (default `auto` & `detailed`) + Row 4+ dynamic subagent & schedule rows.
-		// Row 1 (Control & Capacity):    [Left] Model · Thinking · Context          [Right] Quota
-		// Row 2 (Telemetry & Execution): [Left] Execution / Last Round · TTFT · tps [Right] Session Total
+		// Row 1 (Control & Capacity):    [Left] Model · Thinking · Context [· Fast]                    [Right] Quota
+		// Row 2 (Telemetry & Execution): [Left] Execution (R<N> · 1t ...) / Last Round (R<N> · ...) · TTFT · tps [Right] BTW Badge · Session Total
 		//                                (auto-collapses cleanly when idle with zero telemetry!)
-		// Row 3 (Workspace):             [Left] Dir · Git                           [Right] Extensions
+		// Row 3 (Workspace):             [Left] Dir · Git                                              [Right] Extensions
 		// Row 4+ (Subagents & Schedules): active/retained task rows + dedicated schedule row
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
-		const execution = buildExecutionSegment(theme, snap, config.execution, "left");
-		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, "left");
+		const execution = buildExecutionSegment(theme, snap, config.execution, config.sessionTotal.enabled, "left");
+		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "left");
+		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "left");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "left");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
+		const btwBadge = buildBtwSegment(theme, snap, "right");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "right");
 
-		rows.push([model, thinking, context, quota].filter((s): s is RenderedSegment => s !== undefined));
-		rows.push([execution, lastRound, ttft, tps, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([model, thinking, context, fastMode, quota].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push([execution, lastRound, rounds, ttft, tps, btwBadge, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
 		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	} else {
 		// Balanced 2-line base mode (`layout: "balanced"` or explicit `maxLines: 2`) + Row 3+ dynamic subagent & schedule rows
-		// Line 1: [Left] Model · Thinking · Context   [Center] Execution / Last Round · TTFT · tok/s · Session Total   [Right] Quota
-		// Line 2: [Left] Dir · Git                    [Right] Extensions
-		const execution = buildExecutionSegment(theme, snap, config.execution, "center");
-		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, "center");
+		// Line 1: [Left] Model · Thinking · Context [· Fast]   [Center] Execution / Last Round (R<N> · ...) · TTFT · tok/s · BTW · Session Total   [Right] Quota
+		// Line 2: [Left] Dir · Git                             [Right] Extensions
+		const execution = buildExecutionSegment(theme, snap, config.execution, config.sessionTotal.enabled, "center");
+		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "center");
+		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
+		const btwBadge = buildBtwSegment(theme, snap, "center");
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "center");
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 
 		rows.push(
-			[model, thinking, context, execution, lastRound, ttft, tps, sessionTotal, quota].filter(
+			[model, thinking, context, fastMode, execution, lastRound, rounds, ttft, tps, btwBadge, sessionTotal, quota].filter(
 				(s): s is RenderedSegment => s !== undefined,
 			),
 		);

@@ -74,7 +74,11 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 		tokens: 473_000,
 		contextWindow: 500_000,
 		percent: 94.7,
-		autoCompactEnabled: true,
+	},
+	fastMode: {
+		supported: true,
+		enabled: true,
+		source: "magpie",
 	},
 	quota: {
 		source: "magpie",
@@ -214,26 +218,34 @@ describe("responsive multi-line statusline layout", () => {
 		const line4 = stripVTControlCharacters(lines[3]!);
 		const line5 = stripVTControlCharacters(lines[4]!);
 
-		// Row 1 (Control & Capacity): model · thinking · context on Left, full quota on Right
+		// Row 1 (Control & Capacity): model · thinking · context · fastMode on Left, full quota on Right
 		assert.match(line1, /\uF2DB  codex\/gpt-6\.2-astra/);
 		assert.match(line1, /\uF135  max/);
 		assert.match(line1, /\uF1C0  473k\/500k \(94\.7%\)/);
-		assert.match(line1, /\uF066   /); // trailing wide auto-compact icon gets >=3 spaces before right zone
+		assert.doesNotMatch(line1, /\uF066/); // default auto-compact indicator removed
+		assert.match(line1, /· \u{F0241}  /u); // filled lightning Fast Mode indicator (no text)
+		assert.doesNotMatch(line1, /\bfast\b/i);
+		assert.ok(lines[0]!.includes(paintTone(DARK_THEME, "amber", "\u{F0241}")), "Active Fast Mode uses amber filled lightning icon");
 		assert.match(line1, /\uF0E4  codex 7d [▏▎▍▌▋▊▉█]░+ 12% \uF021  4d13h/);
 		assert.match(line1, /\uF0D6  39k\b/);
 		assert.doesNotMatch(line1, /credits/i);
 		assert.match(line1, /\uF19C  2 \(7d1h\)/);
 
-		// Row 2 (Dedicated Telemetry & Spend): lastRound (with 3t turns) · ttft · tok/s on Left, sessionTotal (stack + tokens + rounds + cost) on Right
-		assert.match(line2, /\uF1DA  \uF431  18k \uF433  451 \uF1B2  21k \$0\.287 3t/);
+		// Row 2 (Dedicated Telemetry & Spend): lastRound (with inline R4 · right of history icon + narrow FA arrows + 3t turns) · ttft · tok/s on Left, sessionTotal on Right
+		assert.match(line2, /\uF1DA  R4 · \uF062 18k \uF063 451 \uF1B2  21k \$0\.287 3t/);
 		assert.match(line2, /\uF251  420ms ttft/);
 		assert.match(line2, /\uF0E7  68\.4 tok\/s/);
-		assert.match(line2, /\uF51E  1\.4M  \uF0E6  4r  \$3\.42$/);
+		assert.match(line2, /\uF51E  1\.4M  \$3\.42$/);
+		const idxIcon = line2.indexOf("\uF1DA");
+		const idxRounds = line2.indexOf("R4");
 		const idxLast = line2.indexOf("$0.287");
 		const idxTtft = line2.indexOf("420ms ttft");
 		const idxTps = line2.indexOf("68.4 tok/s");
 		const idxTotal = line2.indexOf("$3.42");
-		assert.ok(idxLast < idxTtft && idxTtft < idxTps && idxTps < idxTotal, "Row 2 left telemetry -> right session total");
+		assert.ok(
+			idxIcon < idxRounds && idxRounds < idxLast && idxLast < idxTtft && idxTtft < idxTps && idxTps < idxTotal,
+			"Row 2 left telemetry (history -> R4 -> lastRound -> ttft -> tok/s) -> right session total",
+		);
 
 		// Row 3 (Workspace): dir · git
 		assert.match(line3, /\uF07C  ~\/workspace\/pi-extensions/);
@@ -522,6 +534,7 @@ describe("responsive multi-line statusline layout", () => {
 
 		const wide = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 156)[0]!);
 		assert.match(wide, /\uF0E4  \uF074  opencode-go/);
+		assert.match(wide, /5h .+ 100% \| 7d 93%/);
 		assert.match(wide, /\uF0D6  deepseek ¥174\.44/);
 
 		const narrow = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 70)[0]!);
@@ -810,6 +823,7 @@ describe("responsive multi-line statusline layout", () => {
 			"model",
 			"thinking",
 			"context",
+			"fast_mode",
 			"quota",
 			"last_round",
 			"ttft",
@@ -836,7 +850,7 @@ describe("responsive multi-line statusline layout", () => {
 		const quotaBox = baseLayout.hitBoxes.find((b) => b.id === "quota")!;
 		assert.equal(quotaBox.row, 0);
 		const row0Plain = stripVTControlCharacters(baseLayout.lines[0]!);
-		const quotaSlice = row0Plain.slice(quotaBox.startCol, quotaBox.endCol);
+		const quotaSlice = Array.from(row0Plain).slice(quotaBox.startCol, quotaBox.endCol).join("");
 		assert.match(quotaSlice, /^\uF0E4  codex/);
 
 		const subBox = baseLayout.hitBoxes.find((b) => b.id === "subagent_row" && b.payloadId === "run-1")!;
@@ -890,8 +904,9 @@ describe("responsive multi-line statusline layout", () => {
 		const execLayout = renderStatuslineWithLayout(DARK_THEME, toolExecSnap, DEFAULT_CONFIG, 160);
 		const row0 = stripVTControlCharacters(execLayout.lines[0]!);
 		const row1 = stripVTControlCharacters(execLayout.lines[1]!);
-		assert.match(row0, /\uF066  c2\b/, "Compaction count appears with 2-space gap after wide autoCompact icon");
-		assert.match(row1, /\uF0AD  T4 bash x2 \(34s\) 48s \uF071  1 err \uF252 steer 1/);
+		assert.match(row0, /\(94\.7%\) c2\b/, "Compaction count appears cleanly after context without autoCompact icon");
+		assert.doesNotMatch(row0, /\uF066/);
+		assert.match(row1, /\uF0AD  R4 · 4t bash x2 \(34s\) 48s \uF071  1 err \uF252 steer 1/);
 		assert.doesNotMatch(row1, /\$0\.287/, "In-flight execution replaces lastRound in-place to prevent jank");
 		assert.ok(execLayout.lines[1]!.includes(paintTone(DARK_THEME, "amber", "bash x2 (34s)")));
 		assert.ok(execLayout.hitBoxes.some((b) => b.id === "execution" && b.row === 1));
@@ -914,7 +929,7 @@ describe("responsive multi-line statusline layout", () => {
 			},
 		};
 		const retryLine = stripVTControlCharacters(renderStatusline(DARK_THEME, retrySnap, DEFAULT_CONFIG, 160)[1]!);
-		assert.match(retryLine, /\uF021  T2 429 retry #2 \(12s\) 10s \uF252 queued 2/);
+		assert.match(retryLine, /\uF021  R4 · 2t 429 retry #2 \(12s\) 10s \uF252 queued 2/);
 
 		// 3) Remaining phases (prefill, thinking, streaming, compacting, awaiting_input) across all widths with zero overflow & zero bold
 		const otherPhases: Array<NonNullable<StatusSnapshot["execution"]>> = [
@@ -949,5 +964,27 @@ describe("responsive multi-line statusline layout", () => {
 			renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, lastRound: { ...RICH_SNAPSHOT.lastRound!, outcome: "aborted" } }, DEFAULT_CONFIG, 180)[1]!,
 		);
 		assert.match(abortedPlain, /aborted/);
+		// 4) Fast Mode OFF (supported) renders calm dim outline lightning icon (no text), while unsupported providers omit the segment completely
+		const fastOffSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			fastMode: { supported: true, enabled: false, source: "magpie" },
+		};
+		const fastOffRow0 = renderStatusline(DARK_THEME, fastOffSnap, DEFAULT_CONFIG, 160)[0]!;
+		const fastOffPlain = stripVTControlCharacters(fastOffRow0);
+		assert.match(fastOffPlain, /· \u{F06D5}  /u);
+		assert.doesNotMatch(fastOffPlain, /\u{F0241}/u);
+		assert.doesNotMatch(fastOffPlain, /\b(?:fast|off)\b/i);
+		assert.equal(fastOffRow0.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);
+
+		const noFastSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			fastMode: undefined,
+		};
+		const noFastLayout = renderStatuslineWithLayout(DARK_THEME, noFastSnap, DEFAULT_CONFIG, 160);
+		assert.doesNotMatch(stripVTControlCharacters(noFastLayout.lines[0]!), /[\u{F0241}\u{F06D5}]/u);
+		assert.equal(
+			noFastLayout.hitBoxes.some((b) => b.id === "fast_mode"),
+			false,
+		);
 	});
 });
