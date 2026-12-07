@@ -117,6 +117,34 @@ function wrapMultiline(text: string, width: number): string[] {
 	return out;
 }
 
+function wrapStyledTokens(tokens: readonly string[], sep: string, width: number): string[] {
+	if (tokens.length === 0) return [];
+	const safeW = Math.max(4, width);
+	const sepW = visibleWidth(sep);
+	const lines: string[] = [];
+	let current = "";
+	let currentW = 0;
+
+	for (const rawTok of tokens) {
+		const tokW = visibleWidth(rawTok);
+		const tok = tokW > safeW ? sliceByColumn(rawTok, 0, safeW, true) : rawTok;
+		const effW = Math.min(tokW, safeW);
+		if (currentW === 0) {
+			current = tok;
+			currentW = effW;
+		} else if (currentW + sepW + effW <= safeW) {
+			current = `${current}${sep}${tok}`;
+			currentW += sepW + effW;
+		} else {
+			lines.push(current);
+			current = tok;
+			currentW = effW;
+		}
+	}
+	if (currentW > 0) lines.push(current);
+	return lines;
+}
+
 export interface CenteredModalGeometry {
 	width: number;
 	height: number;
@@ -142,9 +170,9 @@ export function computeCenteredModalGeometry(termWidth: number, termHeight: numb
 			: Math.max(MIN_NARROW_WIDTH, Math.floor(safeCols * 0.94));
 	const width = Math.max(20, Math.min(availCols, targetCols));
 
-	// Reserve the bottom dock (editor + statusline) on standard terminals so ╰───╯ never collides with editor rules
+	// Reserve the bottom dock (editor + 3-row statusline = 6 rows) so ╰───╯ never collides with editor rules/cursor
 	const marginTop = safeRows >= 24 ? 2 : 1;
-	const marginBottom = safeRows >= 24 ? 6 : safeRows >= 18 ? 4 : 1;
+	const marginBottom = safeRows >= 20 ? 6 : safeRows >= 16 ? 5 : 1;
 	const availRows = Math.max(10, safeRows - marginTop - marginBottom);
 	const targetRows = safeRows >= 24 ? Math.max(14, Math.floor(safeRows * 0.72)) : availRows;
 	const height = Math.max(10, Math.min(availRows, targetRows));
@@ -727,17 +755,13 @@ export class BtwWorkspacePane implements Component, Focusable {
 			lines.push(metaParts.join(sep));
 
 			if (ex.toolCalls && ex.toolCalls.length > 0) {
-				const pills = ex.toolCalls
-					.map((tc) => {
-						const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
-						if (tc.status === "blocked") return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
-						if (tc.status === "error") return `${styledIcon(t, ICONS.failed, "error")}${t.fg("error", tag)}`;
-						return `${styledIcon(t, ICONS.tool, "dim")}${t.fg("dim", tag)}`;
-					})
-					.join(sep);
-				for (const wl of wrapPlainLine(pills, contentWidth)) {
-					lines.push(wl);
-				}
+				const pillTokens = ex.toolCalls.map((tc) => {
+					const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
+					if (tc.status === "blocked") return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
+					if (tc.status === "error") return `${styledIcon(t, ICONS.failed, "error")}${t.fg("error", tag)}`;
+					return `${styledIcon(t, ICONS.tool, "dim")}${t.fg("dim", tag)}`;
+				});
+				lines.push(...wrapStyledTokens(pillTokens, sep, contentWidth));
 			}
 
 			for (const wl of wrapMultiline(ex.text, contentWidth)) {
@@ -750,16 +774,14 @@ export class BtwWorkspacePane implements Component, Focusable {
 			lines.push(`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming... (Esc abort)")}`);
 			if (this.state.streamingTools.length > 0) {
 				const sep = renderSep(t);
-				const pills = this.state.streamingTools
-					.map((tc) => {
-						const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
-						if (tc.status === "blocked") return paintTone(t, "amber", `${tag} RO`);
-						if (tc.status === "running") return `${styledIcon(t, ICONS.tool, "accent")}${t.fg("accent", `${tag}...`)}`;
-						if (tc.status === "error") return t.fg("error", `${tag} err`);
-						return t.fg("dim", tag);
-					})
-					.join(sep);
-				lines.push(truncateAscii(pills, contentWidth));
+				const pillTokens = this.state.streamingTools.map((tc) => {
+					const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
+					if (tc.status === "blocked") return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
+					if (tc.status === "running") return `${styledIcon(t, ICONS.tool, "accent")}${t.fg("accent", `${tag}...`)}`;
+					if (tc.status === "error") return `${styledIcon(t, ICONS.failed, "error")}${t.fg("error", `${tag} err`)}`;
+					return `${styledIcon(t, ICONS.tool, "dim")}${t.fg("dim", tag)}`;
+				});
+				lines.push(...wrapStyledTokens(pillTokens, sep, contentWidth));
 			}
 			if (this.state.streamingText) {
 				for (const wl of wrapMultiline(this.state.streamingText, contentWidth)) {
@@ -779,7 +801,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const headerLeft = `${styledIcon(t, ICONS.rounds, "accent")}${t.fg("text", "Threads")} ${t.fg("dim", `[${scopeLabel}]`)}`;
 		const remainingHint = Math.max(0, innerWidth - visibleWidth(headerLeft) - 1);
 		lines.push(remainingHint >= 8 ? `${headerLeft} ${t.fg("muted", truncateAscii(hintRaw, remainingHint))}` : headerLeft);
-		const filterLine = `${t.fg("muted", "Search: ")}${this.drawerQuery}${this.focused ? CURSOR_MARKER : ""}`;
+		const filterLine = `${t.fg("muted", "Search: ")}${t.fg("text", this.drawerQuery)}${this.focused ? `${CURSOR_MARKER}${renderFakeCursor(" ")}` : ""}`;
 		lines.push(filterLine);
 		lines.push(t.fg("borderMuted", "─".repeat(Math.max(4, innerWidth))));
 
@@ -1043,7 +1065,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 		} else if (this.panelMode === "rename") {
 			out.push(frameLine(t.fg("accent", "Rename thread (Enter to save, Esc to cancel):")));
-			out.push(frameLine(`${t.fg("text", this.renameDraft)}${this.focused ? CURSOR_MARKER : ""}`));
+			out.push(
+				frameLine(
+					`${t.fg("text", this.renameDraft)}${this.focused ? `${CURSOR_MARKER}${renderFakeCursor(" ")}` : ""}`,
+				),
+			);
 			for (let r = 2; r < bodyRows; r++) out.push(frameLine(""));
 		} else {
 			const allTranscript = this.buildTranscriptLines(innerWidth);
@@ -1071,10 +1097,19 @@ export class BtwWorkspacePane implements Component, Focusable {
 			if (!this.followEnd && maxScroll > 0 && bodyRows > 0) {
 				const jumpRow = out.length - 1;
 				const jumpLabel = "[v Jump to latest]";
-				const jumpX = leftCols + Math.max(0, innerWidth - jumpLabel.length - 2);
+				const lastIdx = bodyRows - 1;
+				const bar =
+					lastIdx >= thumbTop && lastIdx < thumbTop + thumbHeight ? t.fg("accent", "┃") : t.fg("borderMuted", "│");
+				const baseWidth = Math.max(0, innerWidth - jumpLabel.length - 2);
+				const jumpX = leftCols + (baseWidth > 0 ? baseWidth + 1 : 0);
 				this.hitRegions.push({ row: jumpRow, x0: jumpX, x1: jumpX + jumpLabel.length, action: "jump_latest" });
-				const base = padToWidth(allTranscript[top + bodyRows - 1] ?? "", Math.max(0, innerWidth - jumpLabel.length - 2));
-				out[jumpRow] = frameLine(`${base} ${t.fg("accent", jumpLabel)}`);
+				if (baseWidth > 0) {
+					const base = padToWidth(allTranscript[top + lastIdx] ?? "", baseWidth);
+					out[jumpRow] = frameLine(`${base} ${t.fg("accent", jumpLabel)}${bar}`);
+				} else {
+					const clippedJump = padToWidth(t.fg("accent", jumpLabel), Math.max(1, innerWidth - 1));
+					out[jumpRow] = frameLine(`${clippedJump}${bar}`);
+				}
 			}
 		}
 
@@ -1089,13 +1124,14 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const beforeCursor = this.draft.slice(0, this.cursor).replace(/\n/g, " ↵ ");
 		const afterCursor = this.draft.slice(this.cursor).replace(/\n/g, " ↵ ");
 
+		const composerFocused = this.focused && this.panelMode === "chat";
 		let renderedInput: string;
 		if (this.draft.length === 0) {
 			const placeholder =
 				this.state.thread.mode === "promoted"
 					? "Steer promoted subagent..."
 					: "Ask a read-only follow-up (Esc close, /btw:* commands)...";
-			renderedInput = this.focused
+			renderedInput = composerFocused
 				? `${CURSOR_MARKER}${renderFakeCursor(" ")} ${t.fg("dim", truncateAscii(placeholder, Math.max(1, inputBudget - 2)))}`
 				: t.fg("dim", truncateAscii(placeholder, inputBudget));
 		} else {
@@ -1104,11 +1140,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 			if (beforeWidth >= inputBudget - 2) {
 				visibleBefore = sliceByColumn(beforeCursor, beforeWidth - (inputBudget - 3), inputBudget - 3, true);
 			}
-			const remCols = Math.max(0, inputBudget - visibleWidth(visibleBefore) - (this.focused ? 1 : 0));
+			const remCols = Math.max(0, inputBudget - visibleWidth(visibleBefore) - (composerFocused ? 1 : 0));
 			const cursorChar = afterCursor.length > 0 ? sliceByColumn(afterCursor, 0, 1, true) : " ";
 			const restAfter = afterCursor.length > 0 ? afterCursor.slice(cursorChar.length) : "";
 			const visibleAfter = remCols > 0 ? sliceByColumn(restAfter, 0, remCols, true) : "";
-			renderedInput = this.focused
+			renderedInput = composerFocused
 				? `${t.fg("text", visibleBefore)}${CURSOR_MARKER}${renderFakeCursor(cursorChar)}${t.fg("text", visibleAfter)}`
 				: `${t.fg("text", visibleBefore)}${t.fg("text", sliceByColumn(afterCursor, 0, Math.max(0, inputBudget - visibleWidth(visibleBefore)), true))}`;
 		}

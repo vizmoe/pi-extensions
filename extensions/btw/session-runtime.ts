@@ -40,6 +40,7 @@ import {
 
 export interface BtwRuntimeCallbacks {
 	onStreamStart?: () => void;
+	onStreamEnd?: () => void;
 	onTextDelta?: (accumulatedText: string) => void;
 	onThinkingDelta?: (accumulatedThinking: string) => void;
 	onToolActivity?: (activities: readonly BtwToolActivity[]) => void;
@@ -405,6 +406,17 @@ export class BtwChildSessionRuntime {
 		this.session.setThinkingLevel(level);
 	}
 
+	private finishStreaming(): void {
+		const wasStreaming = this.streaming;
+		this.streaming = false;
+		this.currentText = "";
+		this.currentThinking = "";
+		this.currentTools = [];
+		if (wasStreaming) {
+			this.callbacks.onStreamEnd?.();
+		}
+	}
+
 	async prompt(text: string): Promise<void> {
 		if (this.disposed) throw new Error("BTW runtime has been disposed.");
 		this.streaming = true;
@@ -418,7 +430,7 @@ export class BtwChildSessionRuntime {
 			const msg = error instanceof Error ? error.message : String(error);
 			this.callbacks.onError?.(msg);
 		} finally {
-			this.streaming = false;
+			this.finishStreaming();
 		}
 	}
 
@@ -501,10 +513,16 @@ export class BtwChildSessionRuntime {
 				...(ratio !== undefined ? { cacheHitRatio: ratio } : {}),
 				...(this.currentTools.length > 0 ? { toolCalls: [...this.currentTools] } : {}),
 			};
-			this.callbacks.onTurnComplete?.(exchange);
+			// Clear streaming buffers before notifying listeners so the committed reply never duplicates the preview
 			this.currentText = "";
 			this.currentThinking = "";
 			this.currentTools = [];
+			this.callbacks.onTurnComplete?.(exchange);
+			return;
+		}
+
+		if (ev.type === "agent_end") {
+			this.finishStreaming();
 		}
 	}
 

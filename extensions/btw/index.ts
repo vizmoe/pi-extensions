@@ -334,6 +334,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 					emitLedgerChanged(ctx);
 					refreshPane();
 				},
+				onStreamEnd: () => {
+					emitLedgerChanged(ctx);
+					refreshPane();
+				},
 				onTextDelta: () => refreshPane(),
 				onThinkingDelta: () => refreshPane(),
 				onToolActivity: () => refreshPane(),

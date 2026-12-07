@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { Theme, type ThemeBg, type ThemeColor } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, type OverlayHandle, type OverlayOptions, type TUI, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, type OverlayHandle, type OverlayOptions, renderFakeCursor, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { DEFAULT_BTW_CONFIG, loadBtwConfig } from "../extensions/btw/config.ts";
 import btwExtension from "../extensions/btw/index.ts";
 import { SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_EVENT } from "../extensions/btw/subagent-bridge.ts";
@@ -242,6 +242,120 @@ describe("BtwWorkspacePane centered modal sheet rendering & Esc-only shortcuts",
 			assert.equal(wheelRes?.handled, true);
 			assert.equal(wheelRes?.focus, undefined);
 			assert.ok(renderCount > 0);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("wraps ANSI-styled tool pills safely, preserves scrollbar on [v Jump to latest], and renders focused cursor in threads drawer", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-ui-wrap-"));
+		try {
+			const store = new BtwThreadStore({ rootDir: dir });
+			const thread = store.createThread({
+				title: "Overflow & Scroll Audit",
+				cwd: "/repo",
+				anchor: {
+					parentSessionId: "sess-wrap",
+					parentSessionFile: null,
+					anchorLeafId: "leaf112233",
+					forkedAtMs: 1_000,
+					parentMessageCount: 4,
+				},
+			});
+			for (let i = 0; i < 6; i++) {
+				store.appendExchange(thread.id, {
+					id: `u${i}`,
+					timestamp: 1_100 + i * 20,
+					role: "user",
+					text: `Question ${i + 1} with enough detail to force vertical scrolling in viewport`,
+				});
+				store.appendExchange(thread.id, {
+					id: `a${i}`,
+					timestamp: 1_110 + i * 20,
+					role: "assistant",
+					model: "codex/gpt-6.2-astra",
+					cacheHitRatio: 0.78,
+					toolCalls: [
+						{ id: `t1-${i}`, name: "read", status: "ok", summary: "extensions/btw/workspace-ui.ts" },
+						{ id: `t2-${i}`, name: "grep", status: "ok", summary: "computeCenteredModalGeometry" },
+						{ id: `t3-${i}`, name: "write", status: "blocked", summary: "extensions/btw/workspace-ui.ts" },
+					],
+					text: `Line A for exchange ${i + 1}\nLine B for exchange ${i + 1}`,
+				});
+			}
+
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 84, rows: 22, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const pane = new BtwWorkspacePane({
+				tui: fakeTui,
+				theme: DARK_THEME,
+				config: DEFAULT_BTW_CONFIG,
+				overlayOptions: {},
+				initialState: {
+					thread,
+					drift: { state: "aligned", driftTurns: 0, currentLeafId: "leaf112233", compactedAfterAnchor: false, parentTouchedFiles: [] },
+					parentCache: { state: "warm", remainingMs: 240_000, label: "main 4m" },
+					streaming: true,
+					streamingText: "Checking tool pills...",
+					streamingTools: [
+						{ id: "st1", name: "read", status: "ok", summary: "extensions/shared/icons.ts" },
+						{ id: "st2", name: "grep", status: "running", summary: "WIDE_ICONS" },
+						{ id: "st3", name: "write", status: "blocked", summary: "package.json" },
+					],
+					layoutMode: "center",
+					modelProvider: "magpie",
+					modelId: "codex/gpt-6.2-astra",
+					availableProviderCount: 1,
+					sameModelCache: true,
+				},
+				callbacks: {
+					onSubmit: () => {},
+					onAbort: () => {},
+					onClose: () => {},
+					onLayoutCycle: () => {},
+					onPromote: () => {},
+					onDebatePrompt: () => {},
+					onSyncDrift: () => {},
+					onInject: () => {},
+					onCopy: () => {},
+					onNewThread: () => {},
+					onSelectThread: () => {},
+					onRenameThread: () => {},
+					onDeleteThread: () => {},
+					searchThreads: (q, all) => store.searchThreads(q, { parentSessionId: "sess-wrap", includeAllSessions: all }),
+				},
+			});
+
+			pane.focused = true;
+			// Initial render populates lastTranscriptTotal & lastViewportRows; scroll up to expose [v Jump to latest]
+			pane.render(76);
+			pane.scrollTranscriptBy(-10);
+			const scrolledLines = pane.render(76);
+
+			for (const line of scrolledLines) {
+				const clean = line.replaceAll(CURSOR_MARKER, "");
+				assert.ok(visibleWidth(clean) <= 76, `Overflow at 76 cols: got ${visibleWidth(clean)}`);
+				assert.equal(/\x1b\[1m/.test(line), false, "Zero bold SGR");
+				assert.equal(line.includes("\u2026"), false, "Zero U+2026");
+				// No broken/unterminated raw SGR fragment printed literally
+				assert.equal(stripVTControlCharacters(clean).includes("[38;"), false);
+			}
+
+			const jumpPlain = scrolledLines.map((l) => stripVTControlCharacters(l)).find((l) => l.includes("[v Jump to latest]"));
+			assert.ok(jumpPlain, "Must render [v Jump to latest] when scrolled up");
+			assert.match(jumpPlain!, /\[v Jump to latest\][│┃]\s*│/, "Scrollbar must stay continuous right next to [v Jump to latest]");
+
+			// Threads drawer search line emits the SOLE CURSOR_MARKER and fake cursor (composer must not duplicate cursor)
+			pane.openThreadsDrawer("", false);
+			const drawerLines = pane.render(76);
+			const searchLine = drawerLines.find((l) => stripVTControlCharacters(l).includes("Search:"));
+			assert.ok(searchLine && searchLine.includes(CURSOR_MARKER) && searchLine.includes(renderFakeCursor(" ")));
+			assert.equal(drawerLines.filter((l) => l.includes(CURSOR_MARKER)).length, 1, "Drawer mode must emit exactly one cursor");
+			assert.equal(drawerLines.filter((l) => l.includes(renderFakeCursor(" "))).length, 1, "Composer must not show duplicate fake cursor in drawer mode");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

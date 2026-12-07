@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Visual verification CLI for pi-extensions statusline.
+Visual verification CLI for pi-extensions (`pi-statusline` & `pi-btw`).
 
 Launches real Pi 1.8.0 in isolated PTYs across targeted or full scenario suites,
 renders 2x Retina screenshots via macOS CoreText using the user's live Rex font,

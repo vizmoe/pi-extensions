@@ -1,5 +1,5 @@
 """
-Visual verification scenario registry (S01–S11) and changed-file to scenario selector.
+Visual verification scenario registry (S01–S17) and changed-file to scenario selector.
 Each scenario runs real Pi 1.8.0 in an isolated PTY and returns structured capture data.
 """
 
@@ -18,13 +18,17 @@ from typing import Any, Callable
 
 from terminal import (
     MockMagpieServer,
+    TerminalScreen,
     audit_footer_grids,
+    audit_zero_unicode_ellipsis,
+    find_btw_modal_bounds,
     find_editor_and_footer_bounds,
     find_footer_bounds,
     make_temp_agent_dir,
     run_git,
     run_pi_pty,
     run_pi_pty_session,
+    slice_btw_modal_cells,
 )
 
 
@@ -238,7 +242,7 @@ def build_clean_demo_repo(base: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Individual Scenario Runners (S01 – S11)
+# Individual Scenario Runners (S01 – S17)
 # ---------------------------------------------------------------------------
 
 def _run_s01(ctx: RunContext) -> dict[str, Any]:
@@ -1235,8 +1239,342 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _write_btw_mock_models(adir: Path, srv_url: str, include_secondary: bool = False) -> None:
+    models: list[dict[str, Any]] = [
+        {
+            "id": "codex/gpt-6.2-astra",
+            "name": "GPT-6.2 Astra (Mock BTW)",
+            "reasoning": True,
+            "contextWindow": 500000,
+            "maxTokens": 32768,
+            "input": ["text"],
+            "cost": {"input": 2.0, "output": 8.0, "cacheRead": 0.2, "cacheWrite": 0},
+        },
+    ]
+    if include_secondary:
+        models.append(
+            {
+                "id": "grok/grok-4.7",
+                "name": "Grok 4.7 (Mock Debate)",
+                "reasoning": True,
+                "contextWindow": 256000,
+                "maxTokens": 16384,
+                "input": ["text"],
+                "cost": {"input": 1.5, "output": 6.0, "cacheRead": 0.15, "cacheWrite": 0},
+            }
+        )
+    models_file = adir / "models.json"
+    if models_file.is_symlink() or models_file.exists():
+        models_file.unlink()
+    models_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "magpie": {
+                        "api": "openai-completions",
+                        "apiKey": "mock-key",
+                        "baseUrl": f"{srv_url}/v1",
+                        "models": models,
+                    }
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_btw_parent_session(path: Path, cwd: str, session_id: str, turns: int = 2) -> None:
+    """Create a deterministic Pi v3 JSONL parent session with fixed leaf IDs (`a1`, `a2`, ...)."""
+    ts = "2026-12-06T09:00:00.000Z"
+    t0 = 1796547600000
+    entries: list[dict[str, Any]] = [
+        {"type": "session", "version": 3, "id": session_id, "timestamp": ts, "cwd": cwd},
+        {"type": "model_change", "id": "m1", "parentId": None, "timestamp": ts, "provider": "magpie", "modelId": "codex/gpt-6.2-astra"},
+        {"type": "thinking_level_change", "id": "th1", "parentId": "m1", "timestamp": ts, "thinkingLevel": "max"},
+    ]
+    parent_id = "th1"
+    for i in range(1, turns + 1):
+        uid = f"u{i}"
+        aid = f"a{i}"
+        entries.append(
+            {
+                "type": "message",
+                "id": uid,
+                "parentId": parent_id,
+                "timestamp": ts,
+                "message": {"role": "user", "content": [{"type": "text", "text": f"Parent checkpoint turn {i}"}], "timestamp": t0 + i * 2000},
+            }
+        )
+        entries.append(
+            {
+                "type": "message",
+                "id": aid,
+                "parentId": uid,
+                "timestamp": ts,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"Completed parent step {i} cleanly."}],
+                    "api": "openai-completions",
+                    "provider": "magpie",
+                    "model": "codex/gpt-6.2-astra",
+                    "stopReason": "stop",
+                    "timestamp": t0 + i * 2000 + 800,
+                    "durationMs": 800,
+                    "usage": {
+                        "input": 4000,
+                        "output": 120,
+                        "cacheRead": 8000,
+                        "cacheWrite": 0,
+                        "totalTokens": 12120,
+                        "cost": {"input": 0.008, "output": 0.001, "cacheRead": 0.0016, "cacheWrite": 0, "total": 0.0106},
+                    },
+                },
+            }
+        )
+        parent_id = aid
+    path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+
+def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
+    """Populate deterministic BTW threads (`[RO]` drifted + scrollable, `[SUB]` promoted, `[DEB]` cross-model, + cross-session) in `adir/btw-threads/`."""
+    root = adir / "btw-threads"
+    sess_dir = root / session_id
+    other_dir = root / "other-session-99"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    other_dir.mkdir(parents=True, exist_ok=True)
+
+    base_ts = 1796547700000
+    parent_model = {"provider": "magpie", "api": "openai-completions", "model": "codex/gpt-6.2-astra"}
+
+    t_drift = {
+        "version": 1,
+        "id": "btw-ro-drift",
+        "title": "Auth middleware audit",
+        "lifecycle": "saved",
+        "mode": "readonly",
+        "cwd": cwd,
+        "createdAtMs": base_ts,
+        "updatedAtMs": base_ts + 3000,
+        "anchor": {
+            "parentSessionId": session_id,
+            "parentSessionFile": None,
+            "anchorLeafId": "a1",
+            "forkedAtMs": base_ts,
+            "parentMessageCount": 5,
+            "parentModel": parent_model,
+        },
+        "localUsage": {"input": 6200, "output": 340, "cacheRead": 7800, "cacheWrite": 0, "cost": 0.032, "turns": 2},
+        "lastCacheHitRatio": 0.55,
+        "exchanges": [
+            {"id": "u-d1", "timestamp": base_ts + 100, "role": "user", "text": "Inspect auth middleware and confirm whether write calls are blocked in BTW."},
+            {
+                "id": "a-d1",
+                "timestamp": base_ts + 400,
+                "role": "assistant",
+                "provider": "magpie",
+                "model": "codex/gpt-6.2-astra",
+                "cacheHitRatio": 0.55,
+                "toolCalls": [
+                    {"id": "tc1", "name": "read", "status": "ok", "summary": "src/auth.ts"},
+                    {"id": "tc2", "name": "write", "status": "blocked", "summary": "src/auth.ts"},
+                ],
+                "text": "Read-only inspection succeeded on src/auth.ts while mutating write() was attenuated at tool_call.\nThis keeps declared tool schemas identical to parent so prompt cache prefixes remain reusable.",
+            },
+            {"id": "u-d2", "timestamp": base_ts + 800, "role": "user", "text": "List every token expiry edge case we need to verify before merging."},
+            {
+                "id": "a-d2",
+                "timestamp": base_ts + 1200,
+                "role": "assistant",
+                "provider": "magpie",
+                "model": "codex/gpt-6.2-astra",
+                "cacheHitRatio": 0.82,
+                "text": "1. Clock skew grace window must clamp negative remaining TTL to zero.\n2. Concurrent refresh requests should coalesce on a single in-flight promise.\n3. Revoked refresh tokens must clear cached credentials before surfacing 401.\n4. Session branch switches must isolate per-branch ledger counters.",
+            },
+            {"id": "u-d3", "timestamp": base_ts + 1600, "role": "user", "text": "Summarize the minimal patch plan."},
+            {
+                "id": "a-d3",
+                "timestamp": base_ts + 2000,
+                "role": "assistant",
+                "provider": "magpie",
+                "model": "codex/gpt-6.2-astra",
+                "cacheHitRatio": 0.88,
+                "text": "Keep the gate pure in auth-policy.ts, add single-flight refresh locking, and verify with unit + PTY checks.\nNo schema migrations are needed for existing stored sessions.",
+            },
+        ],
+    }
+
+    t_debate = {
+        "version": 1,
+        "id": "btw-debate",
+        "title": "Cache key vs fork trade-off",
+        "lifecycle": "saved",
+        "mode": "debate",
+        "cwd": cwd,
+        "createdAtMs": base_ts + 500,
+        "updatedAtMs": base_ts + 2500,
+        "anchor": {
+            "parentSessionId": session_id,
+            "parentSessionFile": None,
+            "anchorLeafId": "a2",
+            "forkedAtMs": base_ts + 500,
+            "parentMessageCount": 7,
+            "parentModel": parent_model,
+        },
+        "modelOverride": {"provider": "magpie", "id": "grok/grok-4.7", "api": "openai-completions"},
+        "debateConfig": {"models": ["magpie/codex/gpt-6.2-astra", "magpie/grok/grok-4.7"], "rounds": 1, "transport": "direct"},
+        "localUsage": {"input": 9400, "output": 610, "cacheRead": 0, "cacheWrite": 0, "cost": 0.048, "turns": 2},
+        "exchanges": [
+            {"id": "u-deb", "timestamp": base_ts + 600, "role": "user", "text": "[Multi-Model Debate | codex/gpt-6.2-astra vs grok/grok-4.7 | 1r]\nShould BTW share parent prompt_cache_key?"},
+            {
+                "id": "a-deb1",
+                "timestamp": base_ts + 1100,
+                "role": "debate_round",
+                "debateRound": 1,
+                "debateSpeaker": "codex/gpt-6.2-astra",
+                "provider": "magpie",
+                "model": "codex/gpt-6.2-astra",
+                "text": "Yes for same-model turns: reusing parent prompt_cache_key avoids cold prefix recomputation on every side question.",
+            },
+            {
+                "id": "a-deb2",
+                "timestamp": base_ts + 1600,
+                "role": "debate_round",
+                "debateRound": 1,
+                "debateSpeaker": "grok/grok-4.7",
+                "provider": "magpie",
+                "model": "grok/grok-4.7",
+                "text": "Agreed, provided cross-model overrides isolate keys and show a clear cold-cache indicator in the footer.",
+            },
+        ],
+    }
+
+    t_promoted = {
+        "version": 1,
+        "id": "btw-promoted",
+        "title": "Refactor token parser",
+        "lifecycle": "promoted",
+        "mode": "promoted",
+        "cwd": cwd,
+        "createdAtMs": base_ts + 400,
+        "updatedAtMs": base_ts + 2000,
+        "anchor": {
+            "parentSessionId": session_id,
+            "parentSessionFile": None,
+            "anchorLeafId": "a2",
+            "forkedAtMs": base_ts + 400,
+            "parentMessageCount": 7,
+            "parentModel": parent_model,
+        },
+        "promotedRunId": "sub9f42a1",
+        "promotedAgent": "worker",
+        "localUsage": {"input": 3200, "output": 180, "cacheRead": 9600, "cacheWrite": 0, "cost": 0.016, "turns": 1},
+        "lastCacheHitRatio": 0.75,
+        "exchanges": [
+            {"id": "u-p1", "timestamp": base_ts + 450, "role": "user", "text": "Promote this investigation to refactor parser.ts with tests."},
+            {
+                "id": "n-p1",
+                "timestamp": base_ts + 500,
+                "role": "system_note",
+                "viaSubagentRunId": "sub9f42a1",
+                "text": "Promoted to pi-subagents run sub9f42a1 (agent=worker, context=fork). Further messages steer/resume the promoted subagent directly.",
+            },
+            {
+                "id": "a-p1",
+                "timestamp": base_ts + 1400,
+                "role": "assistant",
+                "provider": "magpie",
+                "model": "codex/gpt-6.2-astra",
+                "viaSubagentRunId": "sub9f42a1",
+                "cacheHitRatio": 0.75,
+                "text": "Refactored token parser into pure boundary helpers and added 6 regression tests (all green).",
+            },
+        ],
+    }
+
+    t_other = {
+        "version": 1,
+        "id": "btw-other-sess",
+        "title": "Legacy billing review",
+        "lifecycle": "saved",
+        "mode": "readonly",
+        "cwd": cwd,
+        "createdAtMs": base_ts - 5000,
+        "updatedAtMs": base_ts - 4000,
+        "anchor": {
+            "parentSessionId": "other-session-99",
+            "parentSessionFile": None,
+            "anchorLeafId": "z9911a",
+            "forkedAtMs": base_ts - 5000,
+            "parentMessageCount": 3,
+            "parentModel": parent_model,
+        },
+        "localUsage": {"input": 1500, "output": 90, "cacheRead": 4500, "cacheWrite": 0, "cost": 0.008, "turns": 1},
+        "lastCacheHitRatio": 0.75,
+        "exchanges": [
+            {"id": "u-o1", "timestamp": base_ts - 4900, "role": "user", "text": "Check legacy invoice rounding rules."},
+            {"id": "a-o1", "timestamp": base_ts - 4500, "role": "assistant", "provider": "magpie", "model": "codex/gpt-6.2-astra", "text": "Legacy invoices round per-line to 4 decimals before summing."},
+        ],
+    }
+
+    def summarize(rec: dict[str, Any]) -> dict[str, Any]:
+        preview = rec["exchanges"][-1]["text"].replace("\n", " ")[:120]
+        out: dict[str, Any] = {
+            "id": rec["id"],
+            "title": rec["title"],
+            "lifecycle": rec["lifecycle"],
+            "mode": rec["mode"],
+            "cwd": rec["cwd"],
+            "parentSessionId": rec["anchor"]["parentSessionId"],
+            "anchorLeafId": rec["anchor"]["anchorLeafId"],
+            "createdAtMs": rec["createdAtMs"],
+            "updatedAtMs": rec["updatedAtMs"],
+            "exchangeCount": len(rec["exchanges"]),
+            "preview": preview,
+        }
+        if rec.get("promotedRunId"):
+            out["promotedRunId"] = rec["promotedRunId"]
+        if rec.get("lastCacheHitRatio") is not None:
+            out["lastCacheHitRatio"] = rec["lastCacheHitRatio"]
+        return out
+
+    for rec, folder in ((t_drift, sess_dir), (t_debate, sess_dir), (t_promoted, sess_dir), (t_other, other_dir)):
+        (folder / f"{rec['id']}.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+
+    index = {
+        "version": 1,
+        "threads": {rec["id"]: summarize(rec) for rec in (t_drift, t_debate, t_promoted, t_other)},
+    }
+    (root / "index.json").write_text(json.dumps(index, indent=2), encoding="utf-8")
+
+
+def _find_token_cell(screen: TerminalScreen, r0: int, r1: int, needle: str) -> tuple[int, int] | None:
+    for r in range(max(0, r0), min(screen.rows, r1)):
+        txt = screen.row_text(r)
+        idx = txt.find(needle)
+        if idx >= 0:
+            return (idx + 1, r + 1)
+    return None
+
+
+def _sgr_left_click(col1: int, row1: int) -> str:
+    return f"\x1b[<0;{col1};{row1}M\x1b[<0;{col1};{row1}m"
+
+
+def _pad_rows_with_guide(rows_slice: list[list[dict[str, Any]]], width: int, target_cols: int) -> list[list[dict[str, Any]]]:
+    if width >= target_cols:
+        return rows_slice
+    padded: list[list[dict[str, Any]]] = []
+    for r_cells in rows_slice:
+        row_copy = list(r_cells)
+        row_copy.append({"ch": "▏", "fg": [72, 66, 64]})
+        row_copy.extend({"ch": " "} for _ in range(target_cols - width - 1))
+        padded.append(row_copy)
+    return padded
+
+
 def _run_s14(ctx: RunContext) -> dict[str, Any]:
-    """Real Pi 1.8.0 centered BTW modal sheet: Clear-and-Center framing, Esc minimize & deterministic focus return, draft preservation, and ambient statusline badge."""
+    """Real Pi 1.8.0 centered BTW modal sheet: Clear-and-Center framing, Esc close & deterministic focus return, draft preservation, and ambient statusline badge."""
     tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s14-"))
     srv = MockMagpieServer(make_codex_payload())
     try:
@@ -1248,6 +1586,8 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
             "r1": [],
             "r2": [],
             "r3": [],
+            "m1": (160, []),
+            "m3": (160, []),
             "lines": [],
             "centered_ok": False,
             "shared_tokens_ok": False,
@@ -1259,27 +1599,29 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
         def driver(screen: TerminalScreen, send_and_drain: Any) -> None:
             # 1) Open centered BTW modal sheet (`/btw`)
             send_and_drain("/btw\r", 1.2)
-            full_open_rows = screen.slice_rows(0, screen.rows)
-            captured["r1"] = full_open_rows
+            captured["r1"] = screen.slice_rows(0, screen.rows)
+            captured["m1"] = slice_btw_modal_cells(screen)
             open_texts = [screen.row_text(r) for r in range(screen.rows)]
             captured["lines"] = open_texts
 
             # Find top rounded corner `╭` and bottom rounded corner `╰` to prove true centered framing with margins
-            top_row = next((r for r, t in enumerate(open_texts) if "╭" in t and "╮" in t), -1)
-            bot_row = next((r for r, t in enumerate(open_texts) if "╰" in t and "╯" in t), -1)
-            if top_row >= 1 and bot_row > top_row + 8 and bot_row < screen.rows - 2:
-                left_col = open_texts[top_row].find("╭")
-                right_col = open_texts[top_row].find("╮")
-                modal_w = right_col - left_col + 1
-                # Centered horizontally (margins on both sides) + full statusline visible below modal
+            bounds = find_btw_modal_bounds(screen)
+            if bounds is not None:
+                top_row, bot_excl, left_col, right_excl = bounds
+                bot_row = bot_excl - 1
+                right_col = right_excl - 1
+                modal_w = right_excl - left_col
                 bottom_status = open_texts[screen.rows - 2]
                 captured["centered_ok"] = (
-                    left_col >= 10
+                    top_row >= 1
+                    and bot_row > top_row + 8
+                    and bot_row < screen.rows - 2
+                    and left_col >= 10
                     and right_col <= screen.cols - 10
                     and 60 <= modal_w <= 118
                     and ("codex 7d" in bottom_status or "12%" in bottom_status)
                 )
-                modal_footer = open_texts[bot_row - 1][left_col:right_col + 1]
+                modal_footer = open_texts[bot_row - 1][left_col:right_excl]
                 captured["shared_tokens_ok"] = (
                     "|" not in modal_footer
                     and "$0.0000" not in modal_footer
@@ -1306,30 +1648,34 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
             send_and_drain("\x15", 0.2)
             send_and_drain("/btw\r", 1.0)
             captured["r3"] = screen.slice_rows(0, screen.rows)
+            captured["m3"] = slice_btw_modal_cells(screen)
             reopen_texts = [screen.row_text(r) for r in range(screen.rows)]
             captured["draft_restored_ok"] = any("keep-my-draft" in t for t in reopen_texts) and any("╭" in t for t in reopen_texts)
 
             # 4) Clean teardown: Esc closes overlay so Pi exits cleanly with code 0
             send_and_drain("\x1b", 0.3)
 
-        screen, rc = run_pi_pty_session(
+        _, rc = run_pi_pty_session(
             str(ctx.repo_root),
             str(demo_repo),
             cols=160,
             rows=28,
-            extra_args=["--tui-mode", "fullscreen", "--no-session"],
+            extra_args=["--tui-mode", "fullscreen", "--no-session", "--no-extensions", "--agent-dir", str(adir)],
             env_overrides=env,
             settle_sec=2.2,
             driver=driver,
         )
 
-        # Audit full modal + minimized footer rows for zero overflow, zero bold SGR, and wide-icon spacing
+        # Audit full BTW modal slices + statusline footer rows for zero overflow, zero bold SGR, wide-icon spacing & zero U+2026
         batches = [
-            (160, captured["r1"]),
+            captured["m1"],
+            (160, captured["r1"][-3:]),
             (160, captured["r2"][-3:]),
-            (160, captured["r3"][-4:]),
+            captured["m3"],
+            (160, captured["r3"][-3:]),
         ]
         checks = audit_footer_grids(batches, ctx.wide_icons, rc)
+        checks.append(audit_zero_unicode_ellipsis(batches))
         checks.extend([
             {
                 "id": "btw_centered_frame",
@@ -1384,6 +1730,509 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _run_s15(ctx: RunContext) -> dict[str, Any]:
+    """Real Pi 1.8.0 live BTW conversation: SSE streaming + read-only tool pill + 80% cache hit + statusline accounting + background `btw ready` click re-entry + `/btw:copy` (OSC 52) + `/btw:inject`."""
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s15-"))
+    srv = MockMagpieServer(
+        make_codex_payload(),
+        chat_turns=[
+            {
+                "kind": "tool_call",
+                "ttft_sec": 0.12,
+                "call_id": "call_btw_read_1",
+                "tool_name": "read",
+                "arguments": {"path": "README.md"},
+                "prompt_tokens": 22000,
+                "completion_tokens": 36,
+                "cached_tokens": 17600,
+            },
+            {
+                "kind": "text",
+                "ttft_sec": 0.18,
+                "text": "README.md defines the demo workspace root.\nKeep BTW read-only at tool_call so the parent prompt cache prefix stays warm across turns.",
+                "prompt_tokens": 24800,
+                "completion_tokens": 184,
+                "cached_tokens": 19840,
+            },
+            {
+                "kind": "text",
+                "ttft_sec": 1.35,
+                "chunk_delay_sec": 0.1,
+                "text": "Key invariants: zero subprocesses, uniform regular typography, pure ASCII truncation.",
+                "prompt_tokens": 25400,
+                "completion_tokens": 96,
+                "cached_tokens": 21590,
+            },
+        ],
+    )
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        _write_btw_mock_models(adir, srv.url)
+        parent_sess = tmp / "s15_parent.jsonl"
+        _write_btw_parent_session(parent_sess, str(demo_repo), "test-s15-btw", turns=1)
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        captured: dict[str, Any] = {
+            "r1": [],
+            "r2": [],
+            "r3": [],
+            "r4": [],
+            "m1": (160, []),
+            "m3": (160, []),
+            "f1": (160, []),
+            "f2": (160, []),
+            "f3": (160, []),
+            "f4": (160, []),
+            "lines": [],
+            "live_reply_ok": False,
+            "bg_ready_ok": False,
+            "click_reopen_copy_ok": False,
+            "inject_ok": False,
+        }
+
+        def driver(screen: TerminalScreen, send_and_drain: Any) -> None:
+            # 1) Real live BTW turn: read(README.md) tool call -> assistant reply with 80% green cache hit + populated footer
+            send_and_drain("/btw Check README.md architecture\r", 2.8)
+            captured["r1"] = screen.slice_rows(0, screen.rows)
+            captured["m1"] = slice_btw_modal_cells(screen)
+            f0, f1 = find_footer_bounds(screen)
+            captured["f1"] = (160, screen.slice_rows(f0, f1))
+            t1 = [screen.row_text(r) for r in range(screen.rows)]
+            joined1 = "\n".join(t1)
+            captured["lines"].extend([f"[live] {line}" for line in t1 if line.strip()])
+            captured["live_reply_ok"] = (
+                "read(README.md)" in joined1
+                and "80%" in joined1
+                and "README.md defines the demo workspace root." in joined1
+                and "streaming..." not in joined1
+                and "2t" in joined1
+                and "$0." in joined1
+            )
+
+            # 2) Submit Turn 2 (1.35s TTFT), click `[x]` pill while streaming -> observe live background `btw` then settled `btw ready`
+            send_and_drain("Summarize key invariants\r", 0.25)
+            bounds = find_btw_modal_bounds(screen)
+            x_pos = _find_token_cell(screen, bounds[0], bounds[0] + 3, "[x]") if bounds else None
+            if x_pos:
+                send_and_drain(_sgr_left_click(*x_pos), 0.35)
+            else:
+                send_and_drain("/btw:close\r", 0.35)
+            mid_status = "\n".join(screen.row_text(r) for r in range(screen.rows - 4, screen.rows))
+            saw_streaming_badge = "btw" in mid_status
+
+            # Wait for background turn to finish -> Row 2 flips to amber `btw ready`
+            send_and_drain("", 2.0)
+            captured["r2"] = screen.slice_rows(screen.rows - 7, screen.rows)
+            f0, f1 = find_footer_bounds(screen)
+            captured["f2"] = (160, screen.slice_rows(f0, f1))
+            t2 = [screen.row_text(r) for r in range(screen.rows)]
+            captured["bg_ready_ok"] = (
+                saw_streaming_badge
+                and "╭" not in "\n".join(t2)
+                and "btw ready" in "\n".join(t2[-4:])
+            )
+
+            # 3) Click `btw ready` on statusline Row 2 -> reopens centered modal with Turn 2 reply; run `/btw:copy` (OSC 52)
+            ready_pos = _find_token_cell(screen, screen.rows - 4, screen.rows, "btw ready")
+            if ready_pos:
+                send_and_drain(_sgr_left_click(*ready_pos), 0.8)
+            else:
+                send_and_drain("/btw\r", 0.8)
+            send_and_drain("/btw:copy\r", 0.6)
+            captured["r3"] = screen.slice_rows(0, screen.rows)
+            captured["m3"] = slice_btw_modal_cells(screen)
+            f0, f1 = find_footer_bounds(screen)
+            captured["f3"] = (160, screen.slice_rows(f0, f1))
+            t3 = [screen.row_text(r) for r in range(screen.rows)]
+            joined3 = "\n".join(t3)
+            has_osc52 = any("52;c;" in ev for ev in screen.osc_events)
+            captured["click_reopen_copy_ok"] = (
+                "╭" in joined3
+                and "Key invariants: zero subprocesses" in joined3
+                and "85%" in joined3
+                and "Copied BTW (last) to clipboard." in joined3
+                and has_osc52
+            )
+
+            # 4) Selective reintegration: `/btw:inject` auto-closes modal & stages BTW reply into Pi's main editor
+            send_and_drain("/btw:inject\r", 0.8)
+            captured["r4"] = screen.slice_rows(screen.rows - 7, screen.rows)
+            f0, f1 = find_footer_bounds(screen)
+            captured["f4"] = (160, screen.slice_rows(f0, f1))
+            t4 = [screen.row_text(r) for r in range(screen.rows)]
+            joined4 = "\n".join(t4)
+            captured["inject_ok"] = (
+                "╭" not in joined4
+                and "Key invariants: zero subprocesses" in joined4
+            )
+
+            # Clean teardown: clear injected text from main editor so Pi exits cleanly with code 0
+            send_and_drain("\x15", 0.25)
+
+        _, rc = run_pi_pty_session(
+            str(ctx.repo_root),
+            str(demo_repo),
+            cols=160,
+            rows=28,
+            extra_args=["--tui-mode", "fullscreen", "--no-extensions", "--agent-dir", str(adir), "--session", str(parent_sess)],
+            env_overrides=env,
+            settle_sec=2.3,
+            driver=driver,
+        )
+
+        batches = [captured["m1"], captured["f1"], captured["f2"], captured["m3"], captured["f3"], captured["f4"]]
+        checks = audit_footer_grids(batches, ctx.wide_icons, rc)
+        checks.append(audit_zero_unicode_ellipsis(batches))
+        checks.extend([
+            {
+                "id": "btw_live_tool_cache",
+                "label": "Live SSE reply + read() pill + 80% cache",
+                "ok": bool(captured["live_reply_ok"]),
+                "detail": "Rendered read(README.md), 80% cache hit, 2t & cost in BTW footer" if captured["live_reply_ok"] else "Missing live reply, tool pill, cache%, or populated footer",
+            },
+            {
+                "id": "btw_bg_ready_badge",
+                "label": "Background stream -> `btw ready` badge",
+                "ok": bool(captured["bg_ready_ok"]),
+                "detail": "[x] closed during streaming; Row 2 transitioned to clickable `btw ready`" if captured["bg_ready_ok"] else "Missing background `btw` -> `btw ready` statusline badge",
+            },
+            {
+                "id": "btw_click_reopen_osc52",
+                "label": "Click `btw ready` reopen + /btw:copy OSC 52",
+                "ok": bool(captured["click_reopen_copy_ok"]),
+                "detail": "Row 2 click reopened modal with 85% reply; /btw:copy emitted OSC 52" if captured["click_reopen_copy_ok"] else "Failed click reopen or /btw:copy OSC 52",
+            },
+            {
+                "id": "btw_inject_reintegrate",
+                "label": "/btw:inject auto-closes into main editor",
+                "ok": bool(captured["inject_ok"]),
+                "detail": "Modal auto-closed and BTW reply staged into main editor" if captured["inject_ok"] else "Failed /btw:inject into main editor",
+            },
+        ])
+
+        ctx.render_png(
+            "s15_btw_live_stream_reintegration.png",
+            title="S15 · pi-btw Live SSE Streaming, Tool Pill, Statusline Re-Entry & Reintegration",
+            subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Real MockMagpieServer SSE · read() tool · 80%/85% cache · `btw ready` click · /btw:copy (OSC 52) · /btw:inject",
+            sections=[
+                {"label": "1) Live BTW turn settled: `read(README.md)` tool pill · green `80%` cache hit · populated footer (`47k · 2t · $cost`) + combined statusline Row 2", "rows": captured["r1"]},
+                {"label": "2) Closed via `[x]` mid-stream -> Turn 2 settles in background -> Row 2 shows clickable `btw ready` badge", "rows": captured["r2"]},
+                {"label": "3) Clicking `btw ready` reopens modal with Turn 2 (`85%` cache) + `/btw:copy` emits OSC 52 & amber status confirmation", "rows": captured["r3"]},
+                {"label": "4) `/btw:inject` auto-closes centered modal cleanly and stages the BTW reply directly into Pi's main editor", "rows": captured["r4"]},
+            ],
+        )
+        return {
+            "footerLines": captured["lines"],
+            "exitCode": rc,
+            "checks": checks,
+            "notes": "Real Pi 1.8.0 E2E BTW conversation: SSE streaming, read-only tool pill, semantic cache-hit ratio, statusline ledger + click re-entry, OSC 52 copy, and main editor inject",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s16(ctx: RunContext) -> dict[str, Any]:
+    """Deterministic pi-btw visual states: Threads drawer ([Session]/[All]), Drifted + Blocked RO tool + Scrollbar/[v Jump to latest], Cross-model Debate, and Promoted [SUB] mode."""
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s16-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        _write_btw_mock_models(adir, srv.url, include_secondary=True)
+        parent_sess = tmp / "s16_parent.jsonl"
+        _write_btw_parent_session(parent_sess, str(demo_repo), "test-s16-btw", turns=2)
+        _seed_btw_store(adir, "test-s16-btw", str(demo_repo))
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        captured: dict[str, Any] = {
+            "r1": [],
+            "r2": [],
+            "r3": [],
+            "r4": [],
+            "m1": (160, []),
+            "m2": (160, []),
+            "m3": (160, []),
+            "m4": (160, []),
+            "lines": [],
+            "drawer_ok": False,
+            "drift_scroll_ok": False,
+            "debate_xmodel_ok": False,
+            "promoted_ok": False,
+        }
+
+        def slice_modal_band(screen: TerminalScreen) -> list[list[dict[str, Any]]]:
+            b = find_btw_modal_bounds(screen)
+            if b is None:
+                return screen.slice_rows(0, screen.rows)
+            r0 = max(0, b[0] - 1)
+            r1 = min(screen.rows, b[1] + 1)
+            return screen.slice_rows(r0, r1)
+
+        def driver(screen: TerminalScreen, send_and_drain: Any) -> None:
+            # 1) Resume seeded thread first (avoids creating a random ephemeral ID) -> open Threads drawer (`/btw:list`) + Tab toggle (`[Session]` -> `[All]`)
+            send_and_drain("/btw:resume Auth middleware audit\r", 0.7)
+            send_and_drain("/btw:list\r", 0.7)
+            send_and_drain("\t", 0.4)
+            # Let the 3s transient resume toast expire so the settled persistent footer renders in the drawer screenshot too
+            send_and_drain("", 2.0)
+            captured["r1"] = slice_modal_band(screen)
+            captured["m1"] = slice_btw_modal_cells(screen)
+            t1 = "\n".join(screen.row_text(r) for r in range(screen.rows))
+            captured["lines"].append("[drawer] " + " | ".join(line.strip() for line in t1.splitlines() if "Threads" in line or "[RO]" in line or "[SUB]" in line or "[DEB]" in line))
+            captured["drawer_ok"] = (
+                "Threads [All]" in t1
+                and "Search:" in t1
+                and "Auth middleware audit" in t1
+                and "Refactor token parser" in t1
+                and "Cache key vs fork trade-off" in t1
+                and "Legacy billing review" in t1
+            )
+
+            # 2) Exit drawer back to Drifted RO thread (`[+2 sync]`, blocked `write(...) RO` pill, 55% amber cache, scrolled-up `[v Jump to latest]` + continuous scrollbar)
+            send_and_drain("\x1b", 0.4)
+            send_and_drain("\x1b[5~", 0.3)
+            send_and_drain("\x1b[5~", 0.3)
+            captured["r2"] = slice_modal_band(screen)
+            captured["m2"] = slice_btw_modal_cells(screen)
+            t2_rows = [screen.row_text(r) for r in range(screen.rows)]
+            t2 = "\n".join(t2_rows)
+            jump_row_txt = next((line for line in t2_rows if "[v Jump to latest]" in line), "")
+            captured["lines"].append(f"[drift-scroll] {jump_row_txt.strip()}")
+            captured["drift_scroll_ok"] = (
+                "[+2 sync]" in t2
+                and "read(src/auth.ts)" in t2
+                and "write(src/auth.ts) RO" in t2
+                and "55%" in t2
+                and "[v Jump to latest]" in t2
+                and ("[v Jump to latest]│" in jump_row_txt or "[v Jump to latest]┃" in jump_row_txt)
+            )
+
+            # 3) Multi-model Debate + Cross-model Cold Cache footer (wait 3.3s so transient toast clears and settled footer renders)
+            send_and_drain("/btw:resume Cache key vs fork trade-off\r", 3.4)
+            captured["r3"] = slice_modal_band(screen)
+            captured["m3"] = slice_btw_modal_cells(screen)
+            t3 = "\n".join(screen.row_text(r) for r in range(screen.rows))
+            captured["debate_xmodel_ok"] = (
+                "[DEBATE]" in t3
+                and "R1 codex/gpt-6.2-astra" in t3
+                and "R1 grok/grok-4.7" in t3
+                and "grok/grok-4.7" in t3
+                and "cold xmodel" in t3
+            )
+
+            # 4) Promoted `[SUB:...]` thread with green `sub>` prompt & settled `sub:sub9f4` footer
+            send_and_drain("/btw:resume Refactor token parser\r", 3.4)
+            captured["r4"] = slice_modal_band(screen)
+            captured["m4"] = slice_btw_modal_cells(screen)
+            t4 = "\n".join(screen.row_text(r) for r in range(screen.rows))
+            captured["promoted_ok"] = (
+                "[SUB:sub9f4]" in t4
+                and "sub>" in t4
+                and "sub:sub9f4" in t4
+                and "sub9f42a" in t4
+            )
+
+            # Clean teardown
+            send_and_drain("\x1b", 0.3)
+
+        _, rc = run_pi_pty_session(
+            str(ctx.repo_root),
+            str(demo_repo),
+            cols=160,
+            rows=28,
+            extra_args=["--tui-mode", "fullscreen", "--no-extensions", "--agent-dir", str(adir), "--session", str(parent_sess)],
+            env_overrides=env,
+            settle_sec=2.3,
+            driver=driver,
+        )
+
+        batches = [captured["m1"], captured["m2"], captured["m3"], captured["m4"]]
+        checks = audit_footer_grids(batches, ctx.wide_icons, rc)
+        checks.append(audit_zero_unicode_ellipsis(batches))
+        checks.extend([
+            {
+                "id": "btw_threads_drawer",
+                "label": "Threads drawer [All] + [RO]/[SUB]/[DEB]",
+                "ok": bool(captured["drawer_ok"]),
+                "detail": "Drawer lists all 4 threads across session/all scopes with search cursor" if captured["drawer_ok"] else "Missing expected drawer items or [All] scope",
+            },
+            {
+                "id": "btw_drift_blocked_scroll",
+                "label": "Drift [+2 sync] + RO gate + scrollbar",
+                "ok": bool(captured["drift_scroll_ok"]),
+                "detail": "Amber [+2 sync], write() RO pill, 55% cache, continuous scrollbar + [v Jump to latest]" if captured["drift_scroll_ok"] else "Missing drift badge, blocked RO pill, or continuous jump scrollbar",
+            },
+            {
+                "id": "btw_debate_xmodel",
+                "label": "Debate [DEBATE] + cold xmodel footer",
+                "ok": bool(captured["debate_xmodel_ok"]),
+                "detail": "R1 speaker headers + exception-only grok/grok-4.7 & amber `cold xmodel`" if captured["debate_xmodel_ok"] else "Missing debate headers or cross-model cold cache indicator",
+            },
+            {
+                "id": "btw_promoted_subagent",
+                "label": "Promoted [SUB:sub9f4] + green `sub>`",
+                "ok": bool(captured["promoted_ok"]),
+                "detail": "Promoted header badge, green `sub>` composer, and subagent attribution rendered" if captured["promoted_ok"] else "Missing promoted [SUB] header or `sub>` prompt",
+            },
+        ])
+
+        ctx.render_png(
+            "s16_btw_threads_drift_debate.png",
+            title="S16 · pi-btw Threads Drawer, Drift/RO-Gate/Scroll, Multi-Model Debate & Promoted [SUB]",
+            subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Deterministic session & store · Every BTW mode & visual state",
+            sections=[
+                {"label": "1) Threads Drawer (`/btw:list` + `Tab` -> `[All]`): `[RO]` / `[SUB]` / `[DEB]` + cross-session scope + focused `Search:` cursor", "rows": captured["r1"]},
+                {"label": "2) Drifted RO Thread (`[+2 sync]`, `read()` + amber `write() RO` blocked pill, `55%` amber cache, scrolled up with `[v Jump to latest]` & continuous scrollbar)", "rows": captured["r2"]},
+                {"label": "3) Multi-Model Debate (`[DEBATE]`, amber `R1` speaker headers, exception-only `grok/grok-4.7` & amber `cold xmodel` footer)", "rows": captured["r3"]},
+                {"label": "4) Promoted Subagent Thread (`[SUB:sub9f4]`, green `sub>` steering prompt, `sub:sub9f4` footer & run attribution)", "rows": captured["r4"]},
+            ],
+        )
+        return {
+            "footerLines": captured["lines"],
+            "exitCode": rc,
+            "checks": checks,
+            "notes": "Deterministic pi-btw visual states: Threads drawer, drifted + blocked-RO + scrolled transcript, multi-model debate with cross-model footer, and promoted subagent mode",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_s17(ctx: RunContext) -> dict[str, Any]:
+    """Responsive pi-btw geometry matrix: narrow (84x22) & ultra-narrow (68x20) centered modals + borderless `/btw:layout full` (140x24) and center restore."""
+    tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s17-"))
+    srv = MockMagpieServer(make_codex_payload())
+    try:
+        demo_repo = build_clean_demo_repo(tmp)
+        adir = make_temp_agent_dir(tmp, srv.url)
+        _write_btw_mock_models(adir, srv.url, include_secondary=True)
+        parent_sess = tmp / "s17_parent.jsonl"
+        _write_btw_parent_session(parent_sess, str(demo_repo), "test-s17-btw", turns=2)
+        _seed_btw_store(adir, "test-s17-btw", str(demo_repo))
+        env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        common = ["--tui-mode", "fullscreen", "--no-extensions", "--agent-dir", str(adir), "--session", str(parent_sess)]
+
+        sections: list[dict[str, Any]] = []
+        batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
+        lines: list[str] = []
+        max_rc = 0
+        narrow_ok = True
+        full_mode_ok = False
+        center_restore_ok = False
+
+        # 1 & 2) Narrow (84x22) and ultra-narrow (68x20) centered modals with right-edge guide `▏`
+        for cols, rows_h, label in (
+            (84, 22, "1) Narrow centered modal (`84x22`, right boundary marked by `▏` — compact margins & unobstructed bottom dock)"),
+            (68, 20, "2) Ultra-narrow centered modal (`68x20`, right boundary marked by `▏` — Row 2 pills gracefully pruned & ASCII `...` truncation)"),
+        ):
+            cap_narrow: dict[str, Any] = {"screen_rows": [], "modal": (cols, []), "footer": (cols, []), "ok": False}
+
+            def narrow_driver(screen: TerminalScreen, send_and_drain: Any, _c: int = cols, _cap: dict[str, Any] = cap_narrow) -> None:
+                send_and_drain("/btw:resume Auth middleware audit\r", 1.0)
+                _cap["screen_rows"] = screen.slice_rows(0, screen.rows)
+                _cap["modal"] = slice_btw_modal_cells(screen)
+                f0, f1 = find_footer_bounds(screen)
+                _cap["footer"] = (_c, screen.slice_rows(f0, f1))
+                b = find_btw_modal_bounds(screen)
+                all_txt = "\n".join(screen.row_text(r) for r in range(screen.rows))
+                _cap["ok"] = (
+                    b is not None
+                    and b[2] >= 1
+                    and b[3] <= _c - 1
+                    and "[+2 sync]" in all_txt
+                    and "btw>" in all_txt
+                )
+                send_and_drain("\x1b", 0.3)
+
+            sc_n, rc_n = run_pi_pty_session(
+                str(ctx.repo_root), str(demo_repo), cols, rows_h,
+                extra_args=common, env_overrides=env, settle_sec=2.2, driver=narrow_driver,
+            )
+            max_rc = max(max_rc, rc_n)
+            narrow_ok = narrow_ok and bool(cap_narrow["ok"])
+            batches.append(cap_narrow["modal"])
+            batches.append(cap_narrow["footer"])
+            sections.append({"label": label, "rows": _pad_rows_with_guide(cap_narrow["screen_rows"], cols, 140)})
+            lines.append(f"[{cols}x{rows_h}] modal_ok={cap_narrow['ok']} top={sc_n.row_text(1)[:60]}")
+
+        # 3) Borderless fullscreen mode (`/btw:layout full` at `140x24`) + `/btw:layout center` restore check
+        cap_full: dict[str, Any] = {"screen_rows": [], "modal": (140, []), "full_ok": False, "restore_ok": False}
+
+        def full_driver(screen: TerminalScreen, send_and_drain: Any) -> None:
+            send_and_drain("/btw:resume Auth middleware audit\r", 0.9)
+            send_and_drain("/btw:layout full\r", 0.7)
+            cap_full["screen_rows"] = screen.slice_rows(0, screen.rows)
+            cap_full["modal"] = (140, screen.slice_rows(0, screen.rows))
+            t_full = [screen.row_text(r) for r in range(screen.rows)]
+            joined_full = "\n".join(t_full)
+            cap_full["full_ok"] = (
+                "╭" not in joined_full
+                and "╰" not in joined_full
+                and "[Center]" in t_full[0]
+                and "BTW [RO]" in t_full[0]
+                and "btw>" in joined_full
+            )
+            # Verify `/btw:layout center` cleanly restores the centered rounded frame
+            send_and_drain("/btw:layout center\r", 0.6)
+            cap_full["restore_ok"] = find_btw_modal_bounds(screen) is not None
+            send_and_drain("\x1b", 0.3)
+
+        _, rc_f = run_pi_pty_session(
+            str(ctx.repo_root), str(demo_repo), 140, 24,
+            extra_args=common, env_overrides=env, settle_sec=2.2, driver=full_driver,
+        )
+        max_rc = max(max_rc, rc_f)
+        full_mode_ok = bool(cap_full["full_ok"])
+        center_restore_ok = bool(cap_full["restore_ok"])
+        batches.append(cap_full["modal"])
+        sections.append({
+            "label": "3) Borderless fullscreen mode (`/btw:layout full` at `140x24` — zero side `│` frames for clean Shift+drag copy, `[Center]` pill)",
+            "rows": cap_full["screen_rows"],
+        })
+        lines.append(f"[140x24 full] full_ok={full_mode_ok} restore_ok={center_restore_ok}")
+
+        checks = audit_footer_grids(batches, ctx.wide_icons, max_rc)
+        checks.append(audit_zero_unicode_ellipsis(batches))
+        checks.extend([
+            {
+                "id": "btw_narrow_centered",
+                "label": "Narrow 84x22 & 68x20 centered frames",
+                "ok": narrow_ok,
+                "detail": "Centered frames & pruned pills fit cleanly within 84 and 68 cols" if narrow_ok else "Narrow modal frame missing or overflowed",
+            },
+            {
+                "id": "btw_full_borderless",
+                "label": "/btw:layout full borderless + [Center]",
+                "ok": full_mode_ok,
+                "detail": "Zero ╭/╰ borders in full mode with [Center] pill on row 0" if full_mode_ok else "Full mode did not render borderless layout or [Center] pill",
+            },
+            {
+                "id": "btw_center_restore",
+                "label": "/btw:layout center restores rounded box",
+                "ok": center_restore_ok,
+                "detail": "Rounded ╭─╮╰─╯ centered frame restored cleanly from full mode" if center_restore_ok else "Failed to restore centered frame from full mode",
+            },
+        ])
+
+        ctx.render_png(
+            "s17_btw_responsive_and_full.png",
+            title="S17 · pi-btw Responsive Width Matrix (84x22, 68x20) & Borderless Full Mode (140x24)",
+            subtitle="pi 1.8.0 --tui-mode fullscreen · Narrow responsive degradation · `/btw:layout full` edge-to-edge mode & center restore",
+            sections=sections,
+        )
+        return {
+            "footerLines": lines,
+            "exitCode": max_rc,
+            "checks": checks,
+            "notes": "Responsive pi-btw geometry across 84x22 and 68x20 centered modals plus borderless `/btw:layout full` (140x24) and `/btw:layout center` restoration",
+        }
+    finally:
+        srv.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Scenario Registry & Smart File-Change Selection
 # ---------------------------------------------------------------------------
@@ -1402,17 +2251,20 @@ SCENARIOS: list[ScenarioSpec] = [
     ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Row 4+ schedule row + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
     ScenarioSpec("S12", "s12_ttft_fullscreen_interactive", "Live TTFT & Fullscreen Mouse", "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation", ("usage", "layout", "interactive"), 160, False, _run_s12),
     ScenarioSpec("S13", "s13_execution_lifecycle", "In-Flight Phase & Turns", "Live tool_exec phase, multi-turn settle, compaction & truncation badges", ("usage", "layout", "execution"), 160, False, _run_s13),
-    ScenarioSpec("S14", "s14_btw_centered_modal", "BTW Centered Modal & Focus", "Clear-and-Center modal, Esc minimize/focus return, ambient statusline badge & draft restore", ("btw", "layout", "interactive"), 160, False, _run_s14),
+    ScenarioSpec("S14", "s14_btw_centered_modal", "BTW Centered Modal & Focus", "Clear-and-Center modal, Esc close/focus return, ambient statusline badge & draft restore", ("btw", "layout", "interactive"), 160, False, _run_s14),
+    ScenarioSpec("S15", "s15_btw_live_stream_reintegration", "BTW Live Stream & Reintegration", "Real SSE streaming, read() tool pill, 80%/85% cache, `btw ready` click re-entry, /btw:copy & /btw:inject", ("btw", "usage", "interactive"), 160, False, _run_s15),
+    ScenarioSpec("S16", "s16_btw_threads_drift_debate", "BTW Drawer, Drift, Debate & SUB", "Threads drawer [All], [+2 sync] drift + blocked RO tool + scrollbar, [DEBATE] cold xmodel, [SUB] mode", ("btw", "layout"), 160, True, _run_s16),
+    ScenarioSpec("S17", "s17_btw_responsive_and_full", "BTW Responsive & Full Mode", "Narrow 84x22 & 68x20 centered modals + borderless `/btw:layout full` (140x24) & center restore", ("btw", "layout"), 140, True, _run_s17),
 ]
 
 SCENARIO_BY_ID: dict[str, ScenarioSpec] = {s.id: s for s in SCENARIOS}
 
 FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
     ("extensions/statusline/git.ts", ("S04", "S05", "S09")),
-    ("extensions/statusline/subagents.ts", ("S02", "S10", "S11", "S14")),
+    ("extensions/statusline/subagents.ts", ("S02", "S10", "S11", "S14", "S15")),
     ("extensions/statusline/quota/", ("S01", "S03", "S07")),
-    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12", "S13", "S14")),
-    ("extensions/btw/", ("S14",)),
+    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12", "S13", "S14", "S15")),
+    ("extensions/btw/", ("S14", "S15", "S16", "S17")),
     ("extensions/shared/", None),
     # Core layout / icons / format / config / types / index affect the entire matrix (None = ALL)
     ("extensions/statusline/layout.ts", None),
@@ -1427,7 +2279,7 @@ FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
 def select_scenarios_for_files(changed_files: list[str]) -> tuple[list[ScenarioSpec], str]:
     """Map changed repo-relative paths to the minimal affected scenario set."""
     if not changed_files:
-        return list(SCENARIOS), "all scenarios (no changed statusline files detected)"
+        return list(SCENARIOS), "all scenarios (no changed extension files detected)"
     selected_ids: set[str] = set()
     matched_any = False
     for f in changed_files:
@@ -1439,6 +2291,6 @@ def select_scenarios_for_files(changed_files: list[str]) -> tuple[list[ScenarioS
                     return list(SCENARIOS), f"all scenarios (core file changed: {norm})"
                 selected_ids.update(ids)
     if not matched_any:
-        return list(SCENARIOS), "all scenarios (no statusline module filter matched)"
+        return list(SCENARIOS), "all scenarios (no extension module filter matched)"
     ordered = [s for s in SCENARIOS if s.id in selected_ids]
     return ordered, f"affected scenarios ({', '.join(s.id for s in ordered)})"

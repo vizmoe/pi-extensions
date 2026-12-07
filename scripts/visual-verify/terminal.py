@@ -640,6 +640,46 @@ def find_editor_and_footer_bounds(screen: TerminalScreen) -> tuple[int, int]:
     return find_footer_bounds(screen)
 
 
+def find_btw_modal_bounds(screen: TerminalScreen) -> tuple[int, int, int, int] | None:
+    """Locate centered pi-btw modal `(top_row, bot_row_excl, left_col, right_col_excl)` from `╭...╮`..`╰...╯`."""
+    texts = [screen.row_text(r) for r in range(screen.rows)]
+    top_row = next((r for r, t in enumerate(texts) if "╭" in t and "╮" in t), -1)
+    bot_row = next((r for r, t in enumerate(texts) if "╰" in t and "╯" in t), -1)
+    if top_row < 0 or bot_row <= top_row:
+        return None
+    left_col = texts[top_row].find("╭")
+    right_col = texts[top_row].find("╮")
+    if left_col < 0 or right_col <= left_col:
+        return None
+    return (top_row, bot_row + 1, left_col, right_col + 1)
+
+
+def slice_btw_modal_cells(screen: TerminalScreen) -> tuple[int, list[list[dict[str, Any]]]]:
+    """Slice exact BTW modal bounding box cells (or full screen in borderless `full` mode) for clean audits."""
+    bounds = find_btw_modal_bounds(screen)
+    if bounds is None:
+        return (screen.cols, screen.slice_rows(0, screen.rows))
+    r0, r1, c0, c1 = bounds
+    rows = [[screen.grid[r][c].to_dict() for c in range(c0, c1)] for r in range(r0, r1)]
+    return (c1 - c0, rows)
+
+
+def audit_zero_unicode_ellipsis(batches: list[tuple[int, list[list[dict[str, Any]]]]]) -> dict[str, Any]:
+    """Ensure pure ASCII `...` truncation with zero `U+2026` ellipsis glyphs across audited cell grids."""
+    hits = 0
+    for _, rows in batches:
+        for row in rows:
+            for cell in row:
+                if cell.get("ch") == "\u2026":
+                    hits += 1
+    return {
+        "id": "no_unicode_ellipsis",
+        "label": "Zero U+2026 ellipsis",
+        "ok": hits == 0,
+        "detail": "pure ASCII `...` everywhere" if hits == 0 else f"{hits} U+2026 cell(s) found",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Cell-Grid Visual Audits (single source of truth from icons.ts)
 # ---------------------------------------------------------------------------
@@ -908,16 +948,19 @@ class MockMagpieServer:
                                 "model": model_id,
                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                                 "usage": {
-                                    "prompt_tokens": 22000,
-                                    "completion_tokens": 42,
-                                    "total_tokens": 22042,
-                                    "prompt_tokens_details": {"cached_tokens": 16000},
+                                    "prompt_tokens": int((turn_spec or {}).get("prompt_tokens", 22000)),
+                                    "completion_tokens": int((turn_spec or {}).get("completion_tokens", 42)),
+                                    "total_tokens": int((turn_spec or {}).get("prompt_tokens", 22000)) + int((turn_spec or {}).get("completion_tokens", 42)),
+                                    "prompt_tokens_details": {"cached_tokens": int((turn_spec or {}).get("cached_tokens", 16000))},
                                 },
                             },
                         ]
                     else:
                         text = str(turn_spec.get("text", "Pong! Statusline telemetry verified.")) if turn_spec else "Pong! Statusline telemetry verified."
                         mid = max(1, len(text) // 2)
+                        p_toks = int((turn_spec or {}).get("prompt_tokens", 24800))
+                        c_toks = int((turn_spec or {}).get("completion_tokens", 184))
+                        cached_toks = int((turn_spec or {}).get("cached_tokens", 18200))
                         chunks = [
                             {
                                 "id": "chatcmpl-vv-1",
@@ -940,17 +983,18 @@ class MockMagpieServer:
                                 "model": model_id,
                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                                 "usage": {
-                                    "prompt_tokens": 24800,
-                                    "completion_tokens": 184,
-                                    "total_tokens": 24984,
-                                    "prompt_tokens_details": {"cached_tokens": 18200},
+                                    "prompt_tokens": p_toks,
+                                    "completion_tokens": c_toks,
+                                    "total_tokens": p_toks + c_toks,
+                                    "prompt_tokens_details": {"cached_tokens": cached_toks},
                                 },
                             },
                         ]
 
+                    chunk_delay = float((turn_spec or {}).get("chunk_delay_sec", 0.08))
                     for idx, ch in enumerate(chunks):
                         if idx == 1 and not (turn_spec and turn_spec.get("kind") == "tool_call"):
-                            time.sleep(0.08)
+                            time.sleep(max(0.01, chunk_delay))
                         frame = f"data: {json.dumps(ch)}\n\n".encode("utf-8")
                         self.wfile.write(frame)
                         self.wfile.flush()
