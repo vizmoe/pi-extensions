@@ -274,7 +274,6 @@ export function buildGlimpseHtml(
 	});
 	const appearance = options.appearance === "light" ? "light" : "dark";
 	const safeTitle = escapeHtml(model.request.title);
-	const backBtnLabel = transport === "web" ? "Close tab" : "Back to TUI";
 	const syncPillLabel = transport === "web" ? "Web · TUI synced" : "Glimpse · TUI synced";
 
 	const html = `<!DOCTYPE html>
@@ -732,8 +731,6 @@ footer {
   <main id="questions-root"></main>
   <footer>
     <div class="foot-left">
-      <button type="button" class="btn btn-dim" data-action="close_window">${escapeHtml(backBtnLabel)}</button>
-      <button type="button" class="btn btn-dim" data-action="save_snapshot">Save HTML</button>
       <span class="hint">Cmd/Ctrl+Enter submit · Cmd+V paste image</span>
     </div>
     <div class="foot-right">
@@ -1481,24 +1478,6 @@ footer {
     if (action === "toggle_note" && qid) {
       noteOpen[qid] = !noteOpen[qid];
       render();
-      return;
-    }
-
-    if (action === "save_snapshot") {
-      if (RUNTIME.transport === "web") {
-        window.location.href = "/snapshot?token=" + encodeURIComponent(RUNTIME.webToken);
-      } else {
-        sendToHost({ v: 1, type: "save_snapshot" });
-      }
-      return;
-    }
-
-    if (action === "close_window") {
-      if (RUNTIME.transport === "web") {
-        window.close();
-      } else {
-        sendToHost({ v: 1, type: "close_window" });
-      }
       return;
     }
 
