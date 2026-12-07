@@ -2,11 +2,6 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
-import {
-	BTW_VIEWPORT_EVENT,
-	BTW_VIEWPORT_REQUEST_EVENT,
-	type BtwViewportPayload,
-} from "../shared/btw-protocol.ts";
 import { ICONS, iconGap, paintTone, renderSep } from "../shared/icons.ts";
 import {
 	DEFAULT_INTERVIEW_CONFIG,
@@ -196,7 +191,6 @@ export function buildDemoInterviewRequest(): InterviewRequest {
 export default function interviewExtension(pi: ExtensionAPI): void {
 	let config: InterviewConfig = { ...DEFAULT_INTERVIEW_CONFIG };
 	const queue = new InterviewQueue();
-	let btwOccludedRightCols = 0;
 	let lastCancelled: SavedCancelledInterview | undefined;
 	let lastRecord: LastInterviewRecord | undefined;
 	const draftsByFingerprint = new Map<string, SavedCancelledInterview>();
@@ -226,19 +220,9 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	pi.events.on(BTW_VIEWPORT_EVENT, (payload) => {
-		const vp = payload as Partial<BtwViewportPayload> | undefined;
-		if (!vp || vp.version !== 1) return;
-		btwOccludedRightCols =
-			vp.open && vp.mode === "split" && typeof vp.occludedRightCols === "number" && vp.occludedRightCols > 0
-				? Math.floor(vp.occludedRightCols)
-				: 0;
-	});
-
 	pi.on("session_start", (_event, ctx) => {
 		const cwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		config = loadInterviewConfig(cwd, ctx.isProjectTrusted());
-		pi.events.emit(BTW_VIEWPORT_REQUEST_EVENT, { version: 1 });
 	});
 
 	pi.registerTool<typeof INTERVIEW_PARAMS_SCHEMA, InterviewToolDetails>({
@@ -292,7 +276,6 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				onDraftCleared: (req) => clearSavedDraft(req),
 				onSaveSnapshot: (req, preview) =>
 					saveInterviewSnapshotFile(req, preview, { snapshotDir: config.snapshotDir, cwd }),
-				getOccludedRightCols: () => btwOccludedRightCols,
 			});
 
 			lastRecord = { request, outcome };
@@ -466,7 +449,6 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 					onDraftCleared: (req) => clearSavedDraft(req),
 					onSaveSnapshot: (req, preview) =>
 						saveInterviewSnapshotFile(req, preview, { snapshotDir: config.snapshotDir, cwd }),
-					getOccludedRightCols: () => btwOccludedRightCols,
 				});
 				lastRecord = { request: saved.request, outcome };
 				const formatted = formatInterviewResultForModel(saved.request, outcome);
@@ -502,7 +484,6 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 					onDraftCleared: (req) => clearSavedDraft(req),
 					onSaveSnapshot: (req, preview) =>
 						saveInterviewSnapshotFile(req, preview, { snapshotDir: config.snapshotDir, cwd }),
-					getOccludedRightCols: () => btwOccludedRightCols,
 				});
 				lastRecord = { request: demoReq, outcome };
 				if (outcome.action === "cancel") {
@@ -528,7 +509,6 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				`glimpse=${config.glimpse} float=${config.glimpseFloating} noDock=${config.glimpseNoDock} avail=${caps.glimpseAvailable} (${caps.glimpseReason})`,
 				`web=${config.web} port=${config.webPort}`,
 				`resumable=${lastCancelled ? `"${lastCancelled.request.title}"` : "none"}`,
-				`safeAreaRightCols=${btwOccludedRightCols}`,
 			].join(" | ");
 			ctx.ui.notify(summary, "info");
 		},

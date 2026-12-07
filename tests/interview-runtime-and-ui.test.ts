@@ -33,7 +33,6 @@ import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "../
 import { type InterviewOutcome, normalizeInterviewRequest } from "../extensions/interview/schema.ts";
 import { createInitialModel, reduceInterview } from "../extensions/interview/state.ts";
 import { InterviewTuiComponent } from "../extensions/interview/tui-surface.ts";
-import { BTW_VIEWPORT_EVENT } from "../extensions/shared/btw-protocol.ts";
 
 function loadDarkTheme(): Theme {
 	const raw = JSON.parse(
@@ -723,7 +722,7 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		assert.equal(comp.getModel().settled?.action, "cancel");
 	});
 
-	it("wires tool registration, BTW_VIEWPORT_EVENT, renderCall/renderResult, and loads cleanly via Pi 1.8.0 discoverAndLoadExtensions", async () => {
+	it("wires tool registration, renderCall/renderResult, and loads cleanly via Pi 1.8.0 discoverAndLoadExtensions", async () => {
 		const tools: Array<Record<string, unknown>> = [];
 		const commands: Array<{ name: string; opts: unknown }> = [];
 		const eventListeners = new Map<string, Array<(p: unknown) => void>>();
@@ -754,7 +753,6 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		assert.ok(typeof tools[0]!.promptSnippet === "string");
 		assert.ok(Array.isArray(tools[0]!.promptGuidelines));
 		assert.equal(commands.some((c) => c.name === "interview"), true);
-		assert.equal(eventListeners.has(BTW_VIEWPORT_EVENT), true);
 
 		// Verify renderCall and renderResult visual invariants
 		const demoReq = buildDemoInterviewRequest();
