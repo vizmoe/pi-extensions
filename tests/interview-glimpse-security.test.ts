@@ -60,10 +60,12 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 		// Exactly one closing </script> tag in the entire document (our own nonced script)
 		assert.equal(html.match(/<\/script>/gi)?.length, 1);
 
-		// 4. Embedded guest script parses cleanly as valid JS
+		// 4. Embedded guest script parses cleanly as valid JS and footer omits redundant Back/Save buttons
 		const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
 		assert.ok(scriptMatch?.[1]);
 		new vm.Script(scriptMatch[1], { filename: "glimpse-guest.js" });
+		assert.equal(htmlWithoutScript.includes('data-action="close_window"'), false);
+		assert.equal(htmlWithoutScript.includes('data-action="save_snapshot"'), false);
 
 		// 5. safeJsonForScript escapes angle brackets and Unicode line separators
 		const safe = safeJsonForScript({ s: "</script>&\u2028\u2029" });

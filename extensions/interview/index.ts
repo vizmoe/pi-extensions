@@ -1,5 +1,3 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { ICONS, iconGap, paintTone, renderSep } from "../shared/icons.ts";
@@ -9,11 +7,9 @@ import {
 	type InterviewConfig,
 	loadInterviewConfig,
 	probeInterviewCapabilities,
-	resolvePiAgentDir,
 	type WebMode,
 } from "./config.ts";
 import { InterviewQueue, runInterview } from "./controller.ts";
-import { buildStandaloneSnapshotHtml } from "./media.ts";
 import {
 	extractImageContentsFromOutcome,
 	formatAnswerSummary,
@@ -42,11 +38,6 @@ interface SavedCancelledInterview {
 	savedAtMs: number;
 }
 
-interface LastInterviewRecord {
-	request: InterviewRequest;
-	outcome: InterviewOutcome;
-}
-
 function truncateAscii(text: string, maxCols: number): string {
 	if (maxCols <= 0) return "";
 	if (visibleWidth(text) <= maxCols) return text;
@@ -68,31 +59,6 @@ function makeSimpleComponent(renderFn: (width: number) => string[]): Component {
 			);
 		},
 	};
-}
-
-export function saveInterviewSnapshotFile(
-	request: InterviewRequest,
-	outcome: InterviewOutcome,
-	options: { targetPath?: string; snapshotDir?: string; cwd?: string } = {},
-): string {
-	const html = buildStandaloneSnapshotHtml(request, outcome);
-	let outPath: string;
-	if (options.targetPath?.trim()) {
-		const raw = options.targetPath.trim();
-		outPath = isAbsolute(raw) ? raw : resolve(options.cwd ?? process.cwd(), raw);
-	} else {
-		const dir = options.snapshotDir ?? join(resolvePiAgentDir(), "interview-snapshots");
-		const slug =
-			request.title
-				.toLowerCase()
-				.replace(/[^a-z0-9]+/g, "-")
-				.replace(/^-|-$/g, "") || "interview";
-		const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-		outPath = join(dir, `${stamp}-${slug}.html`);
-	}
-	mkdirSync(dirname(outPath), { recursive: true });
-	writeFileSync(outPath, html, "utf8");
-	return outPath;
 }
 
 export function buildDemoInterviewRequest(): InterviewRequest {
@@ -192,7 +158,6 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 	let config: InterviewConfig = { ...DEFAULT_INTERVIEW_CONFIG };
 	const queue = new InterviewQueue();
 	let lastCancelled: SavedCancelledInterview | undefined;
-	let lastRecord: LastInterviewRecord | undefined;
 	const draftsByFingerprint = new Map<string, SavedCancelledInterview>();
 
 	const saveCancelledDraft = (
@@ -274,11 +239,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				initialDraft: matchingSaved?.snapshot,
 				onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "tool"),
 				onDraftCleared: (req) => clearSavedDraft(req),
-				onSaveSnapshot: (req, preview) =>
-					saveInterviewSnapshotFile(req, preview, { snapshotDir: config.snapshotDir, cwd }),
 			});
-
-			lastRecord = { request, outcome };
 
 			if (outcome.action === "cancel" && ctx.hasUI) {
 				ctx.ui.notify(
@@ -368,7 +329,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 
 	pi.registerCommand("interview", {
 		description:
-			"Inspect status, resume cancelled interview, export HTML snapshot, configure Glimpse/Web, or run demo (/interview [status|resume|snapshot [path]|glimpse <auto|on-demand|off>|float <on|off>|nodock <on|off>|web <on-demand|auto|always|off>|demo])",
+			"Inspect status, resume cancelled interview, configure Glimpse/Web, or run demo (/interview [status|resume|glimpse <auto|on-demand|off>|float <on|off>|nodock <on|off>|web <on-demand|auto|always|off>|demo])",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
 			const sub = (tokens[0] ?? "status").toLowerCase();
@@ -418,22 +379,6 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			if (sub === "snapshot") {
-				const rec = lastRecord;
-				if (!rec) {
-					ctx.ui.notify("No interview recorded in this session yet.", "info");
-					return;
-				}
-				const targetPath = tokens.slice(1).join(" ").trim() || undefined;
-				const saved = saveInterviewSnapshotFile(rec.request, rec.outcome, {
-					targetPath,
-					snapshotDir: config.snapshotDir,
-					cwd,
-				});
-				ctx.ui.notify(`Saved offline HTML snapshot -> ${saved}`, "info");
-				return;
-			}
-
 			if (sub === "resume") {
 				const saved = lastCancelled;
 				if (!saved) {
@@ -447,10 +392,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 					initialDraft: saved.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, saved.origin),
 					onDraftCleared: (req) => clearSavedDraft(req),
-					onSaveSnapshot: (req, preview) =>
-						saveInterviewSnapshotFile(req, preview, { snapshotDir: config.snapshotDir, cwd }),
 				});
-				lastRecord = { request: saved.request, outcome };
 				const formatted = formatInterviewResultForModel(saved.request, outcome);
 				if (outcome.action === "accept" && saved.origin === "tool") {
 					const images = extractImageContentsFromOutcome(outcome);
@@ -482,10 +424,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 					initialDraft: matchingSaved?.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "demo"),
 					onDraftCleared: (req) => clearSavedDraft(req),
-					onSaveSnapshot: (req, preview) =>
-						saveInterviewSnapshotFile(req, preview, { snapshotDir: config.snapshotDir, cwd }),
 				});
-				lastRecord = { request: demoReq, outcome };
 				if (outcome.action === "cancel") {
 					ctx.ui.notify(
 						`${formatInterviewResultForModel(demoReq, outcome)} Run /interview resume to recover.`,

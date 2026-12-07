@@ -7,8 +7,6 @@ import {
 	type GlimpseGuestMessage,
 	parseGlimpseGuestMessage,
 } from "./glimpse-html.ts";
-import { buildStandaloneSnapshotHtml } from "./media.ts";
-import { buildAnswersFromDrafts, type InterviewOutcome } from "./schema.ts";
 import type { InterviewModel } from "./state.ts";
 
 export interface WebSurfaceCallbacks {
@@ -96,7 +94,7 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> 
  * - Binds strictly to `127.0.0.1`
  * - Rejects non-loopback `Host` headers (`403`) to prevent DNS rebinding
  * - Requires per-session cryptographic token (`401` on missing/invalid token)
- * - Serves the exact same CSP-hardened HTML projection as Glimpse + `/snapshot` offline HTML export
+ * - Serves the exact same CSP-hardened HTML projection as Glimpse
  */
 export class LoopbackWebSurface {
 	private server: Server | undefined;
@@ -297,26 +295,6 @@ export class LoopbackWebSurface {
 				});
 				res.end(JSON.stringify({ ok: false, error: msg }));
 			}
-			return;
-		}
-
-		if (req.method === "GET" && parsedUrl.pathname === "/snapshot") {
-			const model = this.currentModel;
-			const previewOutcome: InterviewOutcome = {
-				action: "accept",
-				surface: "web",
-				answers: buildAnswersFromDrafts(model.request, model.drafts),
-				...(model.globalNote.trim() ? { globalNote: model.globalNote.trim() } : {}),
-				elapsedMs: 0,
-			};
-			const html = buildStandaloneSnapshotHtml(model.request, previewOutcome);
-			const safeSlug = model.request.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "interview";
-			res.writeHead(200, {
-				"Content-Type": "text/html; charset=utf-8",
-				"Content-Disposition": `attachment; filename="${safeSlug}-snapshot.html"`,
-				"Cache-Control": "no-store",
-			});
-			res.end(html);
 			return;
 		}
 

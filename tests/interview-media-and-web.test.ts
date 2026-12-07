@@ -24,9 +24,8 @@ import {
 import { runInterview } from "../extensions/interview/controller.ts";
 import { parseGlimpseGuestMessage } from "../extensions/interview/glimpse-html.ts";
 import { GlimpseSurface } from "../extensions/interview/glimpse-surface.ts";
-import interviewExtension, { saveInterviewSnapshotFile } from "../extensions/interview/index.ts";
+import interviewExtension from "../extensions/interview/index.ts";
 import {
-	buildStandaloneSnapshotHtml,
 	renderMediaBlockToTuiLines,
 	resolveLocalImageToDataUri,
 	resolveRequestMedia,
@@ -239,11 +238,6 @@ describe("Glimpse floating/noDock window defaults, rich media resolution, and mu
 				assert.ok(visibleWidth(l) <= 100);
 				assert.equal(/\x1b\[(?:1|0?;\s*1|1;\d+)m/.test(l), false);
 			}
-
-			// Standalone HTML snapshot contains table, resolved PNG, and sandbox="" iframe
-			const snapHtml = buildStandaloneSnapshotHtml(resolved, undefined);
-			assert.ok(snapHtml.includes("data:image/png;base64,"));
-			assert.ok(snapHtml.includes('<iframe sandbox=""'));
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -298,22 +292,11 @@ describe("Glimpse floating/noDock window defaults, rich media resolution, and mu
 		assert.equal(images[0]!.type, "image");
 		assert.equal(images[0]!.mimeType, "image/png");
 		assert.equal(images[0]!.data, TINY_PNG_BASE64);
-
-		// Verify snapshot file export writes valid offline HTML
-		const dir = mkdtempSync(join(tmpdir(), "pi-interview-snap-"));
-		try {
-			const outPath = saveInterviewSnapshotFile(req, outcome, { snapshotDir: dir });
-			const saved = readFileSync(outPath, "utf8");
-			assert.ok(saved.includes("Attachment Check"));
-			assert.ok(saved.includes(TINY_PNG_BASE64));
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
 	});
 });
 
 describe("Pure-Node loopback HTTP/SSE Web surface and remote SSH tunnel support", () => {
-	it("enforces loopback Host header (403) and bearer token (401), streams SSE, serves /snapshot, and settles runInterview", async () => {
+	it("enforces loopback Host header (403) and bearer token (401), streams SSE, and settles runInterview", async () => {
 		const req = normalizeInterviewRequest({
 			title: "Remote Web Test",
 			questions: [
@@ -409,16 +392,7 @@ describe("Pure-Node loopback HTTP/SSE Web surface and remote SSH tunnel support"
 		assert.ok(String(okHtml.headers["content-security-policy"] ?? "").includes("connect-src 'self'"));
 		assert.ok(okHtml.body.includes("Remote Web Test"));
 
-		// 4. Valid GET /snapshot returns downloadable offline HTML
-		const snapRes = await rawHttpRequest({
-			port: webInfo.port,
-			path: `/snapshot?token=${webInfo.token}`,
-			headers: { Host: `127.0.0.1:${webInfo.port}` },
-		});
-		assert.equal(snapRes.status, 200);
-		assert.match(String(snapRes.headers["content-disposition"] ?? ""), /attachment; filename=/);
-
-		// 5. POST /api/message submit settles runInterview atomically and closes TUI + HTTP server
+		// 4. POST /api/message submit settles runInterview atomically and closes TUI + HTTP server
 		const submitRes = await rawHttpRequest({
 			port: webInfo.port,
 			path: `/api/message?token=${webInfo.token}`,
