@@ -158,4 +158,106 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 			reason: "Not needed",
 		});
 	});
+
+	it("routes Cmd+W and Cmd+Q to close_window in Glimpse transport but leaves them native in Web transport", () => {
+		const req = normalizeInterviewRequest({
+			title: "Shortcut Check",
+			questions: [{ id: "q1", type: "confirm", question: "Continue?" }],
+		});
+		const model = createInitialModel(req, { glimpseAvailable: true, webAvailable: true });
+
+		const runGuestWithKey = (
+			transport: "glimpse" | "web",
+			evInit: { key: string; code?: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean },
+		) => {
+			const { html } = buildGlimpseHtml(model, { transport, webToken: "tok" });
+			const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+			assert.ok(scriptMatch?.[1]);
+
+			const sent: unknown[] = [];
+			const listeners = new Map<string, Array<(ev: unknown) => void>>();
+			const makeNode = () => ({
+				className: "",
+				textContent: "",
+				hidden: false,
+				dataset: {},
+				style: {},
+				classList: { toggle() {}, add() {}, remove() {} },
+				setAttribute() {},
+				appendChild() {},
+				focus() {},
+				querySelector() {
+					return null;
+				},
+			});
+			const nodes = new Map<string, ReturnType<typeof makeNode>>([
+				["hdr-title", makeNode()],
+				["hdr-desc", makeNode()],
+				["questions-root", makeNode()],
+				["app", makeNode()],
+			]);
+
+			const sandbox = {
+				window: {
+					glimpse: {
+						send(msg: unknown) {
+							sent.push(msg);
+						},
+					},
+				},
+				document: {
+					activeElement: null,
+					getElementById(id: string) {
+						return nodes.get(id) ?? null;
+					},
+					createElement() {
+						return makeNode();
+					},
+					createElementNS() {
+						return makeNode();
+					},
+					createTextNode() {
+						return makeNode();
+					},
+					addEventListener(type: string, fn: (ev: unknown) => void) {
+						const list = listeners.get(type) ?? [];
+						list.push(fn);
+						listeners.set(type, list);
+					},
+				},
+				fetch: () => Promise.resolve({ ok: true }),
+				encodeURIComponent,
+			};
+			vm.runInNewContext(scriptMatch[1], sandbox, { filename: `guest-${transport}.js` });
+
+			let prevented = false;
+			const keydownHandlers = listeners.get("keydown") ?? [];
+			for (const h of keydownHandlers) {
+				h({
+					key: evInit.key,
+					code: evInit.code ?? "",
+					metaKey: Boolean(evInit.metaKey),
+					ctrlKey: Boolean(evInit.ctrlKey),
+					altKey: Boolean(evInit.altKey),
+					shiftKey: Boolean(evInit.shiftKey),
+					preventDefault() {
+						prevented = true;
+					},
+				});
+			}
+			return { sent, prevented };
+		};
+
+		const wGlimpse = runGuestWithKey("glimpse", { key: "w", code: "KeyW", metaKey: true });
+		assert.equal(wGlimpse.prevented, true);
+		assert.ok(wGlimpse.sent.some((m) => (m as { type?: string }).type === "close_window"));
+
+		const qGlimpseIme = runGuestWithKey("glimpse", { key: "Process", code: "KeyQ", metaKey: true });
+		assert.equal(qGlimpseIme.prevented, true);
+		assert.ok(qGlimpseIme.sent.some((m) => (m as { type?: string }).type === "close_window"));
+
+		const wWeb = runGuestWithKey("web", { key: "w", code: "KeyW", metaKey: true });
+		assert.equal(wWeb.prevented, false);
+		assert.equal(wWeb.sent.some((m) => (m as { type?: string }).type === "close_window"), false);
+	});
 });

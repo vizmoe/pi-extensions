@@ -61,6 +61,32 @@ function makeSimpleComponent(renderFn: (width: number) => string[]): Component {
 	};
 }
 
+export const INTERVIEW_TOOL_PROMPT_SNIPPET =
+	"Ask the user a structured interactive questionnaire (single, multi, confirm, text, info + rich media) instead of listing questions in plain text.";
+
+export const INTERVIEW_TOOL_PROMPT_GUIDELINES: readonly string[] = [
+	"Whenever you need to ask the user clarifying questions, present architectural trade-offs, or get a decision among concrete options, call `interview` instead of writing numbered question/option lists in plain prose.",
+	"Investigate the workspace first (read/grep/ls/bash); invoke `interview` only when the answer cannot be verified locally and materially changes the path (divergent preferences, missing external requirements, irreversible or high-rework choices, or explicit user request). Never use `interview` for routine tool-permission theater or low-cost reversible defaults—pick the best-supported default and state your assumption.",
+	"Batch orthogonal decisions into one `interview` call (prefer 1-3 questions, max 4 unless a deep discovery interview is requested). Order the leading option first and pass its `value` in `recommended` (never append '(Recommended)' to `label`, and never add a manual 'Other' option—the UI provides custom text, notes, and image attachments automatically). Attach concise `media` (`table`, `diff`, `mermaid`, `chart`) instead of dumping tables or patches into plain `context`.",
+	"Honor every field returned by `interview`: on `accept`, apply selected values, `customText`, per-question `note`, `globalNote`, and any returned image attachments; on `cancel` (or non-interactive `decline`), stop and let the user steer—do not guess silently or immediately re-open the same questionnaire.",
+];
+
+export const INTERVIEW_TOOL_DESCRIPTION = [
+	"Pause and present a batched structured questionnaire (1-4 orthogonal questions) to clarify ambiguous requirements, decide between divergent approaches, or confirm high-impact changes.",
+	"Authoring rules:",
+	"- Pick the matching question type: `single` (2-4 mutually exclusive choices), `multi` (independent checkboxes), `confirm` (binary Yes/No—prefer over 2-option `single`), `text` (only for genuinely open-ended input), `info` (optional read-only context/media panel).",
+	"- Keep each entry to one focused question ending with `?` (avoid compound 'A and also B?' questions) and a short abbreviated tab `label` (<= 16 chars, e.g. 'Auth', 'Cache', 'Scope').",
+	"- For `single`/`multi`, write short labels (1-5 words) and one concise `description` sentence per option explaining concrete trade-offs or impact (no time estimates). Put the recommended option first and pass its `value` in `recommended` (do not write '(Recommended)' inside `label`). Never add an 'Other'/'Custom' choice—the UI provides custom input, notes, and image attachments automatically.",
+	"- Ground non-trivial trade-offs with structured `media` blocks (`table`, `diff`, `mermaid`, `chart`, `code`, `markdown`, `image`) instead of long prose in `context`.",
+	'Example: {"title":"Cache Strategy","questions":[{"id":"store","type":"single","label":"Store","question":"Which cache backend should the API client use?","media":[{"kind":"table","title":"Trade-offs","headers":["Option","P95","Persistence"],"rows":[["LRU","1ms","Process"],["Disk","8ms","Restarts"]]}],"options":[{"label":"In-memory LRU","value":"lru","description":"Fastest with zero disk I/O; clears on restart."},{"label":"Disk JSON","value":"disk","description":"Survives restarts; adds disk read/write latency."}],"recommended":["lru"]},{"id":"migrate","type":"confirm","label":"Migrate","question":"Update existing callers to use the cache wrapper now?","confirmLabel":"Update now","cancelLabel":"Wrap only","defaultConfirm":true}]}',
+].join("\n");
+
+export function shouldHideInterviewTool(config: InterviewConfig, hasUI: boolean): boolean {
+	if (!config.enabled) return true;
+	const hasPreseeded = Boolean(config.preseededAnswers && Object.keys(config.preseededAnswers).length > 0);
+	return !hasUI && config.noninteractivePolicy === "unavailable" && !hasPreseeded;
+}
+
 export function buildDemoInterviewRequest(): InterviewRequest {
 	return normalizeInterviewRequest({
 		title: "Pi Interview Demo",
@@ -190,18 +216,20 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 		config = loadInterviewConfig(cwd, ctx.isProjectTrusted());
 	});
 
+	pi.on("before_agent_start", (event, ctx) => {
+		if (shouldHideInterviewTool(config, ctx.hasUI)) {
+			event.systemPromptOptions.selectedTools = event.systemPromptOptions.selectedTools.filter(
+				(name) => name !== "interview",
+			);
+		}
+	});
+
 	pi.registerTool<typeof INTERVIEW_PARAMS_SCHEMA, InterviewToolDetails>({
 		name: "interview",
 		label: "Interview",
-		description:
-			"Ask the user a structured questionnaire (single-select, multi-select, text, confirm, info panels, rich media blocks like diff/table/chart/mermaid/image/markdown/html, custom answers, notes, and image attachments) in a Terminal-first TUI with optional Glimpse floating native WebView and loopback Web UI. Returns a Three-Action outcome: accept (with validated answers + attached ImageContent), decline, or cancel.",
-		promptSnippet:
-			"interview — Ask the user a batched structured questionnaire (single, multi, text, confirm, info, rich media, custom answers) when requirements are genuinely ambiguous.",
-		promptGuidelines: [
-			"Use `interview` only for material ambiguity, divergent architectural trade-offs, or irreversible choices — never ask what you can verify by reading project files.",
-			"Batch related questions into a single `interview` call (typically 1-4 questions) with concise labels, concrete trade-off descriptions, optional `media` blocks (diff/table/mermaid/chart/image), and a recommended choice when one clearly leads.",
-			"Always respect the three-action response: on `accept`, honor selected options, `customText`, notes, `globalNote`, and any attached images; on `decline`, do not guess silently; on `cancel`, stop and let the user steer.",
-		],
+		description: INTERVIEW_TOOL_DESCRIPTION,
+		promptSnippet: INTERVIEW_TOOL_PROMPT_SNIPPET,
+		promptGuidelines: [...INTERVIEW_TOOL_PROMPT_GUIDELINES],
 		executionMode: "sequential",
 		parameters: INTERVIEW_PARAMS_SCHEMA,
 		outputSchema: INTERVIEW_OUTPUT_SCHEMA,

@@ -58,78 +58,99 @@ export const InterviewChartSeriesInputSchema = Type.Object({
 
 export const InterviewMediaInputSchema = Type.Object({
 	kind: InterviewMediaKindSchema,
-	title: Type.Optional(Type.String({ description: "Optional heading for this media block" })),
-	content: Type.Optional(Type.String({ description: "Text payload for markdown, code, diff, mermaid, or html" })),
-	language: Type.Optional(Type.String({ description: "Language hint for code blocks" })),
-	headers: Type.Optional(Type.Array(Type.String(), { description: "Column headers for table blocks" })),
-	rows: Type.Optional(Type.Array(Type.Array(Type.String()), { description: "Row cells for table blocks" })),
-	src: Type.Optional(Type.String({ description: "Local image file path or data:image/... URI for image blocks" })),
-	alt: Type.Optional(Type.String({ description: "Alt text / TUI label for image blocks" })),
-	caption: Type.Optional(Type.String({ description: "Caption shown beneath media block" })),
-	chartType: Type.Optional(Type.Union([Type.Literal("bar"), Type.Literal("line")])),
-	labels: Type.Optional(Type.Array(Type.String(), { description: "Category/axis labels for chart blocks" })),
-	series: Type.Optional(Type.Array(InterviewChartSeriesInputSchema, { description: "Data series for chart blocks" })),
-	unit: Type.Optional(Type.String({ description: "Optional unit suffix for chart values, e.g. 'ms' or '%'" })),
+	title: Type.Optional(Type.String({ description: "Short heading for this media block (e.g. 'Trade-offs', 'Proposed patch')" })),
+	content: Type.Optional(
+		Type.String({ description: "Required for kind='markdown'|'code'|'diff'|'mermaid'|'html' (omit for table/image/chart)" }),
+	),
+	language: Type.Optional(Type.String({ description: "Optional syntax language hint for kind='code' (e.g. 'ts', 'sql')" })),
+	headers: Type.Optional(Type.Array(Type.String(), { description: "Required column headers for kind='table'" })),
+	rows: Type.Optional(Type.Array(Type.Array(Type.String()), { description: "Required row cells matching headers for kind='table'" })),
+	src: Type.Optional(Type.String({ description: "Required local image file path or data:image/... URI for kind='image' (no http URLs)" })),
+	alt: Type.Optional(Type.String({ description: "Alt text / TUI label for kind='image'" })),
+	caption: Type.Optional(Type.String({ description: "Optional one-line caption shown beneath the media block" })),
+	chartType: Type.Optional(
+		Type.Union([Type.Literal("bar"), Type.Literal("line")], { description: "Chart style for kind='chart' (default: 'bar')" }),
+	),
+	labels: Type.Optional(Type.Array(Type.String(), { description: "Required category/axis labels for kind='chart'" })),
+	series: Type.Optional(
+		Type.Array(InterviewChartSeriesInputSchema, { description: "Required numeric data series matching labels for kind='chart'" }),
+	),
+	unit: Type.Optional(Type.String({ description: "Optional unit suffix for kind='chart' values (e.g. 'ms', '%', 'KB')" })),
 });
 
 export const InterviewOptionInputSchema = Type.Object({
-	label: Type.String({ minLength: 1, description: "Short human-readable option label" }),
-	value: Type.Optional(Type.String({ description: "Stable machine value returned on selection (defaults to label)" })),
-	description: Type.Optional(Type.String({ description: "One-line trade-off or consequence explanation" })),
-	preview: Type.Optional(Type.String({ description: "Optional code/ASCII/config preview shown alongside the option" })),
+	label: Type.String({
+		minLength: 1,
+		description: "Short display label (1-5 words). Do NOT append '(Recommended)' here; use the question's `recommended` field instead.",
+	}),
+	value: Type.Optional(Type.String({ description: "Stable machine value returned on selection (snake_case; defaults to label)" })),
+	description: Type.Optional(
+		Type.String({ description: "One concise sentence explaining the concrete trade-off or consequence if selected (no time estimates)" }),
+	),
+	preview: Type.Optional(Type.String({ description: "Optional short code/config snippet shown when this option is focused" })),
 });
 
 export const InterviewQuestionInputSchema = Type.Object({
-	id: Type.String({ minLength: 1, description: "Stable snake_case identifier for this question" }),
+	id: Type.String({ minLength: 1, description: "Stable snake_case identifier for mapping answers (e.g. 'cache_backend')" }),
 	type: InterviewQuestionTypeSchema,
-	label: Type.Optional(Type.String({ description: "Short tab label (<= 24 chars), e.g. 'Auth' or 'Cache'" })),
-	question: Type.String({ minLength: 1, description: "The clear question prompt (or info panel heading)" }),
-	context: Type.Optional(Type.String({ description: "Optional concise context or constraint behind this question" })),
+	label: Type.Optional(
+		Type.String({
+			description: "Very short tab chip label (<= 16 chars; abbreviate e.g. 'Auth', 'Cache', 'DB', 'Scope')",
+		}),
+	),
+	question: Type.String({
+		minLength: 1,
+		description: "Single clear, specific question ending with '?' (avoid compound 'A and also B?' questions); or heading for type='info'",
+	}),
+	context: Type.Optional(
+		Type.String({ description: "Optional 1-2 line constraint or rationale (prefer `media` for tables, diffs, diagrams, or charts)" }),
+	),
 	media: Type.Optional(
 		Type.Array(InterviewMediaInputSchema, {
 			maxItems: MAX_MEDIA_BLOCKS_PER_QUESTION,
-			description: "Optional rich media blocks (markdown, code, diff, table, image, mermaid, chart, html)",
+			description: "Optional structured evidence shown inline ('table' for comparisons, 'diff' for patches, 'mermaid' for flows, 'chart' for metrics)",
 		}),
 	),
 	options: Type.Optional(
 		Type.Array(InterviewOptionInputSchema, {
-			description: "Choices for 'single' or 'multi' questions (typically 2-5 authored options)",
+			description:
+				"2-4 mutually exclusive choices for type='single' or 'multi'. Put the recommended option first. NEVER add an 'Other'/'Custom' option—the UI provides free-text 'Other' automatically when allowCustom is true.",
 		}),
 	),
 	recommended: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "Recommended option value(s) or label(s) highlighted with a badge",
+			description: "Option value(s) highlighted with a '(Recommended)' badge (put the recommended choice first in `options`)",
 		}),
 	),
 	allowCustom: Type.Optional(
 		Type.Boolean({
-			description: "Allow mixed-initiative custom free-text ('Other') answer (default: true)",
+			description: "Allow mixed-initiative custom free-text ('Other') row (default: true)",
 		}),
 	),
 	allowAttachments: Type.Optional(
 		Type.Boolean({
-			description: "Allow attaching/pasting screenshots or images on this question in Glimpse/Web (default: true except info)",
+			description: "Allow attaching/pasting screenshots or images on this question (default: true except type='info')",
 		}),
 	),
-	customPlaceholder: Type.Optional(Type.String({ description: "Placeholder for custom free-text input" })),
+	customPlaceholder: Type.Optional(Type.String({ description: "Placeholder for custom 'Other' free-text input" })),
 	required: Type.Optional(Type.Boolean({ description: "Whether an answer is required before submit (default: true)" })),
-	minSelections: Type.Optional(Type.Number({ minimum: 0, description: "Minimum checked selections for 'multi'" })),
-	maxSelections: Type.Optional(Type.Number({ minimum: 1, description: "Maximum checked selections for 'multi'" })),
-	placeholder: Type.Optional(Type.String({ description: "Placeholder for 'text' questions" })),
-	defaultValue: Type.Optional(Type.String({ description: "Default string value for 'text' questions" })),
-	multiline: Type.Optional(Type.Boolean({ description: "Allow Shift+Enter/Alt+Enter multiline input for 'text'" })),
-	confirmLabel: Type.Optional(Type.String({ description: "Positive choice label for 'confirm' (default: 'Yes')" })),
-	cancelLabel: Type.Optional(Type.String({ description: "Negative choice label for 'confirm' (default: 'No')" })),
-	defaultConfirm: Type.Optional(Type.Boolean({ description: "Highlighted default boolean for 'confirm'" })),
+	minSelections: Type.Optional(Type.Number({ minimum: 0, description: "Minimum checked selections for type='multi'" })),
+	maxSelections: Type.Optional(Type.Number({ minimum: 1, description: "Maximum checked selections for type='multi'" })),
+	placeholder: Type.Optional(Type.String({ description: "Placeholder hint for type='text'" })),
+	defaultValue: Type.Optional(Type.String({ description: "Default string value for type='text'" })),
+	multiline: Type.Optional(Type.Boolean({ description: "Allow Shift+Enter/Alt+Enter multiline input for type='text'" })),
+	confirmLabel: Type.Optional(Type.String({ description: "Positive action label for type='confirm' (default: 'Yes')" })),
+	cancelLabel: Type.Optional(Type.String({ description: "Negative action label for type='confirm' (default: 'No')" })),
+	defaultConfirm: Type.Optional(Type.Boolean({ description: "Highlighted default boolean for type='confirm'" })),
 });
 
 export const INTERVIEW_PARAMS_SCHEMA = Type.Object({
-	title: Type.Optional(Type.String({ description: "Short title for the questionnaire" })),
-	description: Type.Optional(Type.String({ description: "Optional brief overview of why input is needed" })),
+	title: Type.Optional(Type.String({ description: "Concise title for the questionnaire (e.g. 'Cache Strategy')" })),
+	description: Type.Optional(Type.String({ description: "Optional one-sentence overview of why these decisions are needed" })),
 	questions: Type.Array(InterviewQuestionInputSchema, {
 		minItems: 1,
 		maxItems: MAX_INTERVIEW_QUESTIONS,
-		description: "Ordered list of structured questions (and optional info panels) to ask in one batched dialog",
+		description: "1-4 ordered, orthogonal questions to ask in one batched dialog (prefer 1-3; only exceed 4 for an explicit deep discovery interview)",
 	}),
 	allowGlobalNote: Type.Optional(
 		Type.Boolean({ description: "Allow attaching an overall note on the review/submit step (default: true)" }),
@@ -440,14 +461,14 @@ function cleanString(value: unknown, maxLen = MAX_TEXT_LENGTH): string | undefin
 	return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
-function normalizeQuestionType(raw: unknown, hasOptions: boolean): InterviewQuestionType {
+function normalizeQuestionType(raw: unknown, hasOptions: boolean, multiSelect = false): InterviewQuestionType {
 	if (typeof raw === "string") {
 		const lower = raw.trim().toLowerCase();
-		if (lower === "single" || lower === "single_select" || lower === "radio" || lower === "select") {
-			return "single";
-		}
 		if (lower === "multi" || lower === "multi_select" || lower === "multiselect" || lower === "checkbox") {
 			return "multi";
+		}
+		if (lower === "single" || lower === "single_select" || lower === "radio" || lower === "select" || lower === "choice") {
+			return multiSelect ? "multi" : "single";
 		}
 		if (lower === "confirm" || lower === "boolean" || lower === "yes_no" || lower === "yesno") {
 			return "confirm";
@@ -459,7 +480,8 @@ function normalizeQuestionType(raw: unknown, hasOptions: boolean): InterviewQues
 			return "text";
 		}
 	}
-	return hasOptions ? "single" : "text";
+	if (hasOptions) return multiSelect ? "multi" : "single";
+	return "text";
 }
 
 function normalizeMediaInput(raw: unknown): Static<typeof InterviewMediaInputSchema>[] | undefined {
@@ -665,27 +687,48 @@ function materializeMediaBlocks(
 	return blocks.length > 0 ? blocks : undefined;
 }
 
-function normalizeOptionsInput(raw: unknown): Static<typeof InterviewOptionInputSchema>[] | undefined {
-	if (!Array.isArray(raw)) return undefined;
+const TRAILING_RECOMMENDED_RE = /\s*[\(\[（【]\s*(?:recommended|推荐)\s*[\)\]）】]\s*$/i;
+const SYNTHETIC_OTHER_LABEL_RE =
+	/^(?:other|custom|none of the above|其他|自定义)(?:\s*[\(\[（:：-].*)?$/i;
+
+function stripRecommendedSuffix(raw: string): { label: string; hadSuffix: boolean } {
+	const stripped = raw.replace(TRAILING_RECOMMENDED_RE, "").trim();
+	if (stripped && stripped.length < raw.trim().length) {
+		return { label: stripped, hadSuffix: true };
+	}
+	return { label: raw.trim(), hadSuffix: false };
+}
+
+function normalizeOptionsInput(
+	raw: unknown,
+	allowCustom: boolean,
+): { options: Static<typeof InterviewOptionInputSchema>[] | undefined; inferredRecommended: string[] } {
+	if (!Array.isArray(raw)) return { options: undefined, inferredRecommended: [] };
 	const out: Static<typeof InterviewOptionInputSchema>[] = [];
+	const inferredRecommended: string[] = [];
 	const seenValues = new Set<string>();
 	for (const item of raw) {
 		if (out.length >= MAX_QUESTION_OPTIONS) break;
 		if (typeof item === "string") {
-			const label = cleanString(item, 400);
-			if (!label) continue;
+			const rawLabel = cleanString(item, 400);
+			if (!rawLabel) continue;
+			const { label, hadSuffix } = stripRecommendedSuffix(rawLabel);
 			const value = seenValues.has(label) ? `${label}_${out.length + 1}` : label;
 			seenValues.add(value);
+			if (hadSuffix) inferredRecommended.push(value);
 			out.push({ label, value });
 			continue;
 		}
 		const rec = asRecord(item);
 		if (!rec) continue;
-		const label = cleanString(rec.label ?? rec.title ?? rec.value, 400);
-		if (!label) continue;
-		const baseValue = cleanString(rec.value, 400) ?? label;
+		const rawLabel = cleanString(rec.label ?? rec.title ?? rec.value, 400);
+		if (!rawLabel) continue;
+		const { label, hadSuffix } = stripRecommendedSuffix(rawLabel);
+		const explicitValue = cleanString(rec.value, 400);
+		const baseValue = explicitValue ? stripRecommendedSuffix(explicitValue).label : label;
 		const value = seenValues.has(baseValue) ? `${baseValue}_${out.length + 1}` : baseValue;
 		seenValues.add(value);
+		if (hadSuffix) inferredRecommended.push(value);
 		const description = cleanString(rec.description, 1_000);
 		const preview = cleanString(rec.preview, 4_000);
 		out.push({
@@ -695,7 +738,20 @@ function normalizeOptionsInput(raw: unknown): Static<typeof InterviewOptionInput
 			...(preview ? { preview } : {}),
 		});
 	}
-	return out.length > 0 ? out : undefined;
+
+	// Deduplicate synthetic "Other"/"Custom" options when UI already renders an automatic Other row.
+	let filtered = out;
+	if (allowCustom && out.length >= 3) {
+		const nonOther = out.filter((opt) => !(!opt.preview && SYNTHETIC_OTHER_LABEL_RE.test(opt.label)));
+		if (nonOther.length >= 2) {
+			filtered = nonOther;
+		}
+	}
+
+	return {
+		options: filtered.length > 0 ? filtered : undefined,
+		inferredRecommended,
+	};
 }
 
 function normalizeRecommendedInput(raw: unknown): string[] | undefined {
@@ -727,8 +783,10 @@ export function prepareInterviewArguments(raw: unknown): InterviewToolParams {
 		const qRec = asRecord(rawQuestions[i]);
 		if (!qRec) continue;
 
-		const options = normalizeOptionsInput(qRec.options);
-		const type = normalizeQuestionType(qRec.type, Boolean(options && options.length > 0));
+		const allowCustomEffective = typeof qRec.allowCustom === "boolean" ? qRec.allowCustom : true;
+		const { options, inferredRecommended } = normalizeOptionsInput(qRec.options, allowCustomEffective);
+		const multiSelect = qRec.multiSelect === true || qRec.multi_select === true;
+		const type = normalizeQuestionType(qRec.type, Boolean(options && options.length > 0), multiSelect);
 		const questionText = cleanString(qRec.question ?? qRec.prompt ?? qRec.title, 2_000) ?? `Question ${i + 1}`;
 		const rawId = cleanString(qRec.id, 64) ?? `q${i + 1}`;
 		let id = rawId.replace(/[^A-Za-z0-9_-]/g, "_") || `q${i + 1}`;
@@ -740,7 +798,14 @@ export function prepareInterviewArguments(raw: unknown): InterviewToolParams {
 		const label = cleanString(qRec.label ?? qRec.header, MAX_SHORT_LABEL_LENGTH);
 		const context = cleanString(qRec.context, 2_000);
 		const media = normalizeMediaInput(qRec.media);
-		const recommended = normalizeRecommendedInput(qRec.recommended);
+		const explicitRecommended = normalizeRecommendedInput(qRec.recommended) ?? [];
+		const mergedRecommended = [
+			...new Set([
+				...explicitRecommended.map((r) => stripRecommendedSuffix(r).label),
+				...inferredRecommended,
+			]),
+		];
+		const recommended = mergedRecommended.length > 0 ? mergedRecommended : undefined;
 		const customPlaceholder = cleanString(qRec.customPlaceholder ?? qRec.otherPlaceholder, 200);
 		const placeholder = cleanString(qRec.placeholder, 200);
 		const confirmLabel = cleanString(qRec.confirmLabel ?? qRec.yesLabel, 64);

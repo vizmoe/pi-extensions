@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	INTERVIEW_TOOL_DESCRIPTION,
+	INTERVIEW_TOOL_PROMPT_GUIDELINES,
+	INTERVIEW_TOOL_PROMPT_SNIPPET,
+} from "../extensions/interview/index.ts";
+import {
 	buildAnswersFromDrafts,
 	formatInterviewResultForModel,
 	type InterviewOutcome,
@@ -70,6 +75,77 @@ describe("pi-interview schema normalization, validation, and three-action format
 		if (req.questions[1]!.type === "multi") {
 			assert.deepEqual(req.questions[1]!.recommended, ["http"]);
 		}
+	});
+
+	it("deduplicates (Recommended) suffixes, synthetic Other options, and multiSelect aliases; validates embedded Tool Use Example", () => {
+		const prepared = prepareInterviewArguments({
+			title: "Auth Design",
+			questions: [
+				{
+					id: "auth",
+					type: "choice",
+					question: "Which auth mechanism?",
+					options: [
+						{ label: "OAuth 2.0 (Recommended)", value: "oauth" },
+						{ label: "API Key", value: "api_key" },
+						{ label: "Other (please specify)", value: "other" },
+					],
+				},
+				{
+					id: "scopes",
+					type: "choice",
+					multiSelect: true,
+					question: "Which scopes?",
+					options: ["Read（推荐）", "Write", "其他"],
+				},
+				{
+					id: "strict_no_custom",
+					type: "single",
+					allowCustom: false,
+					question: "Keep explicit Other when allowCustom is false",
+					options: [
+						{ label: "A", value: "a" },
+						{ label: "B", value: "b" },
+						{ label: "Other", value: "other" },
+					],
+				},
+			],
+		});
+
+		assert.equal(prepared.questions[0]!.type, "single");
+		assert.deepEqual(
+			prepared.questions[0]!.options?.map((o) => o.label),
+			["OAuth 2.0", "API Key"],
+		);
+		assert.deepEqual(prepared.questions[0]!.recommended, ["oauth"]);
+
+		assert.equal(prepared.questions[1]!.type, "multi");
+		assert.deepEqual(
+			prepared.questions[1]!.options?.map((o) => o.label),
+			["Read", "Write"],
+		);
+		assert.deepEqual(prepared.questions[1]!.recommended, ["Read"]);
+
+		// When allowCustom is explicitly false, authored "Other" is preserved
+		assert.equal(prepared.questions[2]!.options?.length, 3);
+
+		// Embedded Tool Use Example in INTERVIEW_TOOL_DESCRIPTION must parse & normalize cleanly
+		const exMatch = INTERVIEW_TOOL_DESCRIPTION.match(/Example:\s*(\{[\s\S]+\})$/);
+		assert.ok(exMatch?.[1], "Expected canonical JSON Example at end of INTERVIEW_TOOL_DESCRIPTION");
+		const parsedExample = JSON.parse(exMatch[1]) as unknown;
+		const normalizedExample = normalizeInterviewRequest(prepareInterviewArguments(parsedExample));
+		assert.equal(normalizedExample.questions.length, 2);
+		assert.equal(normalizedExample.questions[0]!.type, "single");
+		assert.equal(normalizedExample.questions[0]!.media?.[0]?.kind, "table");
+		assert.equal(normalizedExample.questions[1]!.type, "confirm");
+
+		// Prompt hygiene invariants: no double prefix, no host-plumbing noise in tool description, positive routing present
+		assert.equal(INTERVIEW_TOOL_PROMPT_SNIPPET.toLowerCase().startsWith("interview"), false);
+		assert.equal(/\b(glimpse|webview|loopback)\b/i.test(INTERVIEW_TOOL_DESCRIPTION), false);
+		assert.ok(
+			INTERVIEW_TOOL_PROMPT_GUIDELINES.some((g) => /instead of writing numbered/i.test(g)),
+			"Expected Positive Tool Routing guideline diverting plain-text option lists to interview",
+		);
 	});
 
 	it("validates required fields, multi min/max bounds, and formats accept/decline/cancel with structuredContent", () => {

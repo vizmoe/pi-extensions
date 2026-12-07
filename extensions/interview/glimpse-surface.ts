@@ -44,9 +44,14 @@ export class GlimpseSurface {
 		this.config = config;
 		this.callbacks = callbacks;
 		this.appearance = appearance;
-		this.onReadyRef = () => {
+		const handleReady = () => {
 			if (this.disposed) return;
+			const firstReady = !this.guestReady;
 			this.guestReady = true;
+			if (firstReady) {
+				// `show` calls `window.makeFirstResponder(webView)` in glimpse.swift so Cmd+W/Cmd+Q/Cmd+Enter work immediately.
+				this.win?.show?.();
+			}
 			if (this.pendingModel) {
 				const pending = this.pendingModel;
 				this.pendingModel = undefined;
@@ -54,17 +59,14 @@ export class GlimpseSurface {
 			}
 		};
 
+		this.onReadyRef = handleReady;
+
 		this.onMessageRef = (raw: unknown) => {
 			if (this.disposed || !this.pendingOrInitialRequest) return;
 			const parsed = parseGlimpseGuestMessage(raw, this.pendingOrInitialRequest);
 			if (!parsed) return;
 			if (parsed.type === "ready") {
-				this.guestReady = true;
-				if (this.pendingModel) {
-					const pending = this.pendingModel;
-					this.pendingModel = undefined;
-					this.pushModel(pending);
-				}
+				handleReady();
 				return;
 			}
 			this.callbacks.onGuestMessage(parsed);

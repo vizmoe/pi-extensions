@@ -271,6 +271,10 @@ export function buildGlimpseHtml(
 	const appearance = options.appearance === "light" ? "light" : "dark";
 	const safeTitle = escapeHtml(model.request.title);
 	const syncPillLabel = transport === "web" ? "Web · TUI synced" : "Glimpse · TUI synced";
+	const footerHint =
+		transport === "web"
+			? "Cmd/Ctrl+Enter submit · Cmd+V paste image"
+			: "Cmd+Enter submit · Cmd+W close · Cmd+V paste image";
 
 	const html = `<!DOCTYPE html>
 <html lang="en" data-theme="${appearance}">
@@ -334,6 +338,7 @@ html, body {
   flex-direction: column;
   height: 100vh;
 }
+#app:focus { outline: none; }
 header {
   padding: 14px 18px 10px;
   border-bottom: 1px solid var(--border);
@@ -715,7 +720,7 @@ footer {
 </style>
 </head>
 <body>
-<div id="app">
+<div id="app" tabindex="-1">
   <header>
     <div class="title-wrap">
       <h1 class="title" id="hdr-title"></h1>
@@ -727,7 +732,7 @@ footer {
   <main id="questions-root"></main>
   <footer>
     <div class="foot-left">
-      <span class="hint">Cmd/Ctrl+Enter submit · Cmd+V paste image</span>
+      <span class="hint">${escapeHtml(footerHint)}</span>
     </div>
     <div class="foot-right">
       <button type="button" class="btn btn-dim" data-action="cancel">Cancel</button>
@@ -1578,6 +1583,14 @@ footer {
   });
 
   document.addEventListener("keydown", function (ev) {
+    if (RUNTIME.transport === "glimpse" && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+      const k = String(ev.key || "").toLowerCase();
+      if (k === "w" || k === "q" || ev.code === "KeyW" || ev.code === "KeyQ") {
+        ev.preventDefault();
+        sendToHost({ v: 1, type: "close_window" });
+        return;
+      }
+    }
     if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
       ev.preventDefault();
       sendToHost({
@@ -1587,7 +1600,7 @@ footer {
         globalNote: state.globalNote
       });
     }
-  });
+  }, true);
 
   window.__piInterviewApplyState = function (nextPayload) {
     if (!nextPayload || nextPayload.version !== 1) return;
@@ -1617,6 +1630,10 @@ footer {
   }
 
   render();
+  const appRoot = document.getElementById("app");
+  if (appRoot && typeof appRoot.focus === "function") {
+    try { appRoot.focus(); } catch (_) {}
+  }
   sendToHost({ v: 1, type: "ready" });
 })();
 </script>
