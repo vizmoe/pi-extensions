@@ -1,5 +1,16 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, type FSWatcher, openSync, readdirSync, readFileSync, readSync, statSync, watch } from "node:fs";
+import {
+	closeSync,
+	type Dirent,
+	existsSync,
+	type FSWatcher,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	statSync,
+	watch,
+} from "node:fs";
 import { lstat, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -211,11 +222,7 @@ function expandTildePath(p: string): string {
 	return p;
 }
 
-function parseBooleanConfig(
-	configTexts: readonly string[],
-	sectionName: string,
-	keyName: string,
-): boolean | undefined {
+function parseBooleanConfig(configTexts: readonly string[], sectionName: string, keyName: string): boolean | undefined {
 	const targetHeader = `[${sectionName.toLowerCase()}]`;
 	const targetKey = keyName.toLowerCase();
 	let result: boolean | undefined;
@@ -232,7 +239,10 @@ function parseBooleanConfig(
 			const eq = line.indexOf("=");
 			if (eq < 0) continue;
 			if (line.slice(0, eq).trim().toLowerCase() !== targetKey) continue;
-			const val = line.slice(eq + 1).trim().toLowerCase();
+			const val = line
+				.slice(eq + 1)
+				.trim()
+				.toLowerCase();
 			if (val === "true" || val === "yes" || val === "on" || val === "1") result = true;
 			else if (val === "false" || val === "no" || val === "off" || val === "0") result = false;
 		}
@@ -240,11 +250,7 @@ function parseBooleanConfig(
 	return result;
 }
 
-function parseStringConfig(
-	configTexts: readonly string[],
-	sectionName: string,
-	keyName: string,
-): string | undefined {
+function parseStringConfig(configTexts: readonly string[], sectionName: string, keyName: string): string | undefined {
 	const targetHeader = `[${sectionName.toLowerCase()}]`;
 	const targetKey = keyName.toLowerCase();
 	let result: string | undefined;
@@ -288,7 +294,7 @@ function parseObjectFormat(configTexts: readonly string[]): 20 | 32 {
 }
 
 function parseCoreFileMode(configTexts: readonly string[]): boolean {
-	return parseBooleanConfig(configTexts, "core", "filemode") ?? (process.platform !== "win32");
+	return parseBooleanConfig(configTexts, "core", "filemode") ?? process.platform !== "win32";
 }
 
 function parseBranchUpstream(
@@ -330,7 +336,12 @@ function detectOperation(gitDir: string): GitOperationState | undefined {
 	return undefined;
 }
 
-function readHeadInfo(gitDir: string): { branch: string | null; detached: boolean; headRef?: string; directOid?: string } {
+function readHeadInfo(gitDir: string): {
+	branch: string | null;
+	detached: boolean;
+	headRef?: string;
+	directOid?: string;
+} {
 	const content = readTextSafe(join(gitDir, "HEAD"))?.trim();
 	if (!content) return { branch: null, detached: false };
 	if (content.startsWith("ref:")) {
@@ -372,7 +383,10 @@ function resolveRef(gitDir: string, commonDir: string, refName: string, depth = 
 }
 
 /** Parse binary `.git/index` (versions 2, 3, and 4) in pure JS. */
-export function parseGitIndexBuffer(buf: Buffer, oidLength: 20 | 32 = 20): {
+export function parseGitIndexBuffer(
+	buf: Buffer,
+	oidLength: 20 | 32 = 20,
+): {
 	stage0: Map<string, IndexEntry>;
 	conflictedPaths: Set<string>;
 } {
@@ -432,7 +446,7 @@ export function parseGitIndexBuffer(buf: Buffer, oidLength: 20 | 32 = 20): {
 			const nul = buf.indexOf(0, namePos);
 			if (nul < 0) break;
 			entryPath = buf.toString("utf8", namePos, nul);
-			const entryLen = ((nul - entryStart) + 8) & ~7;
+			const entryLen = (nul - entryStart + 8) & ~7;
 			offset = entryStart + entryLen;
 		}
 
@@ -527,7 +541,7 @@ class GitObjectStore {
 			for (const name of readdirSync(packDir)) {
 				if (!name.endsWith(".idx")) continue;
 				const idxPath = join(packDir, name);
-				const packPath = idxPath.slice(0, -4) + ".pack";
+				const packPath = `${idxPath.slice(0, -4)}.pack`;
 				if (!existsSync(packPath)) continue;
 				const buf = readFileSync(idxPath);
 				if (buf.length < 1032) continue;
@@ -744,7 +758,7 @@ function flattenTree(
 	out: Map<string, TreeEntry>,
 ): void {
 	const obj = store.readObject(treeOid);
-	if (!obj || obj.type !== "tree") return;
+	if (obj?.type !== "tree") return;
 	const data = obj.data;
 	let pos = 0;
 
@@ -783,7 +797,7 @@ function computeAheadBehind(
 		while (queue.length > 0 && visited.size < MAX_COMMIT_WALK) {
 			const oid = queue.shift()!;
 			const obj = store.readObject(oid);
-			if (!obj || obj.type !== "commit") continue;
+			if (obj?.type !== "commit") continue;
 			for (const parent of parseCommitHeaders(obj.data).parents) {
 				if (!visited.has(parent) && visited.size < MAX_COMMIT_WALK) {
 					visited.add(parent);
@@ -806,7 +820,7 @@ function computeAheadBehind(
 			const oid = queue.shift()!;
 			count += 1;
 			const obj = store.readObject(oid);
-			if (!obj || obj.type !== "commit") continue;
+			if (obj?.type !== "commit") continue;
 			for (const parent of parseCommitHeaders(obj.data).parents) {
 				if (!stopSet.has(parent) && !seen.has(parent)) {
 					seen.add(parent);
@@ -877,7 +891,7 @@ function compileIgnorePattern(rawPattern: string, baseDir: string): IgnoreRule |
 			} else {
 				rx += "\\[";
 			}
-		} else if (".+^${}()|\\".includes(ch)) {
+		} else if (".+^$()|\\{}".includes(ch)) {
 			rx += `\\${ch}`;
 		} else {
 			rx += ch;
@@ -1104,7 +1118,7 @@ export class GitStatusMonitor {
 		if (!existsSync(dir)) return false;
 		const onEvent = (_event: string, filename: string | Buffer | null) => {
 			const name = typeof filename === "string" ? filename : filename?.toString("utf8");
-			if (name && name.endsWith(".lock")) return;
+			if (name?.endsWith(".lock")) return;
 			this.scheduleRefresh(200);
 		};
 		try {
@@ -1242,7 +1256,8 @@ export class GitStatusMonitor {
 	private async scan(repo: ResolvedGitRepo): Promise<GitStatusSnapshot> {
 		const head = readHeadInfo(repo.gitDir);
 		const operation = detectOperation(repo.gitDir);
-		const headOid = head.directOid ?? (head.headRef ? resolveRef(repo.gitDir, repo.commonDir, head.headRef) : undefined);
+		const headOid =
+			head.directOid ?? (head.headRef ? resolveRef(repo.gitDir, repo.commonDir, head.headRef) : undefined);
 		const configTexts = readRepoConfigTexts(repo.gitDir, repo.commonDir);
 		const fileMode = parseCoreFileMode(configTexts);
 		const worktreeLocked = repo.isWorktree && existsSync(join(repo.gitDir, "locked"));
@@ -1260,9 +1275,7 @@ export class GitStatusMonitor {
 			if (upstream) {
 				let upstreamRef: string;
 				if (upstream.remote === ".") {
-					upstreamRef = upstream.mergeRef.startsWith("refs/")
-						? upstream.mergeRef
-						: `refs/heads/${upstream.mergeRef}`;
+					upstreamRef = upstream.mergeRef.startsWith("refs/") ? upstream.mergeRef : `refs/heads/${upstream.mergeRef}`;
 				} else {
 					const remoteBranch = upstream.mergeRef.startsWith("refs/heads/")
 						? upstream.mergeRef.slice("refs/heads/".length)
@@ -1407,7 +1420,7 @@ export class GitStatusMonitor {
 		const walk = async (relDir: string, rules: IgnoreRule[]): Promise<void> => {
 			if (visited >= MAX_WORKTREE_ENTRIES || performance.now() - startedAt > MAX_SCAN_MS) return;
 			const absDir = relDir ? join(repoRoot, relDir) : repoRoot;
-			let entries;
+			let entries: Dirent[];
 			try {
 				entries = await readdir(absDir, { withFileTypes: true });
 			} catch {

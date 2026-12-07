@@ -115,11 +115,11 @@ export function optionRowCountForQuestion(question: InterviewQuestion): number {
 export function initialCursorForQuestion(question: InterviewQuestion): number {
 	if (question.type === "single" && question.recommended) {
 		const idx = question.options.findIndex((o) => o.value === question.recommended);
-		return idx >= 0 ? idx : 0;
+		return Math.max(idx, 0);
 	}
 	if (question.type === "multi" && question.recommended.length > 0) {
 		const idx = question.options.findIndex((o) => o.value === question.recommended[0]);
-		return idx >= 0 ? idx : 0;
+		return Math.max(idx, 0);
 	}
 	if (question.type === "confirm" && question.defaultValue === false) {
 		return 1;
@@ -255,11 +255,18 @@ export function sanitizeAttachment(raw: unknown): InterviewAttachment | undefine
 		name: rec.name.trim().slice(0, 120),
 		mimeType: rec.mimeType,
 		dataBase64: cleanB64,
-		bytes: typeof rec.bytes === "number" && Number.isFinite(rec.bytes) && rec.bytes > 0 ? Math.min(MAX_ATTACHMENT_BYTES, Math.round(rec.bytes)) : approxBytes,
+		bytes:
+			typeof rec.bytes === "number" && Number.isFinite(rec.bytes) && rec.bytes > 0
+				? Math.min(MAX_ATTACHMENT_BYTES, Math.round(rec.bytes))
+				: approxBytes,
 	};
 }
 
-function sanitizeDraftPatch(question: InterviewQuestion, base: QuestionDraft, patch: Partial<QuestionDraft>): QuestionDraft {
+function sanitizeDraftPatch(
+	question: InterviewQuestion,
+	base: QuestionDraft,
+	patch: Partial<QuestionDraft>,
+): QuestionDraft {
 	const next: QuestionDraft = {
 		singleSelected: base.singleSelected,
 		multiSelected: [...base.multiSelected],
@@ -290,8 +297,7 @@ function sanitizeDraftPatch(question: InterviewQuestion, base: QuestionDraft, pa
 		if (Array.isArray(patch.multiSelected)) {
 			const valid = new Set(question.options.map((o) => o.value));
 			const deduped = [...new Set(patch.multiSelected.filter((v) => typeof v === "string" && valid.has(v)))];
-			next.multiSelected =
-				question.maxSelections !== undefined ? deduped.slice(0, question.maxSelections) : deduped;
+			next.multiSelected = question.maxSelections !== undefined ? deduped.slice(0, question.maxSelections) : deduped;
 		}
 		if (question.allowCustom && typeof patch.customText === "string") {
 			next.customText = patch.customText;
@@ -431,9 +437,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				customEnabled: msg.value === null ? prev.customEnabled : false,
 			};
 			const nextTab =
-				msg.advance && model.activeTab === qIdx
-					? Math.min(submitTabIndex(model.request), qIdx + 1)
-					: model.activeTab;
+				msg.advance && model.activeTab === qIdx ? Math.min(submitTabIndex(model.request), qIdx + 1) : model.activeTab;
 
 			return {
 				...model,
@@ -448,7 +452,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "toggle_multi": {
 			const q = model.request.questions.find((item) => item.id === msg.questionId);
-			if (!q || q.type !== "multi") return model;
+			if (q?.type !== "multi") return model;
 			if (!q.options.some((o) => o.value === msg.value)) return model;
 
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
@@ -493,9 +497,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				confirmed: msg.confirmed,
 			};
 			const nextTab =
-				msg.advance && model.activeTab === qIdx
-					? Math.min(submitTabIndex(model.request), qIdx + 1)
-					: model.activeTab;
+				msg.advance && model.activeTab === qIdx ? Math.min(submitTabIndex(model.request), qIdx + 1) : model.activeTab;
 
 			return {
 				...model,
@@ -510,7 +512,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "set_text": {
 			const q = model.request.questions.find((item) => item.id === msg.questionId);
-			if (!q || q.type !== "text") return model;
+			if (q?.type !== "text") return model;
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
 			return {
 				...model,
@@ -555,7 +557,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "add_attachment": {
 			const q = model.request.questions.find((item) => item.id === msg.questionId);
-			if (!q || !q.allowAttachments) return model;
+			if (!q?.allowAttachments) return model;
 			const clean = sanitizeAttachment(msg.attachment);
 			if (!clean) return model;
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
@@ -700,8 +702,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			}
 			const nextGlobalNote =
 				model.request.allowGlobalNote && typeof msg.globalNote === "string" ? msg.globalNote : model.globalNote;
-			const nextTab =
-				typeof msg.activeTab === "number" ? clampTab(model.request, msg.activeTab) : model.activeTab;
+			const nextTab = typeof msg.activeTab === "number" ? clampTab(model.request, msg.activeTab) : model.activeTab;
 
 			return {
 				...model,

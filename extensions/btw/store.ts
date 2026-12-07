@@ -6,6 +6,7 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import { resolvePiAgentDir } from "./config.ts";
 
 type SessionReader = ExtensionContext["sessionManager"];
+
 import {
 	type BtwAnchorSnapshot,
 	type BtwDriftStatus,
@@ -261,11 +262,7 @@ export class BtwThreadStore {
 	}
 
 	listThreads(
-		options: {
-			parentSessionId?: string;
-			includeAllSessions?: boolean;
-			includeEphemeral?: boolean;
-		} = {},
+		options: { parentSessionId?: string; includeAllSessions?: boolean; includeEphemeral?: boolean } = {},
 	): BtwThreadSummary[] {
 		const includeAll = options.includeAllSessions === true || !options.parentSessionId;
 		const includeEphemeral = options.includeEphemeral !== false;
@@ -355,7 +352,10 @@ export class BtwThreadStore {
 						score += exchangeHits * 3;
 						if (matchedTermIdx !== -1) {
 							const start = Math.max(0, matchedTermIdx - 32);
-							const rawSlice = text.slice(start, start + 110).replace(/\s+/g, " ").trim();
+							const rawSlice = text
+								.slice(start, start + 110)
+								.replace(/\s+/g, " ")
+								.trim();
 							bestSnippet = `${start > 0 ? "..." : ""}${truncateAscii(rawSlice, 108)}`;
 						}
 					}
@@ -415,7 +415,11 @@ export class BtwThreadStore {
 	clearInMemoryEphemeralForSession(parentSessionId: string): number {
 		let cleared = 0;
 		for (const thread of [...this.memory.values()]) {
-			if (thread.anchor.parentSessionId === parentSessionId && thread.lifecycle === "ephemeral" && !this.persistEphemeral) {
+			if (
+				thread.anchor.parentSessionId === parentSessionId &&
+				thread.lifecycle === "ephemeral" &&
+				!this.persistEphemeral
+			) {
 				this.memory.delete(thread.id);
 				cleared += 1;
 			}

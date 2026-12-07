@@ -53,9 +53,7 @@ function parseDebateTransport(raw: unknown): BtwDebateTransport | undefined {
 
 function parseStringList(raw: unknown): string[] | undefined {
 	if (!Array.isArray(raw)) return undefined;
-	const list = raw
-		.map((item) => (typeof item === "string" ? item.trim() : ""))
-		.filter((item) => item.length > 0);
+	const list = raw.map((item) => (typeof item === "string" ? item.trim() : "")).filter((item) => item.length > 0);
 	return list.length > 0 ? [...new Set(list)] : undefined;
 }
 
@@ -77,14 +75,22 @@ function applyRawConfig(base: BtwConfig, raw: Record<string, unknown> | undefine
 	}
 	if (typeof raw.autoWorktreeOnOverlap === "boolean") next.autoWorktreeOnOverlap = raw.autoWorktreeOnOverlap;
 	if (typeof raw.keepParentCacheWarm === "boolean") next.keepParentCacheWarm = raw.keepParentCacheWarm;
-	if (typeof raw.parentCacheTtlMs === "number" && Number.isFinite(raw.parentCacheTtlMs) && raw.parentCacheTtlMs >= 30_000) {
+	if (
+		typeof raw.parentCacheTtlMs === "number" &&
+		Number.isFinite(raw.parentCacheTtlMs) &&
+		raw.parentCacheTtlMs >= 30_000
+	) {
 		next.parentCacheTtlMs = Math.round(raw.parentCacheTtlMs);
 	}
 	if (raw.childCacheRetention === "short" || raw.childCacheRetention === "inherit") {
 		next.childCacheRetention = raw.childCacheRetention;
 	}
 	if (typeof raw.persistEphemeral === "boolean") next.persistEphemeral = raw.persistEphemeral;
-	if (typeof raw.ephemeralMaxAgeMs === "number" && Number.isFinite(raw.ephemeralMaxAgeMs) && raw.ephemeralMaxAgeMs >= 60_000) {
+	if (
+		typeof raw.ephemeralMaxAgeMs === "number" &&
+		Number.isFinite(raw.ephemeralMaxAgeMs) &&
+		raw.ephemeralMaxAgeMs >= 60_000
+	) {
 		next.ephemeralMaxAgeMs = Math.round(raw.ephemeralMaxAgeMs);
 	}
 	if (typeof raw.debateDefaultRounds === "number" && Number.isFinite(raw.debateDefaultRounds)) {

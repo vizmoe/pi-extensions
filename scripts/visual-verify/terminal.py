@@ -30,15 +30,15 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 ANSI_16: list[list[int]] = [
-    [30, 30, 34],     # 0 black
+    [30, 30, 34],  # 0 black
     [224, 108, 117],  # 1 red
     [152, 195, 121],  # 2 green
     [229, 192, 123],  # 3 yellow
-    [97, 175, 239],   # 4 blue
+    [97, 175, 239],  # 4 blue
     [198, 120, 221],  # 5 magenta
-    [86, 182, 194],   # 6 cyan
+    [86, 182, 194],  # 6 cyan
     [200, 204, 212],  # 7 white
-    [92, 99, 112],    # 8 bright black
+    [92, 99, 112],  # 8 bright black
     [244, 127, 134],  # 9 bright red
     [172, 218, 141],  # 10 bright green
     [245, 210, 138],  # 11 bright yellow
@@ -101,7 +101,9 @@ class TerminalScreen:
     def __init__(self, cols: int, rows: int) -> None:
         self.cols = cols
         self.rows = rows
-        self.grid: list[list[Cell]] = [[Cell() for _ in range(cols)] for _ in range(rows)]
+        self.grid: list[list[Cell]] = [
+            [Cell() for _ in range(cols)] for _ in range(rows)
+        ]
         self.cx = 0
         self.cy = 0
         self.saved_cx = 0
@@ -354,9 +356,9 @@ class TerminalScreen:
                 for y in range(self.cy + 1, self.rows):
                     self.grid[y] = self._blank_row()
             elif mode == 1:
-                for y in range(0, self.cy):
+                for y in range(self.cy):
                     self.grid[y] = self._blank_row()
-                for x in range(0, self.cx + 1):
+                for x in range(self.cx + 1):
                     self.grid[self.cy][x] = Cell()
             elif mode in (2, 3):
                 self.grid = [self._blank_row() for _ in range(self.rows)]
@@ -366,7 +368,7 @@ class TerminalScreen:
                 for x in range(self.cx, self.cols):
                     self.grid[self.cy][x] = Cell()
             elif mode == 1:
-                for x in range(0, self.cx + 1):
+                for x in range(self.cx + 1):
                     self.grid[self.cy][x] = Cell()
             elif mode == 2:
                 self.grid[self.cy] = self._blank_row()
@@ -415,6 +417,7 @@ class TerminalScreen:
 # Live Pi 1.8.0 PTY Runner
 # ---------------------------------------------------------------------------
 
+
 def run_pi_pty(
     repo_root: str,
     cwd: str,
@@ -432,7 +435,10 @@ def run_pi_pty(
     env["COLORTERM"] = "truecolor"
     if env_overrides:
         env.update(env_overrides)
-        if "PI_CODING_AGENT_DIR" in env_overrides and "XDG_CONFIG_HOME" not in env_overrides:
+        if (
+            "PI_CODING_AGENT_DIR" in env_overrides
+            and "XDG_CONFIG_HOME" not in env_overrides
+        ):
             isolated_xdg = Path(env_overrides["PI_CODING_AGENT_DIR"]) / "xdg"
             if isolated_xdg.exists():
                 env["XDG_CONFIG_HOME"] = str(isolated_xdg)
@@ -448,7 +454,9 @@ def run_pi_pty(
     def drain_for(duration: float) -> None:
         end = time.time() + duration
         while time.time() < end:
-            r, _, _ = select.select([fd], [], [], min(0.12, max(0.01, end - time.time())))
+            r, _, _ = select.select(
+                [fd], [], [], min(0.12, max(0.01, end - time.time()))
+            )
             if r:
                 try:
                     chunk = os.read(fd, 65536)
@@ -526,7 +534,10 @@ def run_pi_pty_session(
     env["COLORTERM"] = "truecolor"
     if env_overrides:
         env.update(env_overrides)
-        if "PI_CODING_AGENT_DIR" in env_overrides and "XDG_CONFIG_HOME" not in env_overrides:
+        if (
+            "PI_CODING_AGENT_DIR" in env_overrides
+            and "XDG_CONFIG_HOME" not in env_overrides
+        ):
             isolated_xdg = Path(env_overrides["PI_CODING_AGENT_DIR"]) / "xdg"
             if isolated_xdg.exists():
                 env["XDG_CONFIG_HOME"] = str(isolated_xdg)
@@ -543,7 +554,9 @@ def run_pi_pty_session(
         end = time.time() + duration
         buf = bytearray()
         while time.time() < end:
-            r, _, _ = select.select([fd], [], [], min(0.08, max(0.01, end - time.time())))
+            r, _, _ = select.select(
+                [fd], [], [], min(0.08, max(0.01, end - time.time()))
+            )
             if r:
                 try:
                     chunk = os.read(fd, 65536)
@@ -630,8 +643,10 @@ def find_editor_and_footer_bounds(screen: TerminalScreen) -> tuple[int, int]:
     if not non_empty:
         return (0, 1)
     rules = [
-        r for r in non_empty
-        if screen.row_text(r).startswith("───") and len(screen.row_text(r)) >= min(20, screen.cols - 4)
+        r
+        for r in non_empty
+        if screen.row_text(r).startswith("───")
+        and len(screen.row_text(r)) >= min(20, screen.cols - 4)
     ]
     if len(rules) >= 2:
         return (rules[-2], non_empty[-1] + 1)
@@ -654,7 +669,9 @@ def find_btw_modal_bounds(screen: TerminalScreen) -> tuple[int, int, int, int] |
     return (top_row, bot_row + 1, left_col, right_col + 1)
 
 
-def slice_btw_modal_cells(screen: TerminalScreen) -> tuple[int, list[list[dict[str, Any]]]]:
+def slice_btw_modal_cells(
+    screen: TerminalScreen,
+) -> tuple[int, list[list[dict[str, Any]]]]:
     """Slice exact BTW modal bounding box cells (or full screen in borderless `full` mode) for clean audits."""
     bounds = find_btw_modal_bounds(screen)
     if bounds is None:
@@ -664,7 +681,9 @@ def slice_btw_modal_cells(screen: TerminalScreen) -> tuple[int, list[list[dict[s
     return (c1 - c0, rows)
 
 
-def audit_zero_unicode_ellipsis(batches: list[tuple[int, list[list[dict[str, Any]]]]]) -> dict[str, Any]:
+def audit_zero_unicode_ellipsis(
+    batches: list[tuple[int, list[list[dict[str, Any]]]]],
+) -> dict[str, Any]:
     """Ensure pure ASCII `...` truncation with zero `U+2026` ellipsis glyphs across audited cell grids."""
     hits = 0
     for _, rows in batches:
@@ -676,13 +695,16 @@ def audit_zero_unicode_ellipsis(batches: list[tuple[int, list[list[dict[str, Any
         "id": "no_unicode_ellipsis",
         "label": "Zero U+2026 ellipsis",
         "ok": hits == 0,
-        "detail": "pure ASCII `...` everywhere" if hits == 0 else f"{hits} U+2026 cell(s) found",
+        "detail": "pure ASCII `...` everywhere"
+        if hits == 0
+        else f"{hits} U+2026 cell(s) found",
     }
 
 
 # ---------------------------------------------------------------------------
 # Cell-Grid Visual Audits (single source of truth from icons.ts)
 # ---------------------------------------------------------------------------
+
 
 def load_wide_icons(repo_root: Path) -> set[str]:
     """Parse `ICONS` and `WIDE_ICONS` from `extensions/shared/icons.ts` (fallback `extensions/statusline/icons.ts`)."""
@@ -693,10 +715,12 @@ def load_wide_icons(repo_root: Path) -> set[str]:
         return set()
     src = icons_path.read_text(encoding="utf-8")
     icon_map: dict[str, str] = {}
-    for m in re.finditer(r'(\w+):\s*"\\u(?:\{([0-9A-Fa-f]{4,6})\}|([0-9A-Fa-f]{4}))"', src):
+    for m in re.finditer(
+        r'(\w+):\s*"\\u(?:\{([0-9A-Fa-f]{4,6})\}|([0-9A-Fa-f]{4}))"', src
+    ):
         icon_map[m.group(1)] = chr(int(m.group(2) or m.group(3), 16))
     wide: set[str] = set()
-    block = re.search(r"const WIDE_ICONS[^=]*=\s*new Set\(\[(.*?)\]\)", src, re.S)
+    block = re.search(r"const WIDE_ICONS[^=]*=\s*new Set\(\[(.*?)\]\)", src, re.DOTALL)
     if block:
         for m in re.finditer(r"ICONS\.(\w+)", block.group(1)):
             glyph = icon_map.get(m.group(1))
@@ -746,7 +770,9 @@ def audit_footer_grids(
                     gap = next_non_space - c_idx - 1
                     if gap < 2:
                         nxt_ch = row[next_non_space].get("ch", "")
-                        spacing_hits.append(f"U+{ord(ch):04X} before '{nxt_ch}' (gap={gap})")
+                        spacing_hits.append(
+                            f"U+{ord(ch):04X} before '{nxt_ch}' (gap={gap})"
+                        )
 
     return [
         {
@@ -765,19 +791,25 @@ def audit_footer_grids(
             "id": "no_overflow",
             "label": "Zero overflow",
             "ok": len(overflow_hits) == 0,
-            "detail": "all rows within cols" if not overflow_hits else "; ".join(overflow_hits[:3]),
+            "detail": "all rows within cols"
+            if not overflow_hits
+            else "; ".join(overflow_hits[:3]),
         },
         {
             "id": "no_bold",
             "label": "Zero bold SGR",
             "ok": bold_hits == 0,
-            "detail": "uniform regular weight" if bold_hits == 0 else f"{bold_hits} bold cells",
+            "detail": "uniform regular weight"
+            if bold_hits == 0
+            else f"{bold_hits} bold cells",
         },
         {
             "id": "wide_icon_gap",
             "label": "Wide-icon spacing",
             "ok": len(spacing_hits) == 0,
-            "detail": "all wide icons >=2 spaces" if not spacing_hits else "; ".join(spacing_hits[:3]),
+            "detail": "all wide icons >=2 spaces"
+            if not spacing_hits
+            else "; ".join(spacing_hits[:3]),
         },
     ]
 
@@ -785,6 +817,7 @@ def audit_footer_grids(
 # ---------------------------------------------------------------------------
 # Environment Helpers (Rex Font, Mock Magpie, Temp Agent Dir, Deterministic Git)
 # ---------------------------------------------------------------------------
+
 
 def detect_rex_font() -> tuple[str, float]:
     """Read the user's active Rex terminal font family & point size, with clean fallback."""
@@ -798,18 +831,23 @@ def detect_rex_font() -> tuple[str, float]:
         ).strip()
         if out:
             font_name = out
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError):
+        font_name = "Sarasa Mono SC Nerd Font"
     try:
         out = subprocess.check_output(
-            ["defaults", "read", "com.superlogical.rex", "Workspace.terminalFontPointSize"],
+            [
+                "defaults",
+                "read",
+                "com.superlogical.rex",
+                "Workspace.terminalFontPointSize",
+            ],
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
         if out:
             font_size = float(out)
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError, ValueError):
+        font_size = 13.0
     return font_name, font_size
 
 
@@ -850,15 +888,33 @@ class MockMagpieServer:
                         "data": [
                             {
                                 "id": "codex/gpt-6.2-astra",
-                                "service_tiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}],
+                                "service_tiers": [
+                                    {
+                                        "id": "priority",
+                                        "name": "Fast",
+                                        "description": "2x speed, increased usage",
+                                    }
+                                ],
                             },
                             {
                                 "id": "codex/gpt-6.2-sol",
-                                "service_tiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}],
+                                "service_tiers": [
+                                    {
+                                        "id": "priority",
+                                        "name": "Fast",
+                                        "description": "2x speed, increased usage",
+                                    }
+                                ],
                             },
                             {
                                 "id": "codex/gpt-6-luna",
-                                "service_tiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed"}],
+                                "service_tiers": [
+                                    {
+                                        "id": "priority",
+                                        "name": "Fast",
+                                        "description": "1.5x speed",
+                                    }
+                                ],
                             },
                             {"id": "grok/grok-4.7", "service_tiers": []},
                             {"id": "group/auto-deepseek-flash", "service_tiers": []},
@@ -878,10 +934,12 @@ class MockMagpieServer:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
-                if (parent.chat_ttft_sec is not None or parent.chat_turns is not None) and self.path.startswith("/v1/chat/completions"):
+                if (
+                    parent.chat_ttft_sec is not None or parent.chat_turns is not None
+                ) and self.path.startswith("/v1/chat/completions"):
                     try:
                         req_body = json.loads(raw.decode("utf-8"))
-                    except Exception:
+                    except (UnicodeDecodeError, json.JSONDecodeError):
                         req_body = {}
                     model_id = str(req_body.get("model") or "codex/gpt-6.2-astra")
 
@@ -894,11 +952,15 @@ class MockMagpieServer:
 
                     if turn_spec and turn_spec.get("kind") == "http_error":
                         status = int(turn_spec.get("status", 429))
-                        body = json.dumps({"error": {"message": "Rate limited"}}).encode("utf-8")
+                        body = json.dumps(
+                            {"error": {"message": "Rate limited"}}
+                        ).encode("utf-8")
                         self.send_response(status)
                         self.send_header("Content-Type", "application/json")
                         if turn_spec.get("retry_after"):
-                            self.send_header("Retry-After", str(turn_spec["retry_after"]))
+                            self.send_header(
+                                "Retry-After", str(turn_spec["retry_after"])
+                            )
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -910,13 +972,21 @@ class MockMagpieServer:
                     self.send_header("Connection", "close")
                     self.end_headers()
 
-                    ttft = float(turn_spec.get("ttft_sec", 0.15)) if turn_spec else max(0.05, parent.chat_ttft_sec or 0.15)
+                    ttft = (
+                        float(turn_spec.get("ttft_sec", 0.15))
+                        if turn_spec
+                        else max(0.05, parent.chat_ttft_sec or 0.15)
+                    )
                     time.sleep(max(0.02, ttft))
 
                     if turn_spec and turn_spec.get("kind") == "tool_call":
                         call_id = str(turn_spec.get("call_id", "call_vv_1"))
                         tool_name = str(turn_spec.get("tool_name", "bash"))
-                        tool_args = json.dumps(turn_spec.get("arguments", {"command": "sleep 1.4 && echo ok"}))
+                        tool_args = json.dumps(
+                            turn_spec.get(
+                                "arguments", {"command": "sleep 1.4 && echo ok"}
+                            )
+                        )
                         chunks = [
                             {
                                 "id": f"chatcmpl-{call_id}",
@@ -933,7 +1003,10 @@ class MockMagpieServer:
                                                     "index": 0,
                                                     "id": call_id,
                                                     "type": "function",
-                                                    "function": {"name": tool_name, "arguments": tool_args},
+                                                    "function": {
+                                                        "name": tool_name,
+                                                        "arguments": tool_args,
+                                                    },
                                                 }
                                             ],
                                         },
@@ -946,17 +1019,46 @@ class MockMagpieServer:
                                 "object": "chat.completion.chunk",
                                 "created": 1796512000,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": "tool_calls",
+                                    }
+                                ],
                                 "usage": {
-                                    "prompt_tokens": int((turn_spec or {}).get("prompt_tokens", 22000)),
-                                    "completion_tokens": int((turn_spec or {}).get("completion_tokens", 42)),
-                                    "total_tokens": int((turn_spec or {}).get("prompt_tokens", 22000)) + int((turn_spec or {}).get("completion_tokens", 42)),
-                                    "prompt_tokens_details": {"cached_tokens": int((turn_spec or {}).get("cached_tokens", 16000))},
+                                    "prompt_tokens": int(
+                                        (turn_spec or {}).get("prompt_tokens", 22000)
+                                    ),
+                                    "completion_tokens": int(
+                                        (turn_spec or {}).get("completion_tokens", 42)
+                                    ),
+                                    "total_tokens": int(
+                                        (turn_spec or {}).get("prompt_tokens", 22000)
+                                    )
+                                    + int(
+                                        (turn_spec or {}).get("completion_tokens", 42)
+                                    ),
+                                    "prompt_tokens_details": {
+                                        "cached_tokens": int(
+                                            (turn_spec or {}).get(
+                                                "cached_tokens", 16000
+                                            )
+                                        )
+                                    },
                                 },
                             },
                         ]
                     else:
-                        text = str(turn_spec.get("text", "Pong! Statusline telemetry verified.")) if turn_spec else "Pong! Statusline telemetry verified."
+                        text = (
+                            str(
+                                turn_spec.get(
+                                    "text", "Pong! Statusline telemetry verified."
+                                )
+                            )
+                            if turn_spec
+                            else "Pong! Statusline telemetry verified."
+                        )
                         mid = max(1, len(text) // 2)
                         p_toks = int((turn_spec or {}).get("prompt_tokens", 24800))
                         c_toks = int((turn_spec or {}).get("completion_tokens", 184))
@@ -967,35 +1069,56 @@ class MockMagpieServer:
                                 "object": "chat.completion.chunk",
                                 "created": 1796512000,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {"role": "assistant", "content": text[:mid]}, "finish_reason": None}],
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "content": text[:mid],
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
                             },
                             {
                                 "id": "chatcmpl-vv-1",
                                 "object": "chat.completion.chunk",
                                 "created": 1796512000,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {"content": text[mid:]}, "finish_reason": None}],
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": text[mid:]},
+                                        "finish_reason": None,
+                                    }
+                                ],
                             },
                             {
                                 "id": "chatcmpl-vv-1",
                                 "object": "chat.completion.chunk",
                                 "created": 1796512000,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                "choices": [
+                                    {"index": 0, "delta": {}, "finish_reason": "stop"}
+                                ],
                                 "usage": {
                                     "prompt_tokens": p_toks,
                                     "completion_tokens": c_toks,
                                     "total_tokens": p_toks + c_toks,
-                                    "prompt_tokens_details": {"cached_tokens": cached_toks},
+                                    "prompt_tokens_details": {
+                                        "cached_tokens": cached_toks
+                                    },
                                 },
                             },
                         ]
 
                     chunk_delay = float((turn_spec or {}).get("chunk_delay_sec", 0.08))
                     for idx, ch in enumerate(chunks):
-                        if idx == 1 and not (turn_spec and turn_spec.get("kind") == "tool_call"):
+                        if idx == 1 and not (
+                            turn_spec and turn_spec.get("kind") == "tool_call"
+                        ):
                             time.sleep(max(0.01, chunk_delay))
-                        frame = f"data: {json.dumps(ch)}\n\n".encode("utf-8")
+                        frame = f"data: {json.dumps(ch)}\n\n".encode()
                         self.wfile.write(frame)
                         self.wfile.flush()
                     self.wfile.write(b"data: [DONE]\n\n")
@@ -1057,7 +1180,9 @@ def make_temp_agent_dir(
         "defaultThinkingLevel": "max",
         "statusline": sl_cfg,
     }
-    (agent_dir / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    (agent_dir / "settings.json").write_text(
+        json.dumps(settings, indent=2), encoding="utf-8"
+    )
     return agent_dir
 
 

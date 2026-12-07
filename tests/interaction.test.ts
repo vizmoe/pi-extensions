@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -129,9 +129,7 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 			percent: 24,
 		}),
 		modelRegistry: {
-			getAvailable: () => [
-				{ provider: "magpie", id: "codex/gpt-6.2-astra", reasoning: true, contextWindow: 500_000 },
-			],
+			getAvailable: () => [{ provider: "magpie", id: "codex/gpt-6.2-astra", reasoning: true, contextWindow: 500_000 }],
 		},
 		sessionManager: {
 			getEntries: () => entries,
@@ -222,12 +220,7 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 	};
 }
 
-function mouseEv(
-	type: TuiMouseEvent["type"],
-	x: number,
-	y: number,
-	extra: Partial<TuiMouseEvent> = {},
-): TuiMouseEvent {
+function mouseEv(type: TuiMouseEvent["type"], x: number, y: number, extra: Partial<TuiMouseEvent> = {}): TuiMouseEvent {
 	return {
 		type,
 		button: type === "move" || type === "wheel" ? "none" : "left",
@@ -298,7 +291,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			// Live streaming context update bumped 120k -> 150k, Row 2 shows live execution R1 · 1t streaming + TTFT
 			assert.match(liveRow0, /150k\/500k/);
 			assert.match(liveRow1, /R1 · 1t streaming/);
-			assert.match(liveRow1, /\uF251  \d+(?:ms|s) ttft/);
+			assert.match(liveRow1, /\uF251 {2}\d+(?:ms|s) ttft/);
 
 			// Settle run -> Row 2 transitions cleanly back to settled Last Round + TTFT + tok/s
 			fs.emit("agent_settled", { type: "agent_settled", aborted: false });
@@ -308,9 +301,9 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const row0 = stripVTControlCharacters(initialLines[0]!);
 			const row1 = stripVTControlCharacters(initialLines[1]!);
 			const row2 = stripVTControlCharacters(initialLines[2]!);
-			assert.match(row1, /\uF1DA  R1 · \uF062 12k \uF063 320/);
-			assert.match(row1, /\uF251  \d+(?:ms|s) ttft/);
-			assert.match(row1, /\uF51E  32k  \$0\.160$/);
+			assert.match(row1, /\uF1DA {2}R1 · \uF062 12k \uF063 320/);
+			assert.match(row1, /\uF251 {2}\d+(?:ms|s) ttft/);
+			assert.match(row1, /\uF51E {2}32k {2}\$0\.160$/);
 
 			// Find `high` thinking badge position on row 0
 			const thinkCol = row0.indexOf("high");
@@ -385,7 +378,13 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			assert.equal(row0OffRaw.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);
 
 			// No override yet -> before_provider_request leaves payload untouched
-			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
+			assert.equal(
+				fs.emit("before_provider_request", {
+					type: "before_provider_request",
+					payload: { model: "codex/gpt-6.2-astra" },
+				}),
+				undefined,
+			);
 
 			// Left-click fast_mode -> toggles ON (filled lightning), flashes [fast], and injects service_tier: "priority"
 			const fastCol = row0Off.indexOf("\u{F06D5}");
@@ -407,7 +406,13 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			const row0Auto = stripVTControlCharacters(row0AutoRaw);
 			assert.match(row0Auto, /\u{F06D5} \[auto\]/u);
 			assert.equal(row0AutoRaw.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);
-			assert.equal(fs.emit("before_provider_request", { type: "before_provider_request", payload: { model: "codex/gpt-6.2-astra" } }), undefined);
+			assert.equal(
+				fs.emit("before_provider_request", {
+					type: "before_provider_request",
+					payload: { model: "codex/gpt-6.2-astra" },
+				}),
+				undefined,
+			);
 
 			// Switching to unsupported provider hides Fast Mode completely
 			fs.setModel({
@@ -462,8 +467,8 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				if (row1.includes("$0.600")) break;
 			}
 			// Parent ($0.160 / 32.3k) + RPC async child ($0.440 / 48k) = $0.600 / 80k
-			assert.match(row1, /\uF1DA  R1 · /);
-			assert.match(row1, /\uF51E  80k  \$0\.600$/);
+			assert.match(row1, /\uF1DA {2}R1 · /);
+			assert.match(row1, /\uF51E {2}80k {2}\$0\.600$/);
 
 			// Right-click session_total -> discloses parent vs subagent spend breakdown
 			const totalCol = row1.indexOf("$0.600");
@@ -477,7 +482,11 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			);
 
 			// Live in-flight foreground subagent ticks sessionTotal up immediately before tool_execution_end
-			fs.emit("tool_execution_start", { toolCallId: "tc-live-1", toolName: "subagent", args: { agent: "scout", task: "Scan" } });
+			fs.emit("tool_execution_start", {
+				toolCallId: "tc-live-1",
+				toolName: "subagent",
+				args: { agent: "scout", task: "Scan" },
+			});
 			fs.emit("tool_execution_update", {
 				toolCallId: "tc-live-1",
 				toolName: "subagent",
@@ -486,12 +495,18 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 					details: {
 						mode: "single",
 						progress: [{ index: 0, agent: "scout", status: "running", inputTokens: 15_000, outputTokens: 5_000 }],
-						results: [{ index: 0, agent: "scout", usage: { input: 15_000, output: 5_000, cacheRead: 0, cacheWrite: 0, cost: 0.25 } }],
+						results: [
+							{
+								index: 0,
+								agent: "scout",
+								usage: { input: 15_000, output: 5_000, cacheRead: 0, cacheWrite: 0, cost: 0.25 },
+							},
+						],
 					},
 				},
 			});
 			const liveRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
-			assert.match(liveRow1, /\uF51E  100k  \$0\.850$/);
+			assert.match(liveRow1, /\uF51E {2}100k {2}\$0\.850$/);
 
 			// Ending foreground tool drops live overlay cleanly
 			fs.emit("tool_execution_end", {
@@ -501,7 +516,7 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 				isError: false,
 			});
 			const settledRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
-			assert.match(settledRow1, /\uF51E  80k  \$0\.600$/);
+			assert.match(settledRow1, /\uF51E {2}80k {2}\$0\.600$/);
 		} finally {
 			fs.cleanup();
 		}

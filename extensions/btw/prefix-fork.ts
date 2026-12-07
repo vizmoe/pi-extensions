@@ -42,7 +42,9 @@ function isToolResultMessage(message: AgentMessage): message is ToolResultMessag
 }
 
 function hasToolCalls(message: AgentMessage): boolean {
-	return isAssistantMessage(message) && Array.isArray(message.content) && message.content.some((b) => b.type === "toolCall");
+	return (
+		isAssistantMessage(message) && Array.isArray(message.content) && message.content.some((b) => b.type === "toolCall")
+	);
 }
 
 function writtenBefore(message: AgentMessage, forkedAtMs: number): boolean {
@@ -341,7 +343,8 @@ export function applyBtwSessionAffinity(
 	const parent = parentSessionId?.trim();
 	if (!headers || !parent || !model || model.api !== "anthropic-messages") return false;
 	if (!sameModelIdentity(parentModel, model)) return false;
-	const compat = (model as { compat?: { sendSessionAffinityHeaders?: boolean; sessionAffinityFormat?: string } }).compat;
+	const compat = (model as { compat?: { sendSessionAffinityHeaders?: boolean; sessionAffinityFormat?: string } })
+		.compat;
 	if (!compat?.sendSessionAffinityHeaders) return false;
 	const headerName = compat.sessionAffinityFormat === "openrouter" ? "x-session-id" : "x-session-affinity";
 	headers[headerName] = parent;
@@ -407,12 +410,13 @@ export function buildDebateContextBrief(
 		const parentLines: string[] = [];
 		for (const msg of recentParentMessages.slice(-8)) {
 			if (msg.role === "user") {
-				const text = typeof msg.content === "string"
-					? msg.content
-					: msg.content
-							.filter((b): b is TextContent => b.type === "text")
-							.map((b) => b.text)
-							.join("\n");
+				const text =
+					typeof msg.content === "string"
+						? msg.content
+						: msg.content
+								.filter((b): b is TextContent => b.type === "text")
+								.map((b) => b.text)
+								.join("\n");
 				const clean = text.trim().slice(0, 800);
 				if (clean) parentLines.push(`- [parent user] ${clean}`);
 			} else if (isAssistantMessage(msg)) {

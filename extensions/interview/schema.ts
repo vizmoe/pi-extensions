@@ -10,12 +10,7 @@ export const MAX_ATTACHMENTS_PER_QUESTION = 4;
 export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MiB per attached image
 export const MAX_LOCAL_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MiB for local preview images
 
-export const ALLOWED_IMAGE_MIMES = [
-	"image/png",
-	"image/jpeg",
-	"image/webp",
-	"image/gif",
-] as const;
+export const ALLOWED_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
 
 export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
 
@@ -58,40 +53,69 @@ export const InterviewChartSeriesInputSchema = Type.Object({
 
 export const InterviewMediaInputSchema = Type.Object({
 	kind: InterviewMediaKindSchema,
-	title: Type.Optional(Type.String({ description: "Short heading for this media block (e.g. 'Trade-offs', 'Proposed patch')" })),
-	content: Type.Optional(
-		Type.String({ description: "Required for kind='markdown'|'code'|'diff'|'mermaid'|'html' (omit for table/image/chart)" }),
+	title: Type.Optional(
+		Type.String({ description: "Short heading for this media block (e.g. 'Trade-offs', 'Proposed patch')" }),
 	),
-	language: Type.Optional(Type.String({ description: "Optional syntax language hint for kind='code' (e.g. 'ts', 'sql')" })),
+	content: Type.Optional(
+		Type.String({
+			description: "Required for kind='markdown'|'code'|'diff'|'mermaid'|'html' (omit for table/image/chart)",
+		}),
+	),
+	language: Type.Optional(
+		Type.String({ description: "Optional syntax language hint for kind='code' (e.g. 'ts', 'sql')" }),
+	),
 	headers: Type.Optional(Type.Array(Type.String(), { description: "Required column headers for kind='table'" })),
-	rows: Type.Optional(Type.Array(Type.Array(Type.String()), { description: "Required row cells matching headers for kind='table'" })),
-	src: Type.Optional(Type.String({ description: "Required local image file path or data:image/... URI for kind='image' (no http URLs)" })),
+	rows: Type.Optional(
+		Type.Array(Type.Array(Type.String()), { description: "Required row cells matching headers for kind='table'" }),
+	),
+	src: Type.Optional(
+		Type.String({
+			description: "Required local image file path or data:image/... URI for kind='image' (no http URLs)",
+		}),
+	),
 	alt: Type.Optional(Type.String({ description: "Alt text / TUI label for kind='image'" })),
 	caption: Type.Optional(Type.String({ description: "Optional one-line caption shown beneath the media block" })),
 	chartType: Type.Optional(
-		Type.Union([Type.Literal("bar"), Type.Literal("line")], { description: "Chart style for kind='chart' (default: 'bar')" }),
+		Type.Union([Type.Literal("bar"), Type.Literal("line")], {
+			description: "Chart style for kind='chart' (default: 'bar')",
+		}),
 	),
 	labels: Type.Optional(Type.Array(Type.String(), { description: "Required category/axis labels for kind='chart'" })),
 	series: Type.Optional(
-		Type.Array(InterviewChartSeriesInputSchema, { description: "Required numeric data series matching labels for kind='chart'" }),
+		Type.Array(InterviewChartSeriesInputSchema, {
+			description: "Required numeric data series matching labels for kind='chart'",
+		}),
 	),
-	unit: Type.Optional(Type.String({ description: "Optional unit suffix for kind='chart' values (e.g. 'ms', '%', 'KB')" })),
+	unit: Type.Optional(
+		Type.String({ description: "Optional unit suffix for kind='chart' values (e.g. 'ms', '%', 'KB')" }),
+	),
 });
 
 export const InterviewOptionInputSchema = Type.Object({
 	label: Type.String({
 		minLength: 1,
-		description: "Short display label (1-5 words). Do NOT append '(Recommended)' here; use the question's `recommended` field instead.",
+		description:
+			"Short display label (1-5 words). Do NOT append '(Recommended)' here; use the question's `recommended` field instead.",
 	}),
-	value: Type.Optional(Type.String({ description: "Stable machine value returned on selection (snake_case; defaults to label)" })),
-	description: Type.Optional(
-		Type.String({ description: "One concise sentence explaining the concrete trade-off or consequence if selected (no time estimates)" }),
+	value: Type.Optional(
+		Type.String({ description: "Stable machine value returned on selection (snake_case; defaults to label)" }),
 	),
-	preview: Type.Optional(Type.String({ description: "Optional short code/config snippet shown when this option is focused" })),
+	description: Type.Optional(
+		Type.String({
+			description:
+				"One concise sentence explaining the concrete trade-off or consequence if selected (no time estimates)",
+		}),
+	),
+	preview: Type.Optional(
+		Type.String({ description: "Optional short code/config snippet shown when this option is focused" }),
+	),
 });
 
 export const InterviewQuestionInputSchema = Type.Object({
-	id: Type.String({ minLength: 1, description: "Stable snake_case identifier for mapping answers (e.g. 'cache_backend')" }),
+	id: Type.String({
+		minLength: 1,
+		description: "Stable snake_case identifier for mapping answers (e.g. 'cache_backend')",
+	}),
 	type: InterviewQuestionTypeSchema,
 	label: Type.Optional(
 		Type.String({
@@ -100,15 +124,19 @@ export const InterviewQuestionInputSchema = Type.Object({
 	),
 	question: Type.String({
 		minLength: 1,
-		description: "Single clear, specific question ending with '?' (avoid compound 'A and also B?' questions); or heading for type='info'",
+		description:
+			"Single clear, specific question ending with '?' (avoid compound 'A and also B?' questions); or heading for type='info'",
 	}),
 	context: Type.Optional(
-		Type.String({ description: "Optional 1-2 line constraint or rationale (prefer `media` for tables, diffs, diagrams, or charts)" }),
+		Type.String({
+			description: "Optional 1-2 line constraint or rationale (prefer `media` for tables, diffs, diagrams, or charts)",
+		}),
 	),
 	media: Type.Optional(
 		Type.Array(InterviewMediaInputSchema, {
 			maxItems: MAX_MEDIA_BLOCKS_PER_QUESTION,
-			description: "Optional structured evidence shown inline ('table' for comparisons, 'diff' for patches, 'mermaid' for flows, 'chart' for metrics)",
+			description:
+				"Optional structured evidence shown inline ('table' for comparisons, 'diff' for patches, 'mermaid' for flows, 'chart' for metrics)",
 		}),
 	),
 	options: Type.Optional(
@@ -119,7 +147,8 @@ export const InterviewQuestionInputSchema = Type.Object({
 	),
 	recommended: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "Option value(s) highlighted with a '(Recommended)' badge (put the recommended choice first in `options`)",
+			description:
+				"Option value(s) highlighted with a '(Recommended)' badge (put the recommended choice first in `options`)",
 		}),
 	),
 	allowCustom: Type.Optional(
@@ -138,19 +167,26 @@ export const InterviewQuestionInputSchema = Type.Object({
 	maxSelections: Type.Optional(Type.Number({ minimum: 1, description: "Maximum checked selections for type='multi'" })),
 	placeholder: Type.Optional(Type.String({ description: "Placeholder hint for type='text'" })),
 	defaultValue: Type.Optional(Type.String({ description: "Default string value for type='text'" })),
-	multiline: Type.Optional(Type.Boolean({ description: "Allow Shift+Enter/Alt+Enter multiline input for type='text'" })),
-	confirmLabel: Type.Optional(Type.String({ description: "Positive action label for type='confirm' (default: 'Yes')" })),
+	multiline: Type.Optional(
+		Type.Boolean({ description: "Allow Shift+Enter/Alt+Enter multiline input for type='text'" }),
+	),
+	confirmLabel: Type.Optional(
+		Type.String({ description: "Positive action label for type='confirm' (default: 'Yes')" }),
+	),
 	cancelLabel: Type.Optional(Type.String({ description: "Negative action label for type='confirm' (default: 'No')" })),
 	defaultConfirm: Type.Optional(Type.Boolean({ description: "Highlighted default boolean for type='confirm'" })),
 });
 
 export const INTERVIEW_PARAMS_SCHEMA = Type.Object({
 	title: Type.Optional(Type.String({ description: "Concise title for the questionnaire (e.g. 'Cache Strategy')" })),
-	description: Type.Optional(Type.String({ description: "Optional one-sentence overview of why these decisions are needed" })),
+	description: Type.Optional(
+		Type.String({ description: "Optional one-sentence overview of why these decisions are needed" }),
+	),
 	questions: Type.Array(InterviewQuestionInputSchema, {
 		minItems: 1,
 		maxItems: MAX_INTERVIEW_QUESTIONS,
-		description: "1-4 ordered, orthogonal questions to ask in one batched dialog (prefer 1-3; only exceed 4 for an explicit deep discovery interview)",
+		description:
+			"1-4 ordered, orthogonal questions to ask in one batched dialog (prefer 1-3; only exceed 4 for an explicit deep discovery interview)",
 	}),
 	allowGlobalNote: Type.Optional(
 		Type.Boolean({ description: "Allow attaching an overall note on the review/submit step (default: true)" }),
@@ -467,7 +503,13 @@ function normalizeQuestionType(raw: unknown, hasOptions: boolean, multiSelect = 
 		if (lower === "multi" || lower === "multi_select" || lower === "multiselect" || lower === "checkbox") {
 			return "multi";
 		}
-		if (lower === "single" || lower === "single_select" || lower === "radio" || lower === "select" || lower === "choice") {
+		if (
+			lower === "single" ||
+			lower === "single_select" ||
+			lower === "radio" ||
+			lower === "select" ||
+			lower === "choice"
+		) {
 			return multiSelect ? "multi" : "single";
 		}
 		if (lower === "confirm" || lower === "boolean" || lower === "yes_no" || lower === "yesno") {
@@ -494,7 +536,12 @@ function normalizeMediaInput(raw: unknown): Static<typeof InterviewMediaInputSch
 		const rec = asRecord(item);
 		if (!rec) continue;
 
-		const rawKind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase() : typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
+		const rawKind =
+			typeof rec.kind === "string"
+				? rec.kind.trim().toLowerCase()
+				: typeof rec.type === "string"
+					? rec.type.trim().toLowerCase()
+					: "";
 		let kind: InterviewMediaKind | undefined;
 		if (
 			rawKind === "markdown" ||
@@ -522,10 +569,7 @@ function normalizeMediaInput(raw: unknown): Static<typeof InterviewMediaInputSch
 
 		const title = cleanString(rec.title, 160);
 		const caption = cleanString(rec.caption, 400);
-		const content = cleanString(
-			rec.content ?? rec.mermaid ?? rec.html ?? rec.markdown ?? rec.code ?? rec.diff,
-			24_000,
-		);
+		const content = cleanString(rec.content ?? rec.mermaid ?? rec.html ?? rec.markdown ?? rec.code ?? rec.diff, 24_000);
 		const language = cleanString(rec.language ?? rec.lang, 32);
 		const src = cleanString(rec.src ?? rec.image ?? rec.path, 4_000);
 		const alt = cleanString(rec.alt, 200);
@@ -533,22 +577,20 @@ function normalizeMediaInput(raw: unknown): Static<typeof InterviewMediaInputSch
 		const chartType = rec.chartType === "line" ? "line" : "bar";
 
 		const headers = Array.isArray(rec.headers)
-			? rec.headers
-					.slice(0, 12)
-					.map((h) => (typeof h === "string" ? h.trim().slice(0, 120) : String(h ?? "")))
+			? rec.headers.slice(0, 12).map((h) => (typeof h === "string" ? h.trim().slice(0, 120) : String(h ?? "")))
 			: undefined;
 		const rows = Array.isArray(rec.rows)
-			? rec.rows.slice(0, 40).map((r) =>
-					Array.isArray(r)
-						? r.slice(0, 12).map((c) => (typeof c === "string" ? c.trim().slice(0, 240) : String(c ?? "")))
-						: [],
-				)
+			? rec.rows
+					.slice(0, 40)
+					.map((r) =>
+						Array.isArray(r)
+							? r.slice(0, 12).map((c) => (typeof c === "string" ? c.trim().slice(0, 240) : String(c ?? "")))
+							: [],
+					)
 			: undefined;
 
 		const labels = Array.isArray(rec.labels)
-			? rec.labels
-					.slice(0, 24)
-					.map((l) => (typeof l === "string" ? l.trim().slice(0, 64) : String(l ?? "")))
+			? rec.labels.slice(0, 24).map((l) => (typeof l === "string" ? l.trim().slice(0, 64) : String(l ?? "")))
 			: undefined;
 		const series = Array.isArray(rec.series)
 			? rec.series
@@ -687,9 +729,8 @@ function materializeMediaBlocks(
 	return blocks.length > 0 ? blocks : undefined;
 }
 
-const TRAILING_RECOMMENDED_RE = /\s*[\(\[（【]\s*(?:recommended|推荐)\s*[\)\]）】]\s*$/i;
-const SYNTHETIC_OTHER_LABEL_RE =
-	/^(?:other|custom|none of the above|其他|自定义)(?:\s*[\(\[（:：-].*)?$/i;
+const TRAILING_RECOMMENDED_RE = /\s*[([（【]\s*(?:recommended|推荐)\s*[)\]）】]\s*$/i;
+const SYNTHETIC_OTHER_LABEL_RE = /^(?:other|custom|none of the above|其他|自定义)(?:\s*[([（:：-].*)?$/i;
 
 function stripRecommendedSuffix(raw: string): { label: string; hadSuffix: boolean } {
 	const stripped = raw.replace(TRAILING_RECOMMENDED_RE, "").trim();
@@ -760,9 +801,7 @@ function normalizeRecommendedInput(raw: unknown): string[] | undefined {
 		return cleaned ? [cleaned] : undefined;
 	}
 	if (Array.isArray(raw)) {
-		const list = raw
-			.map((v) => cleanString(v, 400))
-			.filter((v): v is string => Boolean(v));
+		const list = raw.map((v) => cleanString(v, 400)).filter((v): v is string => Boolean(v));
 		return list.length > 0 ? [...new Set(list)] : undefined;
 	}
 	return undefined;
@@ -800,10 +839,7 @@ export function prepareInterviewArguments(raw: unknown): InterviewToolParams {
 		const media = normalizeMediaInput(qRec.media);
 		const explicitRecommended = normalizeRecommendedInput(qRec.recommended) ?? [];
 		const mergedRecommended = [
-			...new Set([
-				...explicitRecommended.map((r) => stripRecommendedSuffix(r).label),
-				...inferredRecommended,
-			]),
+			...new Set([...explicitRecommended.map((r) => stripRecommendedSuffix(r).label), ...inferredRecommended]),
 		];
 		const recommended = mergedRecommended.length > 0 ? mergedRecommended : undefined;
 		const customPlaceholder = cleanString(qRec.customPlaceholder ?? qRec.otherPlaceholder, 200);
@@ -1037,9 +1073,7 @@ export function validateDraftForSubmit(
 			const hasSelection = draft?.singleSelected !== null && draft?.singleSelected !== undefined;
 			const hasCustom = q.allowCustom && customTrimmed.length > 0;
 			if (q.required && !hasSelection && !hasCustom) {
-				errors[q.id] = q.allowCustom
-					? "Select an option or enter a custom answer."
-					: "Select one option.";
+				errors[q.id] = q.allowCustom ? "Select an option or enter a custom answer." : "Select one option.";
 			} else if (hasSelection && !q.options.some((o) => o.value === draft!.singleSelected)) {
 				errors[q.id] = "Selected option is no longer valid.";
 			}
@@ -1090,7 +1124,9 @@ export function buildAnswersFromDrafts(
 		const note = draft.note.trim();
 		const custom = draft.customText.trim();
 		const attachments =
-			q.allowAttachments && draft.attachments.length > 0 ? draft.attachments.slice(0, MAX_ATTACHMENTS_PER_QUESTION) : undefined;
+			q.allowAttachments && draft.attachments.length > 0
+				? draft.attachments.slice(0, MAX_ATTACHMENTS_PER_QUESTION)
+				: undefined;
 
 		if (q.type === "info") {
 			if (note) {

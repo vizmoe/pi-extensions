@@ -24,9 +24,7 @@ const SAMPLE_ENTRIES: MagpieQuotaEntryRaw[] = [
 		name: "ChatGPT",
 		kind: "subscription",
 		plan: "prolite",
-		windows: [
-			{ name: "7 days", used: 88, remaining: 12, resetsAt: "2026-12-10T07:38:49Z", credits: true },
-		],
+		windows: [{ name: "7 days", used: 88, remaining: 12, resetsAt: "2026-12-10T07:38:49Z", credits: true }],
 		balance: "39322.77 credits",
 		readAt: "2026-12-05T18:18:10Z",
 		resets: {
@@ -65,9 +63,30 @@ const SAMPLE_ENTRIES: MagpieQuotaEntryRaw[] = [
 		name: "Antigravity",
 		kind: "subscription",
 		windows: [
-			{ name: "Gemini · 7 days", used: 86, remaining: 14, resetsAt: "2026-12-10T08:34:02Z", pool: "Gemini", aside: true },
-			{ name: "Gemini · 5 hours", used: 80, remaining: 20, resetsAt: "2026-12-05T18:29:06Z", pool: "Gemini", aside: true },
-			{ name: "Claude & GPT · 7 days", used: 10, remaining: 90, resetsAt: "2026-12-10T09:42:37Z", pool: "Claude & GPT", aside: true },
+			{
+				name: "Gemini · 7 days",
+				used: 86,
+				remaining: 14,
+				resetsAt: "2026-12-10T08:34:02Z",
+				pool: "Gemini",
+				aside: true,
+			},
+			{
+				name: "Gemini · 5 hours",
+				used: 80,
+				remaining: 20,
+				resetsAt: "2026-12-05T18:29:06Z",
+				pool: "Gemini",
+				aside: true,
+			},
+			{
+				name: "Claude & GPT · 7 days",
+				used: 10,
+				remaining: 90,
+				resetsAt: "2026-12-10T09:42:37Z",
+				pool: "Claude & GPT",
+				aside: true,
+			},
 			{ name: "Claude & GPT · 5 hours", used: 0, remaining: 100, pool: "Claude & GPT", aside: true },
 		],
 		readAt: "2026-12-05T18:18:13Z",
@@ -218,10 +237,20 @@ describe("Magpie native quota provider", () => {
 			);
 			writeFileSync(
 				join(dir, "usage.jsonl"),
-				[
-					JSON.stringify({ agent: "pi", req: "group/auto-deepseek-flash", provider: "deepseek", response_id: "resp-1" }),
-					JSON.stringify({ agent: "other", req: "group/auto-deepseek-flash", provider: "opencode-go", response_id: "resp-2" }),
-				].join("\n") + "\n",
+				`${[
+					JSON.stringify({
+						agent: "pi",
+						req: "group/auto-deepseek-flash",
+						provider: "deepseek",
+						response_id: "resp-1",
+					}),
+					JSON.stringify({
+						agent: "other",
+						req: "group/auto-deepseek-flash",
+						provider: "opencode-go",
+						response_id: "resp-2",
+					}),
+				].join("\n")}\n`,
 			);
 
 			const parsed = readMagpieRoutingGroups(dir);
@@ -251,10 +280,7 @@ describe("Magpie native quota provider", () => {
 					},
 				}),
 			);
-			writeFileSync(
-				join(dir, "served.json"),
-				JSON.stringify({ "codex@user@example.com": "2026-12-05T18:15:00Z" }),
-			);
+			writeFileSync(join(dir, "served.json"), JSON.stringify({ "codex@user@example.com": "2026-12-05T18:15:00Z" }));
 
 			const entries = readMagpieQuotasFromDisk(dir);
 			assert.equal(entries.length, 1);
@@ -291,10 +317,7 @@ describe("Magpie native quota provider", () => {
 	});
 
 	it("detects Fast Mode capability & active state from Magpie /v1/models, settings.json fastPicks, and direct providers", async () => {
-		assert.equal(
-			resolveMagpieModelsEndpoint("http://127.0.0.1:3425/v1", null),
-			"http://127.0.0.1:3425/v1/models",
-		);
+		assert.equal(resolveMagpieModelsEndpoint("http://127.0.0.1:3425/v1", null), "http://127.0.0.1:3425/v1/models");
 		assert.equal(
 			resolveMagpieModelsEndpoint(undefined, "http://127.0.0.1:3425/v1/magpie/quotas"),
 			"http://127.0.0.1:3425/v1/models",
@@ -347,33 +370,48 @@ describe("Magpie native quota provider", () => {
 				{ supported: true, enabled: true, source: "magpie" },
 			);
 			// Magpie Codex without fastPicks -> supported & disabled
-			assert.deepEqual(
-				resolveModelFastModeCapability({ provider: "magpie", id: "codex/gpt-6-luna" }, capable, picks),
-				{ supported: true, enabled: false, source: "magpie" },
-			);
+			assert.deepEqual(resolveModelFastModeCapability({ provider: "magpie", id: "codex/gpt-6-luna" }, capable, picks), {
+				supported: true,
+				enabled: false,
+				source: "magpie",
+			});
 			// Magpie non-Codex model without service_tiers -> unsupported (hidden)
-			assert.deepEqual(
-				resolveModelFastModeCapability({ provider: "magpie", id: "grok/grok-4.7" }, capable, picks),
-				{ supported: false, enabled: false, source: "magpie" },
-			);
+			assert.deepEqual(resolveModelFastModeCapability({ provider: "magpie", id: "grok/grok-4.7" }, capable, picks), {
+				supported: false,
+				enabled: false,
+				source: "magpie",
+			});
 			assert.deepEqual(
 				resolveModelFastModeCapability({ provider: "magpie", id: "group/auto-deepseek-flash" }, capable, picks),
 				{ supported: false, enabled: false, source: "magpie" },
 			);
 			// Direct openai-codex provider -> supported
 			assert.deepEqual(
-				resolveModelFastModeCapability({ provider: "openai-codex", id: "gpt-6.2-astra", api: "openai-codex-responses" }, undefined, new Set()),
+				resolveModelFastModeCapability(
+					{ provider: "openai-codex", id: "gpt-6.2-astra", api: "openai-codex-responses" },
+					undefined,
+					new Set(),
+				),
 				{ supported: true, enabled: false, source: "default" },
 			);
 			// Direct anthropic provider -> unsupported (hidden)
 			assert.deepEqual(
-				resolveModelFastModeCapability({ provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages" }, undefined, new Set()),
+				resolveModelFastModeCapability(
+					{ provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages" },
+					undefined,
+					new Set(),
+				),
 				{ supported: false, enabled: false, source: "default" },
 			);
 			// Explicit samplingParams.service_tier = "priority" -> supported & enabled
 			assert.deepEqual(
 				resolveModelFastModeCapability(
-					{ provider: "openai", id: "gpt-6.2-astra", api: "openai-responses", samplingParams: { service_tier: "priority" } },
+					{
+						provider: "openai",
+						id: "gpt-6.2-astra",
+						api: "openai-responses",
+						samplingParams: { service_tier: "priority" },
+					},
 					undefined,
 					new Set(),
 				),

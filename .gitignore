@@ -1,5 +1,8 @@
 node_modules/
 dist/
+coverage/
+.scannerwork/
+.ruff_cache/
 .DS_Store
 *.log
 !/scripts/

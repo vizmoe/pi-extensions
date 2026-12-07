@@ -29,8 +29,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from report import render_html_report, render_markdown_report  # noqa: E402
-from scenarios import (  # noqa: E402
+from report import render_html_report, render_markdown_report
+from scenarios import (
     SCENARIO_BY_ID,
     SCENARIOS,
     RunContext,
@@ -38,9 +38,11 @@ from scenarios import (  # noqa: E402
     check_magpie_live,
     select_scenarios_for_files,
 )
-from terminal import detect_rex_font, load_wide_icons  # noqa: E402
+from terminal import detect_rex_font, load_wide_icons
 
-DEFAULT_ARTIFACTS_ROOT = Path.home() / "workspace" / ".artifacts" / "pi-extensions" / "visual-verify"
+DEFAULT_ARTIFACTS_ROOT = (
+    Path.home() / "workspace" / ".artifacts" / "pi-extensions" / "visual-verify"
+)
 
 
 def ensure_renderer_binary() -> Path:
@@ -51,11 +53,12 @@ def ensure_renderer_binary() -> Path:
     bin_path = cache_dir / "render_ansi_png"
 
     needs_build = (
-        not bin_path.exists()
-        or bin_path.stat().st_mtime < swift_src.stat().st_mtime
+        not bin_path.exists() or bin_path.stat().st_mtime < swift_src.stat().st_mtime
     )
     if needs_build:
-        print("Compiling CoreText Retina renderer (render_ansi_png.swift)...", flush=True)
+        print(
+            "Compiling CoreText Retina renderer (render_ansi_png.swift)...", flush=True
+        )
         tmp_bin = cache_dir / f"render_ansi_png.{os.getpid()}"
         subprocess.run(
             ["swiftc", "-O", str(swift_src), "-o", str(tmp_bin)],
@@ -68,8 +71,10 @@ def ensure_renderer_binary() -> Path:
 def get_git_info() -> tuple[str, str, bool, list[str]]:
     def git_out(*args: str) -> str:
         try:
-            return subprocess.check_output(["git", *args], cwd=REPO_ROOT, stderr=subprocess.DEVNULL, text=True).strip()
-        except Exception:
+            return subprocess.check_output(
+                ["git", *args], cwd=REPO_ROOT, stderr=subprocess.DEVNULL, text=True
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
             return ""
 
     branch = git_out("rev-parse", "--abbrev-ref", "HEAD") or "unknown"
@@ -98,14 +103,24 @@ def get_git_info() -> tuple[str, str, bool, list[str]]:
 
 def get_pi_version() -> str:
     try:
-        return subprocess.check_output(["pi", "--version"], stderr=subprocess.DEVNULL, text=True).strip()
-    except Exception:
+        return subprocess.check_output(
+            ["pi", "--version"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
         return "unknown"
 
 
-def run_pixel_diff(renderer_bin: Path, baseline_png: Path, current_png: Path, diff_out: Path) -> dict[str, Any]:
+def run_pixel_diff(
+    renderer_bin: Path, baseline_png: Path, current_png: Path, diff_out: Path
+) -> dict[str, Any]:
     out = subprocess.check_output(
-        [str(renderer_bin), "--diff", str(baseline_png), str(current_png), str(diff_out)],
+        [
+            str(renderer_bin),
+            "--diff",
+            str(baseline_png),
+            str(current_png),
+            str(diff_out),
+        ],
         text=True,
     ).strip()
     return json.loads(out)
@@ -120,12 +135,39 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=f"Run all {len(SCENARIOS)} scenarios ({SCENARIOS[0].id}–{SCENARIOS[-1].id}) regardless of git diff.",
     )
-    p.add_argument("--scenario", "-s", type=str, default="", help="Comma-separated scenario IDs, e.g. S10,S11.")
-    p.add_argument("--baseline", action="store_true", help="Save/update baseline images from this run.")
-    p.add_argument("--workers", "-w", type=int, default=4, help="Parallel worker count (default: 4).")
-    p.add_argument("--out-root", type=Path, default=DEFAULT_ARTIFACTS_ROOT, help="Artifact storage root outside Git.")
-    p.add_argument("--open", action="store_true", help="Open latest/index.html in the default browser after completion.")
-    p.add_argument("--list", action="store_true", help="List available scenarios and exit.")
+    p.add_argument(
+        "--scenario",
+        "-s",
+        type=str,
+        default="",
+        help="Comma-separated scenario IDs, e.g. S10,S11.",
+    )
+    p.add_argument(
+        "--baseline",
+        action="store_true",
+        help="Save/update baseline images from this run.",
+    )
+    p.add_argument(
+        "--workers",
+        "-w",
+        type=int,
+        default=4,
+        help="Parallel worker count (default: 4).",
+    )
+    p.add_argument(
+        "--out-root",
+        type=Path,
+        default=DEFAULT_ARTIFACTS_ROOT,
+        help="Artifact storage root outside Git.",
+    )
+    p.add_argument(
+        "--open",
+        action="store_true",
+        help="Open latest/index.html in the default browser after completion.",
+    )
+    p.add_argument(
+        "--list", action="store_true", help="List available scenarios and exit."
+    )
     return p.parse_args()
 
 
@@ -151,7 +193,10 @@ def main() -> int:
         wanted = [x.strip().upper() for x in args.scenario.split(",") if x.strip()]
         invalid = [x for x in wanted if x not in SCENARIO_BY_ID]
         if invalid:
-            print(f"Unknown scenario ID(s): {', '.join(invalid)}. Valid: {', '.join(SCENARIO_BY_ID)}", file=sys.stderr)
+            print(
+                f"Unknown scenario ID(s): {', '.join(invalid)}. Valid: {', '.join(SCENARIO_BY_ID)}",
+                file=sys.stderr,
+            )
             return 2
         selected: list[ScenarioSpec] = [SCENARIO_BY_ID[x] for x in wanted]
         selection_reason = f"explicit ({', '.join(wanted)})"
@@ -179,8 +224,10 @@ def main() -> int:
     baseline_manifest: dict[str, Any] = {}
     if baseline_manifest_path.exists():
         try:
-            baseline_manifest = json.loads(baseline_manifest_path.read_text(encoding="utf-8"))
-        except Exception:
+            baseline_manifest = json.loads(
+                baseline_manifest_path.read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError):
             baseline_manifest = {}
 
     print(
@@ -219,14 +266,19 @@ def main() -> int:
             diff_info = {
                 **metrics,
                 "baselineImage": f"baseline/{png_name}",
-                "diffImage": f"diffs/{spec.slug}_diff.png" if metrics.get("diffImageWritten") else None,
+                "diffImage": f"diffs/{spec.slug}_diff.png"
+                if metrics.get("diffImageWritten")
+                else None,
             }
 
         status_icon = "PASS" if passed else "FAIL"
         diff_note = ""
         if diff_info:
             diff_note = f"  diff={diff_info['diffPercent']:.2f}%"
-        print(f"  [{status_icon}] {spec.id} {spec.title:<32} ({dur:.1f}s){diff_note}", flush=True)
+        print(
+            f"  [{status_icon}] {spec.id} {spec.title:<32} ({dur:.1f}s){diff_note}",
+            flush=True,
+        )
 
         return {
             "id": spec.id,
@@ -280,7 +332,9 @@ def main() -> int:
             "fontSize": font_size,
             "scenarios": sorted(p.stem for p in baseline_img_dir.glob("*.png")),
         }
-        baseline_manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        baseline_manifest_path.write_text(
+            json.dumps(manifest, indent=2), encoding="utf-8"
+        )
 
     run_meta: dict[str, Any] = {
         "timestamp": ts_human,
@@ -296,9 +350,18 @@ def main() -> int:
         "baselineSha": baseline_manifest.get("gitSha"),
     }
 
-    (run_dir / "results.json").write_text(json.dumps({"meta": run_meta, "results": ordered_results}, indent=2, ensure_ascii=False), encoding="utf-8")
-    (run_dir / "report.md").write_text(render_markdown_report(run_meta, ordered_results), encoding="utf-8")
-    (run_dir / "index.html").write_text(render_html_report(run_meta, ordered_results), encoding="utf-8")
+    (run_dir / "results.json").write_text(
+        json.dumps(
+            {"meta": run_meta, "results": ordered_results}, indent=2, ensure_ascii=False
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "report.md").write_text(
+        render_markdown_report(run_meta, ordered_results), encoding="utf-8"
+    )
+    (run_dir / "index.html").write_text(
+        render_html_report(run_meta, ordered_results), encoding="utf-8"
+    )
 
     # Atomically update `latest` symlink -> `runs/<ts>-<sha>`
     latest_link = out_root / "latest"
@@ -310,7 +373,9 @@ def main() -> int:
 
     passed = sum(1 for r in ordered_results if r["passed"])
     failed = len(ordered_results) - passed
-    print(f"\nDone in {total_dur:.1f}s — {passed}/{len(ordered_results)} passed, {failed} failed.")
+    print(
+        f"\nDone in {total_dur:.1f}s — {passed}/{len(ordered_results)} passed, {failed} failed."
+    )
     if baseline_updated:
         action = "updated" if args.baseline else f"seeded ({seeded_count} missing)"
         print(f"Baseline {action}: {baseline_dir}")

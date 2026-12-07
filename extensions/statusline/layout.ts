@@ -119,7 +119,7 @@ function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment 
 }
 
 function buildThinkingSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment | undefined {
-	if (!snap.model || !snap.model.reasoning) return undefined;
+	if (!snap.model?.reasoning) return undefined;
 	const level = snap.model.thinkingLevel;
 	const color = thinkingThemeColor(level);
 	const icon = thinkingIcon(level);
@@ -197,9 +197,7 @@ function buildFastModeSegment(
 	cfg: StatuslineConfig["fastMode"],
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.fastMode?.supported) return undefined;
-	const icon = snap.fastMode.enabled
-		? paintTone(theme, "amber", ICONS.fastModeOn)
-		: theme.fg("dim", ICONS.fastModeOff);
+	const icon = snap.fastMode.enabled ? paintTone(theme, "amber", ICONS.fastModeOn) : theme.fg("dim", ICONS.fastModeOff);
 	return {
 		id: "fast_mode",
 		priority: 4,
@@ -457,7 +455,8 @@ function buildExecutionSegment(
 	const e = snap.execution;
 	const elapsed = formatElapsed(e.startedAtMs, snap.nowMs);
 	const userRounds = showRounds ? snap.sessionTotal.userRounds : undefined;
-	const roundPrefix = userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
+	const roundPrefix =
+		userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
 	const turnPrefix = e.turnNumber > 0 ? `${theme.fg("text", `${e.turnNumber}t`)} ` : "";
 
 	let icon: string = ICONS.spinner;
@@ -574,7 +573,8 @@ function buildLastRoundSegment(
 	const icon = theme.fg("mdLink", ICONS.lastRound);
 	const gap = iconGap(ICONS.lastRound);
 	const userRounds = showRounds ? snap.sessionTotal.userRounds : undefined;
-	const roundPrefix = userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
+	const roundPrefix =
+		userRounds && userRounds > 0 ? `${theme.fg("syntaxVariable", `R${userRounds}`)}${renderSep(theme)}` : "";
 	const costStr = paintTone(theme, costTone(r.cost, "round"), formatCost(r.cost));
 	const durStr = cfg.showDuration && r.durationMs ? formatDurationCompact(r.durationMs) : "";
 	const durPart = durStr ? ` ${theme.fg("dim", durStr)}` : "";
@@ -583,8 +583,7 @@ function buildLastRoundSegment(
 		r.toolErrors && r.toolErrors > 0
 			? ` ${paintTone(theme, "amber", iconLabel(ICONS.warning, `${r.toolErrors} err`))}`
 			: "";
-	const toolErrCompact =
-		r.toolErrors && r.toolErrors > 0 ? ` ${paintTone(theme, "amber", `${r.toolErrors}e`)}` : "";
+	const toolErrCompact = r.toolErrors && r.toolErrors > 0 ? ` ${paintTone(theme, "amber", `${r.toolErrors}e`)}` : "";
 
 	let outcomeMark = "";
 	if (r.outcome === "truncated") {
@@ -650,11 +649,7 @@ function buildRoundsSegment(
 	};
 }
 
-function buildBtwSegment(
-	theme: Theme,
-	snap: StatusSnapshot,
-	zone: RowZone = "right",
-): RenderedSegment | undefined {
+function buildBtwSegment(theme: Theme, snap: StatusSnapshot, zone: RowZone = "right"): RenderedSegment | undefined {
 	const s = snap.sessionTotal;
 	const streaming = s.btwStreaming ?? 0;
 	const unread = s.btwUnread ?? 0;
@@ -740,7 +735,11 @@ function buildCwdSegment(theme: Theme, snap: StatusSnapshot, enabled: boolean): 
 	};
 }
 
-function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConfig["git"]): RenderedSegment | undefined {
+function buildGitSegment(
+	theme: Theme,
+	snap: StatusSnapshot,
+	cfg: StatuslineConfig["git"],
+): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.git.isRepo || !snap.git.branch) return undefined;
 	const g = snap.git;
 	const branch = snap.git.branch;
@@ -773,7 +772,8 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 	const compactParts: string[] = [];
 	if (g.conflicted > 0) compactParts.push(theme.fg("error", iconLabel(ICONS.warning, String(g.conflicted))));
 	else if (dirtyTotal > 0) compactParts.push(paintTone(theme, "amber", iconLabel(ICONS.unstaged, String(dirtyTotal))));
-	if (cfg.showAheadBehind && g.ahead > 0) compactParts.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
+	if (cfg.showAheadBehind && g.ahead > 0)
+		compactParts.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
 	if (cfg.showAheadBehind && g.behind > 0) {
 		compactParts.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
 	}
@@ -830,7 +830,8 @@ function buildGitSegment(theme: Theme, snap: StatusSnapshot, cfg: StatuslineConf
 
 function formatCompactSubagentAction(item: SubagentTaskItem): string | undefined {
 	if (item.state === "attention" && item.statusNote) return item.statusNote;
-	if (item.progressText) return item.progressText.length > 26 ? `${item.progressText.slice(0, 23)}...` : item.progressText;
+	if (item.progressText)
+		return item.progressText.length > 26 ? `${item.progressText.slice(0, 23)}...` : item.progressText;
 	if (item.currentTool) {
 		const raw = item.currentToolArgs ? `${item.currentTool} ${item.currentToolArgs}` : item.currentTool;
 		return raw.length > 24 ? `${raw.slice(0, 21)}...` : raw;
@@ -956,7 +957,9 @@ function buildSchedulesSegment(
 			full: countdown
 				? `${icon}${gap}${countStr} ${theme.fg("dim", ICONS.sep)} ${paintTone(theme, timeTone, countdown)}`
 				: `${icon}${gap}${countStr}`,
-			compact: countdown ? `${icon}${gap}${countStr} ${paintTone(theme, timeTone, countdown)}` : `${icon}${gap}${countStr}`,
+			compact: countdown
+				? `${icon}${gap}${countStr} ${paintTone(theme, timeTone, countdown)}`
+				: `${icon}${gap}${countStr}`,
 			minimal: `${icon}${gap}${countStr}`,
 		},
 	};
@@ -980,10 +983,7 @@ function normalizeModelComparable(raw: string): { vendor?: string; slug: string 
 }
 
 /** Management by exception: surface a subagent's model badge only when it diverges from the parent session model. */
-export function subagentUsesDifferentModel(
-	subModel: string | undefined,
-	parent: ModelSnapshot | undefined,
-): boolean {
+export function subagentUsesDifferentModel(subModel: string | undefined, parent: ModelSnapshot | undefined): boolean {
 	if (!subModel) return false;
 	if (!parent) return true;
 	const sub = normalizeModelComparable(subModel);
@@ -1436,9 +1436,7 @@ function buildExtensionStatusesSegment(
 	enabled: boolean,
 ): RenderedSegment | undefined {
 	if (!enabled || snap.extensionStatuses.length === 0) return undefined;
-	const cleaned = snap.extensionStatuses
-		.map(([, text]) => sanitizeStatusText(text))
-		.filter((t) => t.length > 0);
+	const cleaned = snap.extensionStatuses.map(([, text]) => sanitizeStatusText(text)).filter((t) => t.length > 0);
 	if (cleaned.length === 0) return undefined;
 
 	const icon = theme.fg("muted", ICONS.plugin);
@@ -1591,9 +1589,7 @@ function packRow(
 	const innerWidth = totalWidth - outerPad * 2;
 	if (innerWidth <= 0) return { line: "", hitBoxes: [] };
 
-	const prepared = interaction?.flash
-		? segments.map((s) => applyFlashToSegment(theme, s, interaction))
-		: segments;
+	const prepared = interaction?.flash ? segments.map((s) => applyFlashToSegment(theme, s, interaction)) : segments;
 
 	let left: ActiveItem[] = prepared.filter((s) => s.zone === "left").map((seg) => ({ seg, tierIdx: 0 }));
 	let center: ActiveItem[] = prepared.filter((s) => s.zone === "center").map((seg) => ({ seg, tierIdx: 0 }));
@@ -1771,7 +1767,9 @@ export function renderStatuslineWithLayout(
 	if (effectiveMaxLines <= 1) {
 		// Single-line compact mode: inline compact subagent summary on the same line
 		const execution = buildExecutionSegment(theme, snap, config.execution, config.sessionTotal.enabled, "center");
-		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "center");
+		const lastRound = execution
+			? undefined
+			: buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "center");
 		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
@@ -1809,7 +1807,9 @@ export function renderStatuslineWithLayout(
 		// Row 4+ (Subagents & Schedules): active/retained task rows + dedicated schedule row
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 		const execution = buildExecutionSegment(theme, snap, config.execution, config.sessionTotal.enabled, "left");
-		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "left");
+		const lastRound = execution
+			? undefined
+			: buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "left");
 		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "left");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "left");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "left");
@@ -1817,14 +1817,20 @@ export function renderStatuslineWithLayout(
 		const sessionTotal = buildSessionTotalSegment(theme, snap, config.sessionTotal, "right");
 
 		rows.push([model, thinking, context, fastMode, quota].filter((s): s is RenderedSegment => s !== undefined));
-		rows.push([execution, lastRound, rounds, ttft, tps, btwBadge, sessionTotal].filter((s): s is RenderedSegment => s !== undefined));
+		rows.push(
+			[execution, lastRound, rounds, ttft, tps, btwBadge, sessionTotal].filter(
+				(s): s is RenderedSegment => s !== undefined,
+			),
+		);
 		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	} else {
 		// Balanced 2-line base mode (`layout: "balanced"` or explicit `maxLines: 2`) + Row 3+ dynamic subagent & schedule rows
 		// Line 1: [Left] Model · Thinking · Context [· Fast]   [Center] Execution / Last Round (R<N> · ...) · TTFT · tok/s · BTW · Session Total   [Right] Quota
 		// Line 2: [Left] Dir · Git                             [Right] Extensions
 		const execution = buildExecutionSegment(theme, snap, config.execution, config.sessionTotal.enabled, "center");
-		const lastRound = execution ? undefined : buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "center");
+		const lastRound = execution
+			? undefined
+			: buildLastRoundSegment(theme, snap, config.lastRound, config.sessionTotal.enabled, "center");
 		const rounds = execution || lastRound ? undefined : buildRoundsSegment(theme, snap, config.sessionTotal, "center");
 		const ttft = buildTtftSegment(theme, snap, config.ttft, "center");
 		const tps = buildTokensPerSecondSegment(theme, snap, config.tokensPerSecond, "center");
@@ -1833,9 +1839,20 @@ export function renderStatuslineWithLayout(
 		const quota = buildQuotaSegment(theme, snap, config.quota, "right");
 
 		rows.push(
-			[model, thinking, context, fastMode, execution, lastRound, rounds, ttft, tps, btwBadge, sessionTotal, quota].filter(
-				(s): s is RenderedSegment => s !== undefined,
-			),
+			[
+				model,
+				thinking,
+				context,
+				fastMode,
+				execution,
+				lastRound,
+				rounds,
+				ttft,
+				tps,
+				btwBadge,
+				sessionTotal,
+				quota,
+			].filter((s): s is RenderedSegment => s !== undefined),
 		);
 		rows.push([cwd, git, extensions].filter((s): s is RenderedSegment => s !== undefined));
 	}

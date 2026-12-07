@@ -1,15 +1,21 @@
 {
   "name": "pi-extensions",
   "version": "0.1.0",
-  "description": "Minimalist, zero-subprocess, responsive multi-line statusline extension for Pi coding agent (v1.8+) with native Magpie and built-in provider quota support.",
+  "description": "Zero-subprocess extensions for Pi coding agent (v1.8+): minimalist statusline with Magpie & built-in quotas, prefix-sharing pi-btw modal workspace, and terminal-first pi-interview structured elicitation.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vizmoe/pi-extensions.git"
+  },
   "keywords": [
     "pi-package",
     "pi-extension",
     "pi",
     "statusline",
-    "footer",
+    "btw",
+    "interview",
+    "glimpse",
     "magpie",
     "quota"
   ],
@@ -26,18 +32,27 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint && ruff check scripts/visual-verify",
+    "lint:fix": "biome check --write && ruff check --fix scripts/visual-verify",
+    "format": "biome format --write && ruff format scripts/visual-verify",
+    "format:check": "biome format && ruff format --check scripts/visual-verify",
     "test": "node --test tests/*.test.ts",
-    "check": "npm run typecheck && npm test",
+    "test:coverage": "node -e \"import('node:fs').then(f=>f.mkdirSync('coverage',{recursive:true}))\" && node --experimental-test-coverage --test-coverage-include='extensions/**' --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info --test tests/*.test.ts",
+    "secrets:scan": "gitleaks dir . --config .gitleaks.toml --redact=100 --no-banner && gitleaks git . --config .gitleaks.toml --redact=100 --no-banner --log-opts=--all",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm test",
     "verify:visual": "python3 scripts/visual-verify/run.py",
     "verify:visual:all": "python3 scripts/visual-verify/run.py --all",
     "verify:visual:baseline": "python3 scripts/visual-verify/run.py --all --baseline"
   },
   "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
     "@earendil-works/pi-ai": "1.8.0",
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.8.0",

@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import vm from "node:vm";
-import {
-	buildGlimpseHtml,
-	parseGlimpseGuestMessage,
-	safeJsonForScript,
-} from "../extensions/interview/glimpse-html.ts";
+import { buildGlimpseHtml, parseGlimpseGuestMessage, safeJsonForScript } from "../extensions/interview/glimpse-html.ts";
 import { MAX_TEXT_LENGTH, normalizeInterviewRequest } from "../extensions/interview/schema.ts";
 import { createInitialModel } from "../extensions/interview/state.ts";
 
@@ -168,7 +164,14 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 
 		const runGuestWithKey = (
 			transport: "glimpse" | "web",
-			evInit: { key: string; code?: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean },
+			evInit: {
+				key: string;
+				code?: string;
+				metaKey?: boolean;
+				ctrlKey?: boolean;
+				altKey?: boolean;
+				shiftKey?: boolean;
+			},
 		) => {
 			const { html } = buildGlimpseHtml(model, { transport, webToken: "tok" });
 			const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
@@ -258,6 +261,9 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 
 		const wWeb = runGuestWithKey("web", { key: "w", code: "KeyW", metaKey: true });
 		assert.equal(wWeb.prevented, false);
-		assert.equal(wWeb.sent.some((m) => (m as { type?: string }).type === "close_window"), false);
+		assert.equal(
+			wWeb.sent.some((m) => (m as { type?: string }).type === "close_window"),
+			false,
+		);
 	});
 });

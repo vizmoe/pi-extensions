@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { SubagentCostSnapshot } from "../extensions/statusline/types.ts";
 import {
 	applySubagentCostOverlay,
 	computeLastRoundUsage,
@@ -9,7 +10,6 @@ import {
 	computeSessionUsage,
 	UsageTracker,
 } from "../extensions/statusline/usage.ts";
-import type { SubagentCostSnapshot } from "../extensions/statusline/types.ts";
 
 function makeUsage(input: number, output: number, cacheRead: number, cacheWrite: number, totalCost: number) {
 	return {
@@ -571,7 +571,9 @@ describe("usage accounting & tokens_per_second", () => {
 				usage: makeUsage(10_000, 2_000, 0, 0, 1.0),
 				details: {
 					mode: "single",
-					results: [{ agent: "worker", usage: { input: 10_000, output: 2_000, cacheRead: 0, cacheWrite: 0, cost: 1.0 } }],
+					results: [
+						{ agent: "worker", usage: { input: 10_000, output: 2_000, cacheRead: 0, cacheWrite: 0, cost: 1.0 } },
+					],
 				},
 			},
 		} as unknown as SessionEntry;
@@ -605,7 +607,13 @@ describe("usage accounting & tokens_per_second", () => {
 				usage: makeUsage(3_000, 600, 0, 0, 0.3),
 				details: {
 					mode: "single",
-					results: [{ agent: "scout", runId: "run-fg-b", usage: { input: 3_000, output: 600, cacheRead: 0, cacheWrite: 0, cost: 0.3 } }],
+					results: [
+						{
+							agent: "scout",
+							runId: "run-fg-b",
+							usage: { input: 3_000, output: 600, cacheRead: 0, cacheWrite: 0, cost: 0.3 },
+						},
+					],
 				},
 			},
 		} as unknown as SessionEntry;
@@ -628,7 +636,9 @@ describe("usage accounting & tokens_per_second", () => {
 					completions: [
 						{
 							runId: "run-waited",
-							results: [{ agent: "tester", usage: { input: 1_200, output: 300, cacheRead: 0, cacheWrite: 0, cost: 0.12 } }],
+							results: [
+								{ agent: "tester", usage: { input: 1_200, output: 300, cacheRead: 0, cacheWrite: 0, cost: 0.12 } },
+							],
 						},
 					],
 				},
@@ -663,7 +673,10 @@ describe("usage accounting & tokens_per_second", () => {
 				runs: 1,
 			},
 			inFlightAsync: [
-				{ runId: "run-async-1", usage: { input: 5_000, output: 1_000, cacheRead: 0, cacheWrite: 0, cost: 0.5, runs: 1 } },
+				{
+					runId: "run-async-1",
+					usage: { input: 5_000, output: 1_000, cacheRead: 0, cacheWrite: 0, cost: 0.5, runs: 1 },
+				},
 				{ runId: "run-waited", usage: { input: 1_200, output: 300, cacheRead: 0, cacheWrite: 0, cost: 0.12, runs: 1 } },
 				{ runId: "run-live-2", usage: { input: 800, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0.04, runs: 1 } },
 			],
@@ -677,7 +690,10 @@ describe("usage accounting & tokens_per_second", () => {
 		// + rpcDelta async-1 (0.50) + live fg (0.02) + live async-2 (0.04) = 2.23
 		assert.ok(Math.abs(overlaid.cost - 2.23) < 1e-9, `Expected cost 2.23, got ${overlaid.cost}`);
 		// Expected subagent cost: 2.23 - 0.20 (parent) = 2.03
-		assert.ok(Math.abs(overlaid.subagentCost - 2.03) < 1e-9, `Expected subagentCost 2.03, got ${overlaid.subagentCost}`);
+		assert.ok(
+			Math.abs(overlaid.subagentCost - 2.03) < 1e-9,
+			`Expected subagentCost 2.03, got ${overlaid.subagentCost}`,
+		);
 		// Expected subagent runs: branchA(1) + native(1) + branchB(1) + bg_wait(1) + rpcDelta(1) + liveFg(1) + liveAsync2(1) = 7
 		assert.equal(overlaid.subagentRuns, 7);
 		// Expected input: 2000(parent) + 10000(A) + 500(native) + 3000(B) + 1200(wait) + 5000(async1) + 400(fg) + 800(live2) = 22900

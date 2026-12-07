@@ -277,8 +277,7 @@ export class LoopbackWebSurface {
 					res.end(JSON.stringify({ ok: false, error: "Invalid message payload" }));
 					return;
 				}
-				const isTerminal =
-					parsed.type === "submit" || parsed.type === "cancel" || parsed.type === "decline";
+				const isTerminal = parsed.type === "submit" || parsed.type === "cancel" || parsed.type === "decline";
 				res.writeHead(200, {
 					"Content-Type": "application/json; charset=utf-8",
 					...(isTerminal ? { Connection: "close" } : {}),

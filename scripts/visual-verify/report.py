@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import html
 import json
-from pathlib import Path
 from typing import Any
 
 
-def render_markdown_report(run_meta: dict[str, Any], results: list[dict[str, Any]]) -> str:
+def render_markdown_report(
+    run_meta: dict[str, Any], results: list[dict[str, Any]]
+) -> str:
     passed = sum(1 for r in results if r["passed"])
     failed = len(results) - passed
-    changed = sum(1 for r in results if (r.get("diff") or {}).get("changedPixels", 0) > 0)
+    changed = sum(
+        1 for r in results if (r.get("diff") or {}).get("changedPixels", 0) > 0
+    )
 
     lines: list[str] = [
         "# Pi Extensions Visual Verification Report",
@@ -25,7 +28,7 @@ def render_markdown_report(run_meta: dict[str, Any], results: list[dict[str, Any
         f"- **Font**: `{run_meta['fontName']} {run_meta['fontSize']:g}pt` (2x Retina CoreText)",
         f"- **Selection**: {run_meta['selectionReason']}",
         f"- **Summary**: **{passed}/{len(results)} passed**, {failed} failed, {changed} pixel-changed vs baseline ({run_meta['durationSec']:.1f}s)",
-        f"- **Interactive Gallery**: [index.html](index.html)",
+        "- **Interactive Gallery**: [index.html](index.html)",
         "",
         "| ID | Scenario | Width | Audits | Diff vs Baseline | Time |",
         "|---|---|---:|---|---:|---:|",
@@ -35,7 +38,9 @@ def render_markdown_report(run_meta: dict[str, Any], results: list[dict[str, Any
         audit_badge = "PASS" if r["passed"] else "FAIL"
         diff = r.get("diff")
         if not diff:
-            diff_str = "baseline seeded" if run_meta.get("baselineUpdated") else "no baseline"
+            diff_str = (
+                "baseline seeded" if run_meta.get("baselineUpdated") else "no baseline"
+            )
         elif diff["changedPixels"] == 0:
             diff_str = "0.00% (identical)"
         else:
@@ -48,26 +53,30 @@ def render_markdown_report(run_meta: dict[str, Any], results: list[dict[str, Any
     lines.append("")
 
     for r in results:
-        lines.extend([
-            "---",
-            "",
-            f"## {r['id']} · {r['title']} (`{r['cols']} cols`)",
-            "",
-            f"{r['subtitle']} — {r['notes']}",
-            "",
-            f"![{r['id']} {r['title']}]({r['image']})",
-            "",
-        ])
+        lines.extend(
+            [
+                "---",
+                "",
+                f"## {r['id']} · {r['title']} (`{r['cols']} cols`)",
+                "",
+                f"{r['subtitle']} — {r['notes']}",
+                "",
+                f"![{r['id']} {r['title']}]({r['image']})",
+                "",
+            ]
+        )
         diff = r.get("diff")
         if diff and diff.get("diffImage"):
-            lines.extend([
-                f"<details><summary>Pixel Diff vs Baseline ({diff['diffPercent']:.2f}% · {diff['changedPixels']} px)</summary>",
-                "",
-                f"![{r['id']} Diff]({diff['diffImage']})",
-                "",
-                "</details>",
-                "",
-            ])
+            lines.extend(
+                [
+                    f"<details><summary>Pixel Diff vs Baseline ({diff['diffPercent']:.2f}% · {diff['changedPixels']} px)</summary>",
+                    "",
+                    f"![{r['id']} Diff]({diff['diffImage']})",
+                    "",
+                    "</details>",
+                    "",
+                ]
+            )
         checks_str = " · ".join(
             f"{'PASS' if c['ok'] else 'FAIL'} {c['label']} ({c['detail']})"
             for c in r["checks"]
@@ -89,13 +98,18 @@ def render_html_report(run_meta: dict[str, Any], results: list[dict[str, Any]]) 
     passed = sum(1 for r in results if r["passed"])
     failed = len(results) - passed
     changed_det = sum(
-        1 for r in results
+        1
+        for r in results
         if r["deterministic"] and (r.get("diff") or {}).get("changedPixels", 0) > 0
     )
-    changed_any = sum(1 for r in results if (r.get("diff") or {}).get("changedPixels", 0) > 0)
+    changed_any = sum(
+        1 for r in results if (r.get("diff") or {}).get("changedPixels", 0) > 0
+    )
 
     all_tags = sorted({t for r in results for t in r.get("tags", [])})
-    payload_json = json.dumps({"meta": run_meta, "results": results}, ensure_ascii=False).replace("</", "<\\/")
+    payload_json = json.dumps(
+        {"meta": run_meta, "results": results}, ensure_ascii=False
+    ).replace("</", "<\\/")
 
     tag_buttons = "\n".join(
         f'<button class="chip" data-filter="tag:{html.escape(t)}">{html.escape(t)}</button>'
@@ -117,7 +131,7 @@ def render_html_report(run_meta: dict[str, Any], results: list[dict[str, Any]]) 
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Pi Extensions Visual Verify · {html.escape(run_meta['gitSha'])}</title>
+<title>Pi Extensions Visual Verify · {html.escape(run_meta["gitSha"])}</title>
 <style>
   :root {{
     --bg: #12100f;
@@ -468,23 +482,23 @@ def render_html_report(run_meta: dict[str, Any], results: list[dict[str, Any]]) 
   <div class="header-top">
     <div class="title-wrap">
       <h1>Pi Extensions Visual Verification</h1>
-      <span class="sha">{html.escape(run_meta['gitBranch'])} @ {html.escape(run_meta['gitSha'])}</span>
-      {'<span class="dirty">dirty working tree</span>' if run_meta['gitDirty'] else ''}
+      <span class="sha">{html.escape(run_meta["gitBranch"])} @ {html.escape(run_meta["gitSha"])}</span>
+      {'<span class="dirty">dirty working tree</span>' if run_meta["gitDirty"] else ""}
     </div>
     <div class="meta-line">
-      <span>pi {html.escape(run_meta['piVersion'])}</span>
-      <span>{html.escape(run_meta['fontName'])} {run_meta['fontSize']:g}pt @2x</span>
+      <span>pi {html.escape(run_meta["piVersion"])}</span>
+      <span>{html.escape(run_meta["fontName"])} {run_meta["fontSize"]:g}pt @2x</span>
       <span>{baseline_note}</span>
-      <span>{run_meta['durationSec']:.1f}s</span>
-      <span>{html.escape(run_meta['timestamp'])}</span>
+      <span>{run_meta["durationSec"]:.1f}s</span>
+      <span>{html.escape(run_meta["timestamp"])}</span>
     </div>
   </div>
   <div class="toolbar">
     <div class="stats">
-      <span class="stat {'ok' if failed == 0 else 'fail'}">{passed}/{len(results)} passed</span>
-      {'<span class="stat fail">' + str(failed) + ' failed</span>' if failed > 0 else ''}
-      <span class="stat {'warn' if changed_det > 0 else 'ok'}">{changed_any} changed ({changed_det} deterministic)</span>
-      <span class="stat">{html.escape(run_meta['selectionReason'])}</span>
+      <span class="stat {"ok" if failed == 0 else "fail"}">{passed}/{len(results)} passed</span>
+      {'<span class="stat fail">' + str(failed) + " failed</span>" if failed > 0 else ""}
+      <span class="stat {"warn" if changed_det > 0 else "ok"}">{changed_any} changed ({changed_det} deterministic)</span>
+      <span class="stat">{html.escape(run_meta["selectionReason"])}</span>
     </div>
     <div class="filters" id="filters">
       <button class="chip active" data-filter="all">All ({len(results)})</button>

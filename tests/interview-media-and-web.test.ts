@@ -45,8 +45,7 @@ import { InterviewTuiComponent } from "../extensions/interview/tui-surface.ts";
 import { LoopbackWebSurface } from "../extensions/interview/web-surface.ts";
 
 // Minimal valid 1x1 transparent PNG
-const TINY_PNG_BASE64 =
-	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const TINY_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 function loadDarkTheme(): Theme {
 	const raw = JSON.parse(
@@ -167,7 +166,11 @@ describe("Glimpse floating/noDock window defaults, rich media resolution, and mu
 						label: "Overview",
 						question: "System architecture and benchmark context",
 						media: [
-							{ kind: "markdown", title: "Summary", content: "## Goals\n- Keep zero subprocess\n- Support **offline** diagrams" },
+							{
+								kind: "markdown",
+								title: "Summary",
+								content: "## Goals\n- Keep zero subprocess\n- Support **offline** diagrams",
+							},
 							{ kind: "mermaid", title: "Flow", content: "graph LR\n  Client[Client] --> Cache[Cache] --> DB[DB]" },
 							{
 								kind: "table",
@@ -207,7 +210,9 @@ describe("Glimpse floating/noDock window defaults, rich media resolution, and mu
 			const mermaidBlock = overviewMedia.find((m) => m.kind === "mermaid");
 			assert.ok(mermaidBlock && mermaidBlock.kind === "mermaid" && (mermaidBlock.asciiLines?.length ?? 0) > 0);
 			const imgBlock = overviewMedia.find((m) => m.kind === "image");
-			assert.ok(imgBlock && imgBlock.kind === "image" && imgBlock.resolvedDataUri?.startsWith("data:image/png;base64,"));
+			assert.ok(
+				imgBlock && imgBlock.kind === "image" && imgBlock.resolvedDataUri?.startsWith("data:image/png;base64,"),
+			);
 
 			// Info panel does not count toward answerable questions
 			assert.equal(countAnswerableQuestions(resolved), 1);
@@ -228,7 +233,11 @@ describe("Glimpse floating/noDock window defaults, rich media resolution, and mu
 
 			// Full TUI component renders info tab + media cleanly
 			const comp = new InterviewTuiComponent({
-				tui: { mode: "fullscreen", terminal: { columns: 100, rows: 32, write() {} }, requestRender() {} } as unknown as TUI,
+				tui: {
+					mode: "fullscreen",
+					terminal: { columns: 100, rows: 32, write() {} },
+					requestRender() {},
+				} as unknown as TUI,
 				theme: DARK_THEME,
 				initialModel: model,
 				callbacks: { dispatch() {}, onOpenGlimpse() {}, onOpenWeb() {} },
@@ -339,7 +348,9 @@ describe("Pure-Node loopback HTTP/SSE Web surface and remote SSH tunnel support"
 			hasUI: true,
 			ui: {
 				theme: DARK_THEME,
-				custom<T>(factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void }): Promise<T> {
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+				): Promise<T> {
 					return new Promise<T>((resolve) => {
 						mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
 							mounted?.dispose?.();

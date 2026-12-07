@@ -12,9 +12,10 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from terminal import (
     MockMagpieServer,
@@ -88,11 +89,14 @@ class RunContext:
 # Deterministic Fixtures (Mock Magpie, Rich Pi v3 Session, Git Worktree Sandbox)
 # ---------------------------------------------------------------------------
 
+
 def check_magpie_live() -> bool:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:3425/v1/magpie/quotas", timeout=0.8) as resp:
+        with urllib.request.urlopen(
+            "http://127.0.0.1:3425/v1/magpie/quotas", timeout=0.8
+        ) as resp:
             return resp.status == 200
-    except Exception:
+    except (OSError, urllib.error.URLError):
         return False
 
 
@@ -113,78 +117,190 @@ def make_codex_payload(
                         "name": "7d",
                         "used": used_pct,
                         "remaining": 100 - used_pct,
-                        "resetsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + reset_delta_ms) / 1000)),
+                        "resetsAt": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ",
+                            time.gmtime((now_ms + reset_delta_ms) / 1000),
+                        ),
                         "credits": True,
                     }
                 ],
                 "balance": "39,200 credits",
                 "resets": {
                     "count": 2,
-                    "until": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + exp_delta_ms) / 1000)),
+                    "until": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime((now_ms + exp_delta_ms) / 1000),
+                    ),
                 },
             }
         ]
     }
 
 
-def write_rich_session(path: Path, cwd: str, session_name: str | None = "refactor-auth") -> None:
+def write_rich_session(
+    path: Path, cwd: str, session_name: str | None = "refactor-auth"
+) -> None:
     ts1 = "2026-12-05T23:05:00.000Z"
     ts2 = "2026-12-05T23:06:12.000Z"
     ts3 = "2026-12-05T23:07:30.000Z"
     ts4 = "2026-12-05T23:08:05.000Z"
     entries: list[dict[str, Any]] = [
-        {"type": "session", "version": 3, "id": "test-rich-session-01", "timestamp": ts1, "cwd": cwd},
-        {"type": "model_change", "id": "e1", "parentId": None, "timestamp": ts1, "provider": "magpie", "modelId": "codex/gpt-6.2-astra"},
-        {"type": "thinking_level_change", "id": "e2", "parentId": "e1", "timestamp": ts1, "thinkingLevel": "max"},
+        {
+            "type": "session",
+            "version": 3,
+            "id": "test-rich-session-01",
+            "timestamp": ts1,
+            "cwd": cwd,
+        },
+        {
+            "type": "model_change",
+            "id": "e1",
+            "parentId": None,
+            "timestamp": ts1,
+            "provider": "magpie",
+            "modelId": "codex/gpt-6.2-astra",
+        },
+        {
+            "type": "thinking_level_change",
+            "id": "e2",
+            "parentId": "e1",
+            "timestamp": ts1,
+            "thinkingLevel": "max",
+        },
     ]
     parent = "e2"
     if session_name:
-        entries.append({"type": "session_info", "id": "e3", "parentId": parent, "timestamp": ts1, "name": session_name})
+        entries.append(
+            {
+                "type": "session_info",
+                "id": "e3",
+                "parentId": parent,
+                "timestamp": ts1,
+                "name": session_name,
+            }
+        )
         parent = "e3"
-    entries.extend([
-        {
-            "type": "message", "id": "e4", "parentId": parent, "timestamp": ts2,
-            "message": {"role": "user", "content": [{"type": "text", "text": "Audit git worktree support"}], "timestamp": 1796511972000},
-        },
-        {
-            "type": "message", "id": "e5", "parentId": "e4", "timestamp": ts2,
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "Completed initial worktree audit."}],
-                "api": "openai-responses", "provider": "magpie", "model": "codex/gpt-6.2-astra",
-                "stopReason": "stop", "timestamp": 1796511980000, "durationMs": 14200,
-                "usage": {
-                    "input": 82000, "output": 940, "cacheRead": 118000, "cacheWrite": 4200, "totalTokens": 205140,
-                    "cost": {"input": 1.12, "output": 0.14, "cacheRead": 0.48, "cacheWrite": 0.06, "total": 1.80},
+    entries.extend(
+        [
+            {
+                "type": "message",
+                "id": "e4",
+                "parentId": parent,
+                "timestamp": ts2,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Audit git worktree support"}],
+                    "timestamp": 1796511972000,
                 },
             },
-        },
-        {
-            "type": "usage", "id": "e6", "parentId": "e5", "timestamp": ts3,
-            "kind": "subagent", "provider": "magpie", "model": "codex/gpt-6.2-astra",
-            "usage": {
-                "input": 12400, "output": 620, "cacheRead": 28000, "cacheWrite": 0, "totalTokens": 41020,
-                "cost": {"input": 0.09, "output": 0.03, "cacheRead": 0.02, "cacheWrite": 0, "total": 0.14},
-            },
-        },
-        {
-            "type": "message", "id": "e7", "parentId": "e6", "timestamp": ts4,
-            "message": {"role": "user", "content": [{"type": "text", "text": "Implement first-class worktree support"}], "timestamp": 1796512085000},
-        },
-        {
-            "type": "message", "id": "e8", "parentId": "e7", "timestamp": ts4,
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "Implemented worktree metadata and recursive watching."}],
-                "api": "openai-responses", "provider": "magpie", "model": "codex/gpt-6.2-astra",
-                "stopReason": "stop", "timestamp": 1796512092000, "durationMs": 6593,
-                "usage": {
-                    "input": 18297, "output": 451, "cacheRead": 215800, "cacheWrite": 0, "totalTokens": 234548,
-                    "cost": {"input": 0.182, "output": 0.042, "cacheRead": 0.088, "cacheWrite": 0, "total": 0.312},
+            {
+                "type": "message",
+                "id": "e5",
+                "parentId": "e4",
+                "timestamp": ts2,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Completed initial worktree audit."}
+                    ],
+                    "api": "openai-responses",
+                    "provider": "magpie",
+                    "model": "codex/gpt-6.2-astra",
+                    "stopReason": "stop",
+                    "timestamp": 1796511980000,
+                    "durationMs": 14200,
+                    "usage": {
+                        "input": 82000,
+                        "output": 940,
+                        "cacheRead": 118000,
+                        "cacheWrite": 4200,
+                        "totalTokens": 205140,
+                        "cost": {
+                            "input": 1.12,
+                            "output": 0.14,
+                            "cacheRead": 0.48,
+                            "cacheWrite": 0.06,
+                            "total": 1.80,
+                        },
+                    },
                 },
             },
-        },
-    ])
+            {
+                "type": "usage",
+                "id": "e6",
+                "parentId": "e5",
+                "timestamp": ts3,
+                "kind": "subagent",
+                "provider": "magpie",
+                "model": "codex/gpt-6.2-astra",
+                "usage": {
+                    "input": 12400,
+                    "output": 620,
+                    "cacheRead": 28000,
+                    "cacheWrite": 0,
+                    "totalTokens": 41020,
+                    "cost": {
+                        "input": 0.09,
+                        "output": 0.03,
+                        "cacheRead": 0.02,
+                        "cacheWrite": 0,
+                        "total": 0.14,
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "e7",
+                "parentId": "e6",
+                "timestamp": ts4,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Implement first-class worktree support",
+                        }
+                    ],
+                    "timestamp": 1796512085000,
+                },
+            },
+            {
+                "type": "message",
+                "id": "e8",
+                "parentId": "e7",
+                "timestamp": ts4,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Implemented worktree metadata and recursive watching.",
+                        }
+                    ],
+                    "api": "openai-responses",
+                    "provider": "magpie",
+                    "model": "codex/gpt-6.2-astra",
+                    "stopReason": "stop",
+                    "timestamp": 1796512092000,
+                    "durationMs": 6593,
+                    "usage": {
+                        "input": 18297,
+                        "output": 451,
+                        "cacheRead": 215800,
+                        "cacheWrite": 0,
+                        "totalTokens": 234548,
+                        "cost": {
+                            "input": 0.182,
+                            "output": 0.042,
+                            "cacheRead": 0.088,
+                            "cacheWrite": 0,
+                            "total": 0.312,
+                        },
+                    },
+                },
+            },
+        ]
+    )
     path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
 
 
@@ -201,28 +317,55 @@ def build_git_worktree_sandbox(base: Path) -> tuple[Path, Path, Path]:
     run_git(str(main_repo), "add", "app.ts")
     run_git(str(main_repo), "commit", "-m", "init", commit_date="2026-12-05T12:00:00Z")
 
-    run_git(str(main_repo), "worktree", "add", "-b", "feat/auth-flow", "--track", str(wt_auth), "main")
+    run_git(
+        str(main_repo),
+        "worktree",
+        "add",
+        "-b",
+        "feat/auth-flow",
+        "--track",
+        str(wt_auth),
+        "main",
+    )
     (wt_auth / "auth.ts").write_text("export const auth = true;\n", encoding="utf-8")
     run_git(str(wt_auth), "add", "auth.ts")
-    run_git(str(wt_auth), "commit", "-m", "wt ahead 1", commit_date="2026-12-05T12:01:00Z")
+    run_git(
+        str(wt_auth), "commit", "-m", "wt ahead 1", commit_date="2026-12-05T12:01:00Z"
+    )
 
     (main_repo / "m1.ts").write_text("1\n", encoding="utf-8")
     run_git(str(main_repo), "add", "m1.ts")
-    run_git(str(main_repo), "commit", "-m", "main +1", commit_date="2026-12-05T12:02:00Z")
+    run_git(
+        str(main_repo), "commit", "-m", "main +1", commit_date="2026-12-05T12:02:00Z"
+    )
     (main_repo / "app.ts").write_text("export const v = 2;\n", encoding="utf-8")
     run_git(str(main_repo), "add", "app.ts")
-    run_git(str(main_repo), "commit", "-m", "main +2", commit_date="2026-12-05T12:03:00Z")
+    run_git(
+        str(main_repo), "commit", "-m", "main +2", commit_date="2026-12-05T12:03:00Z"
+    )
 
     (wt_auth / "staged.ts").write_text("staged\n", encoding="utf-8")
     run_git(str(wt_auth), "add", "staged.ts")
-    (wt_auth / "auth.ts").write_text("export const auth = 'modified';\n", encoding="utf-8")
+    (wt_auth / "auth.ts").write_text(
+        "export const auth = 'modified';\n", encoding="utf-8"
+    )
     (wt_auth / "scratch.tmp").write_text("untracked\n", encoding="utf-8")
     run_git(str(main_repo), "worktree", "lock", str(wt_auth))
 
-    run_git(str(main_repo), "worktree", "add", "-b", "fix/conflict", str(wt_conflict), "HEAD~2")
+    run_git(
+        str(main_repo),
+        "worktree",
+        "add",
+        "-b",
+        "fix/conflict",
+        str(wt_conflict),
+        "HEAD~2",
+    )
     (wt_conflict / "app.ts").write_text("export const v = 999;\n", encoding="utf-8")
     run_git(str(wt_conflict), "add", "app.ts")
-    run_git(str(wt_conflict), "commit", "-m", "diverge", commit_date="2026-12-05T12:04:00Z")
+    run_git(
+        str(wt_conflict), "commit", "-m", "diverge", commit_date="2026-12-05T12:04:00Z"
+    )
     try:
         run_git(str(wt_conflict), "merge", "main")
     except subprocess.CalledProcessError:
@@ -245,11 +388,19 @@ def build_clean_demo_repo(base: Path) -> Path:
 # Individual Scenario Runners (S01 – S17)
 # ---------------------------------------------------------------------------
 
+
 def _run_s01(ctx: RunContext) -> dict[str, Any]:
     tmp = Path(tempfile.mkdtemp(prefix="pi-vv-s01-"))
     srv: MockMagpieServer | None = None
     try:
-        extra_args = ["--no-session", "--no-extensions", "--model", "magpie/codex/gpt-6.2-astra", "--thinking", "max"]
+        extra_args = [
+            "--no-session",
+            "--no-extensions",
+            "--model",
+            "magpie/codex/gpt-6.2-astra",
+            "--thinking",
+            "max",
+        ]
         env_ov: dict[str, str] | None = None
         note = "Live Magpie gateway + real pi-extensions repo"
         if not ctx.magpie_live:
@@ -259,7 +410,14 @@ def _run_s01(ctx: RunContext) -> dict[str, Any]:
             env_ov = {"PI_CODING_AGENT_DIR": str(adir)}
             note = "Mock Magpie fallback (gateway offline) + real pi-extensions repo"
 
-        sc, rc = run_pi_pty(str(ctx.repo_root), str(ctx.repo_root), 160, 22, extra_args=extra_args, env_overrides=env_ov)
+        sc, rc = run_pi_pty(
+            str(ctx.repo_root),
+            str(ctx.repo_root),
+            160,
+            22,
+            extra_args=extra_args,
+            env_overrides=env_ov,
+        )
         t0, t1 = find_editor_and_footer_bounds(sc)
         f0, f1 = find_footer_bounds(sc)
         footer_rows = sc.slice_rows(f0, f1)
@@ -304,9 +462,23 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
             encoding="utf-8",
         )
         sc, rc = run_pi_pty(
-            str(ctx.repo_root), str(demo_repo), 180, 22,
-            extra_args=["--no-extensions", "--agent-dir", str(adir), "-e", str(sub_ext), "--session", str(rich_sess)],
-            env_overrides={"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"},
+            str(ctx.repo_root),
+            str(demo_repo),
+            180,
+            22,
+            extra_args=[
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "-e",
+                str(sub_ext),
+                "--session",
+                str(rich_sess),
+            ],
+            env_overrides={
+                "PI_CODING_AGENT_DIR": str(adir),
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            },
             settle_sec=2.8,
         )
         t0, t1 = find_editor_and_footer_bounds(sc)
@@ -320,12 +492,24 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
         )
         checks = audit_footer_grids([(180, footer_rows)], ctx.wide_icons, rc)
         row0_text = sc.row_text(f0) if f1 > f0 else ""
-        checks.append({
-            "id": "fast_mode_on",
-            "label": "Fast Mode filled lightning on Codex",
-            "ok": ("· \U000F0241" in row0_text) and ("\U000F06D5" not in row0_text) and ("fast" not in row0_text.lower()) and ("\uF066" not in row0_text),
-            "detail": "Row 1 shows filled lightning Fast Mode and omits autoCompact" if ("· \U000F0241" in row0_text and "\U000F06D5" not in row0_text and "fast" not in row0_text.lower() and "\uF066" not in row0_text) else f"row0={row0_text!r}",
-        })
+        checks.append(
+            {
+                "id": "fast_mode_on",
+                "label": "Fast Mode filled lightning on Codex",
+                "ok": ("· \U000f0241" in row0_text)
+                and ("\U000f06d5" not in row0_text)
+                and ("fast" not in row0_text.lower())
+                and ("\uf066" not in row0_text),
+                "detail": "Row 1 shows filled lightning Fast Mode and omits autoCompact"
+                if (
+                    "· \U000f0241" in row0_text
+                    and "\U000f06d5" not in row0_text
+                    and "fast" not in row0_text.lower()
+                    and "\uf066" not in row0_text
+                )
+                else f"row0={row0_text!r}",
+            }
+        )
         return {
             "footerLines": [sc.row_text(r) for r in range(f0, f1)],
             "exitCode": rc,
@@ -339,8 +523,18 @@ def _run_s02(ctx: RunContext) -> dict[str, Any]:
 
 def _run_s03(ctx: RunContext) -> dict[str, Any]:
     sc, rc = run_pi_pty(
-        str(ctx.repo_root), str(ctx.repo_root), 160, 22,
-        extra_args=["--no-session", "--no-extensions", "--model", "magpie/group/auto-deepseek-flash", "--thinking", "high"],
+        str(ctx.repo_root),
+        str(ctx.repo_root),
+        160,
+        22,
+        extra_args=[
+            "--no-session",
+            "--no-extensions",
+            "--model",
+            "magpie/group/auto-deepseek-flash",
+            "--thinking",
+            "high",
+        ],
     )
     t0, t1 = find_editor_and_footer_bounds(sc)
     f0, f1 = find_footer_bounds(sc)
@@ -353,12 +547,16 @@ def _run_s03(ctx: RunContext) -> dict[str, Any]:
     )
     checks = audit_footer_grids([(160, footer_rows)], ctx.wide_icons, rc)
     row0_text = sc.row_text(f0) if f1 > f0 else ""
-    checks.append({
-        "id": "fast_mode_hidden",
-        "label": "Fast Mode hidden on unsupported",
-        "ok": ("\U000F0241" not in row0_text) and ("\U000F06D5" not in row0_text),
-        "detail": "group/auto-deepseek-flash omits Fast Mode" if ("\U000F0241" not in row0_text and "\U000F06D5" not in row0_text) else f"unexpected fast icon in {row0_text!r}",
-    })
+    checks.append(
+        {
+            "id": "fast_mode_hidden",
+            "label": "Fast Mode hidden on unsupported",
+            "ok": ("\U000f0241" not in row0_text) and ("\U000f06d5" not in row0_text),
+            "detail": "group/auto-deepseek-flash omits Fast Mode"
+            if ("\U000f0241" not in row0_text and "\U000f06d5" not in row0_text)
+            else f"unexpected fast icon in {row0_text!r}",
+        }
+    )
     return {
         "footerLines": [sc.row_text(r) for r in range(f0, f1)],
         "exitCode": rc,
@@ -376,8 +574,22 @@ def _run_s04(ctx: RunContext) -> dict[str, Any]:
         common = ["--no-session", "--no-extensions", "--agent-dir", str(adir)]
         env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
 
-        s_main, rc1 = run_pi_pty(str(ctx.repo_root), str(main_repo), 160, 16, extra_args=common, env_overrides=env)
-        s_wt, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 160, 16, extra_args=common, env_overrides=env)
+        s_main, rc1 = run_pi_pty(
+            str(ctx.repo_root),
+            str(main_repo),
+            160,
+            16,
+            extra_args=common,
+            env_overrides=env,
+        )
+        s_wt, rc2 = run_pi_pty(
+            str(ctx.repo_root),
+            str(wt_auth),
+            160,
+            16,
+            extra_args=common,
+            env_overrides=env,
+        )
         mf0, mf1 = find_footer_bounds(s_main)
         wf0, wf1 = find_footer_bounds(s_wt)
         m_rows = s_main.slice_rows(mf0, mf1)
@@ -387,15 +599,24 @@ def _run_s04(ctx: RunContext) -> dict[str, Any]:
             title="S04 · Git Worktree States (Main Repo vs Locked Local-Tracking Worktree)",
             subtitle="pi 1.8.0 · 160 cols · Real git worktree + remote=. ahead/behind + lock",
             sections=[
-                {"label": "1) Main Checkout (alpha-repo · 2 active linked worktrees attached)", "rows": m_rows},
-                {"label": "2) Linked Worktree (wt-auth · feat/auth-flow tracking main · locked · +1 ~1 ?1 ↑1 ↓2)", "rows": w_rows},
+                {
+                    "label": "1) Main Checkout (alpha-repo · 2 active linked worktrees attached)",
+                    "rows": m_rows,
+                },
+                {
+                    "label": "2) Linked Worktree (wt-auth · feat/auth-flow tracking main · locked · +1 ~1 ?1 ↑1 ↓2)",
+                    "rows": w_rows,
+                },
             ],
         )
         rc = max(rc1, rc2)
         return {
-            "footerLines": [s_main.row_text(r) for r in range(mf0, mf1)] + [s_wt.row_text(r) for r in range(wf0, wf1)],
+            "footerLines": [s_main.row_text(r) for r in range(mf0, mf1)]
+            + [s_wt.row_text(r) for r in range(wf0, wf1)],
             "exitCode": rc,
-            "checks": audit_footer_grids([(160, m_rows), (160, w_rows)], ctx.wide_icons, rc),
+            "checks": audit_footer_grids(
+                [(160, m_rows), (160, w_rows)], ctx.wide_icons, rc
+            ),
             "notes": "Main checkout shows linked worktree count; locked worktree shows repo name, count, lock, and local tracking ahead/behind",
         }
     finally:
@@ -412,10 +633,24 @@ def _run_s05(ctx: RunContext) -> dict[str, Any]:
         common = ["--no-session", "--no-extensions", "--agent-dir", str(adir)]
         env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
 
-        s_conf, rc1 = run_pi_pty(str(ctx.repo_root), str(wt_conflict), 160, 16, extra_args=common, env_overrides=env)
+        s_conf, rc1 = run_pi_pty(
+            str(ctx.repo_root),
+            str(wt_conflict),
+            160,
+            16,
+            extra_args=common,
+            env_overrides=env,
+        )
         run_git(str(wt_conflict), "merge", "--abort")
         run_git(str(wt_conflict), "checkout", "--detach", "HEAD")
-        s_det, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_conflict), 160, 16, extra_args=common, env_overrides=env)
+        s_det, rc2 = run_pi_pty(
+            str(ctx.repo_root),
+            str(wt_conflict),
+            160,
+            16,
+            extra_args=common,
+            env_overrides=env,
+        )
 
         cf0, cf1 = find_footer_bounds(s_conf)
         df0, df1 = find_footer_bounds(s_det)
@@ -426,15 +661,24 @@ def _run_s05(ctx: RunContext) -> dict[str, Any]:
             title="S05 · Git Worktree Edge States (Merge Conflict & Detached HEAD)",
             subtitle="pi 1.8.0 · 160 cols · Real MERGE_HEAD conflict + detached commit icon",
             sections=[
-                {"label": "1) Active Merge Conflict in Linked Worktree (MERGE + conflict count)", "rows": c_rows},
-                {"label": "2) Detached HEAD in Linked Worktree (detached commit icon + short SHA)", "rows": d_rows},
+                {
+                    "label": "1) Active Merge Conflict in Linked Worktree (MERGE + conflict count)",
+                    "rows": c_rows,
+                },
+                {
+                    "label": "2) Detached HEAD in Linked Worktree (detached commit icon + short SHA)",
+                    "rows": d_rows,
+                },
             ],
         )
         rc = max(rc1, rc2)
         return {
-            "footerLines": [s_conf.row_text(r) for r in range(cf0, cf1)] + [s_det.row_text(r) for r in range(df0, df1)],
+            "footerLines": [s_conf.row_text(r) for r in range(cf0, cf1)]
+            + [s_det.row_text(r) for r in range(df0, df1)],
             "exitCode": rc,
-            "checks": audit_footer_grids([(160, c_rows), (160, d_rows)], ctx.wide_icons, rc),
+            "checks": audit_footer_grids(
+                [(160, c_rows), (160, d_rows)], ctx.wide_icons, rc
+            ),
             "notes": "Red error styling for MERGE conflict + amber detached HEAD commit icon with calibrated spacing",
         }
     finally:
@@ -456,8 +700,18 @@ def _run_s06(ctx: RunContext) -> dict[str, Any]:
         max_rc = 0
         for lvl in levels:
             sc, rc = run_pi_pty(
-                str(ctx.repo_root), str(demo_repo), 140, 16,
-                extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "--thinking", lvl],
+                str(ctx.repo_root),
+                str(demo_repo),
+                140,
+                16,
+                extra_args=[
+                    "--no-session",
+                    "--no-extensions",
+                    "--agent-dir",
+                    str(adir),
+                    "--thinking",
+                    lvl,
+                ],
                 env_overrides=env,
                 settle_sec=2.1,
             )
@@ -491,23 +745,62 @@ def _run_s07(ctx: RunContext) -> dict[str, Any]:
         hour_ms = 3_600_000
         day_ms = 24 * hour_ms
         cases = [
-            ("> 7 days (10d) · Blue (`mdLink`) · Healthy 72% remaining", 10 * day_ms + 2 * hour_ms + 1_800_000, 28, 4 * day_ms + 1_800_000, None),
-            ("> 48h & <= 7d (5d) · Amber · Constrained 18% remaining (reset in 12h amber)", 5 * day_ms + 2 * hour_ms + 1_800_000, 82, 12 * hour_ms + 1_800_000, None),
-            ("> 0 & <= 48h (18h) · Red (`error`) · Critical 6% remaining (reset in 1h green relief)", 18 * hour_ms + 1_800_000, 94, 1 * hour_ms + 630_000, None),
-            ("Quota `used%` mode (`/statusline quota used`) · 94% used + 18h red banked reset", 18 * hour_ms + 1_800_000, 94, 4 * day_ms + 1_800_000, {"quota": {"display": "used"}}),
+            (
+                "> 7 days (10d) · Blue (`mdLink`) · Healthy 72% remaining",
+                10 * day_ms + 2 * hour_ms + 1_800_000,
+                28,
+                4 * day_ms + 1_800_000,
+                None,
+            ),
+            (
+                "> 48h & <= 7d (5d) · Amber · Constrained 18% remaining (reset in 12h amber)",
+                5 * day_ms + 2 * hour_ms + 1_800_000,
+                82,
+                12 * hour_ms + 1_800_000,
+                None,
+            ),
+            (
+                "> 0 & <= 48h (18h) · Red (`error`) · Critical 6% remaining (reset in 1h green relief)",
+                18 * hour_ms + 1_800_000,
+                94,
+                1 * hour_ms + 630_000,
+                None,
+            ),
+            (
+                "Quota `used%` mode (`/statusline quota used`) · 94% used + 18h red banked reset",
+                18 * hour_ms + 1_800_000,
+                94,
+                4 * day_ms + 1_800_000,
+                {"quota": {"display": "used"}},
+            ),
         ]
         sections: list[dict[str, Any]] = []
         batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
         lines: list[str] = []
         max_rc = 0
         for label, exp_d, used_p, rst_d, extra_cfg in cases:
-            srv = MockMagpieServer(make_codex_payload(used_pct=used_p, reset_delta_ms=rst_d, exp_delta_ms=exp_d))
+            srv = MockMagpieServer(
+                make_codex_payload(
+                    used_pct=used_p, reset_delta_ms=rst_d, exp_delta_ms=exp_d
+                )
+            )
             try:
                 adir = make_temp_agent_dir(tmp, srv.url, extra_cfg)
                 sc, rc = run_pi_pty(
-                    str(ctx.repo_root), str(demo_repo), 160, 16,
-                    extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)],
-                    env_overrides={"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"},
+                    str(ctx.repo_root),
+                    str(demo_repo),
+                    160,
+                    16,
+                    extra_args=[
+                        "--no-session",
+                        "--no-extensions",
+                        "--agent-dir",
+                        str(adir),
+                    ],
+                    env_overrides={
+                        "PI_CODING_AGENT_DIR": str(adir),
+                        "GIT_CONFIG_GLOBAL": "/dev/null",
+                    },
                     settle_sec=2.3,
                 )
                 max_rc = max(max_rc, rc)
@@ -542,32 +835,81 @@ def _run_s08(ctx: RunContext) -> dict[str, Any]:
         adir = make_temp_agent_dir(tmp, srv.url)
         rich_sess = tmp / "rich_wt.jsonl"
         write_rich_session(rich_sess, str(wt_auth), session_name="wt-auth")
-        common = ["--no-extensions", "--agent-dir", str(adir), "--session", str(rich_sess)]
+        common = [
+            "--no-extensions",
+            "--agent-dir",
+            str(adir),
+            "--session",
+            str(rich_sess),
+        ]
         env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
 
-        s_auto, rc1 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, settle_sec=2.6)
-        s_bal, rc2 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode balanced\r")], settle_sec=2.4)
-        s_cmp, rc3 = run_pi_pty(str(ctx.repo_root), str(wt_auth), 140, 18, extra_args=common, env_overrides=env, commands=[(1.0, "/statusline mode compact\r")], settle_sec=2.4)
+        s_auto, rc1 = run_pi_pty(
+            str(ctx.repo_root),
+            str(wt_auth),
+            140,
+            18,
+            extra_args=common,
+            env_overrides=env,
+            settle_sec=2.6,
+        )
+        s_bal, rc2 = run_pi_pty(
+            str(ctx.repo_root),
+            str(wt_auth),
+            140,
+            18,
+            extra_args=common,
+            env_overrides=env,
+            commands=[(1.0, "/statusline mode balanced\r")],
+            settle_sec=2.4,
+        )
+        s_cmp, rc3 = run_pi_pty(
+            str(ctx.repo_root),
+            str(wt_auth),
+            140,
+            18,
+            extra_args=common,
+            env_overrides=env,
+            commands=[(1.0, "/statusline mode compact\r")],
+            settle_sec=2.4,
+        )
 
         af0, af1 = find_footer_bounds(s_auto)
         bf0, bf1 = find_footer_bounds(s_bal)
         cf0, cf1 = find_footer_bounds(s_cmp)
-        c_rows, b_rows, a_rows = s_cmp.slice_rows(cf0, cf1), s_bal.slice_rows(bf0, bf1), s_auto.slice_rows(af0, af1)
+        c_rows, b_rows, a_rows = (
+            s_cmp.slice_rows(cf0, cf1),
+            s_bal.slice_rows(bf0, bf1),
+            s_auto.slice_rows(af0, af1),
+        )
         ctx.render_png(
             "s08_layout_modes.png",
             title="S08 · Interactive Layout Modes (compact / balanced / auto 3-row)",
             subtitle="pi 1.8.0 · 140 cols · Live `/statusline mode` switching",
             sections=[
-                {"label": "1) compact (1 line via `/statusline mode compact`)", "rows": c_rows},
-                {"label": "2) balanced (2 lines via `/statusline mode balanced`)", "rows": b_rows},
-                {"label": "3) auto (3 stratified lines · default with dedicated Telemetry row)", "rows": a_rows},
+                {
+                    "label": "1) compact (1 line via `/statusline mode compact`)",
+                    "rows": c_rows,
+                },
+                {
+                    "label": "2) balanced (2 lines via `/statusline mode balanced`)",
+                    "rows": b_rows,
+                },
+                {
+                    "label": "3) auto (3 stratified lines · default with dedicated Telemetry row)",
+                    "rows": a_rows,
+                },
             ],
         )
         rc = max(rc1, rc2, rc3)
         return {
-            "footerLines": [s_cmp.row_text(r) for r in range(cf0, cf1)] + [s_bal.row_text(r) for r in range(bf0, bf1)] + [s_auto.row_text(r) for r in range(af0, af1)],
+            "footerLines": [s_cmp.row_text(r) for r in range(cf0, cf1)]
+            + [s_bal.row_text(r) for r in range(bf0, bf1)]
+            + [s_auto.row_text(r) for r in range(af0, af1)],
             "exitCode": rc,
-            "checks": audit_footer_grids([(140, c_rows), (140, b_rows), (140, a_rows)], ctx.wide_icons, rc),
+            "checks": audit_footer_grids(
+                [(140, c_rows), (140, b_rows), (140, a_rows)], ctx.wide_icons, rc
+            ),
             "notes": "Live PTY stdin `/statusline mode compact` (1 line), `balanced` (2 lines), and `auto` default (3 stratified lines)",
         }
     finally:
@@ -583,7 +925,13 @@ def _run_s09(ctx: RunContext) -> dict[str, Any]:
         adir = make_temp_agent_dir(tmp, srv.url)
         rich_sess = tmp / "rich_wt.jsonl"
         write_rich_session(rich_sess, str(wt_auth), session_name="wt-auth")
-        common = ["--no-extensions", "--agent-dir", str(adir), "--session", str(rich_sess)]
+        common = [
+            "--no-extensions",
+            "--agent-dir",
+            str(adir),
+            "--session",
+            str(rich_sess),
+        ]
         env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
 
         widths = [160, 120, 88, 64, 52]
@@ -592,7 +940,15 @@ def _run_s09(ctx: RunContext) -> dict[str, Any]:
         lines: list[str] = []
         max_rc = 0
         for w in widths:
-            sc, rc = run_pi_pty(str(ctx.repo_root), str(wt_auth), w, 20, extra_args=common, env_overrides=env, settle_sec=2.3)
+            sc, rc = run_pi_pty(
+                str(ctx.repo_root),
+                str(wt_auth),
+                w,
+                20,
+                extra_args=common,
+                env_overrides=env,
+                settle_sec=2.3,
+            )
             max_rc = max(max_rc, rc)
             f0, f1 = find_footer_bounds(sc)
             rows_slice = sc.slice_rows(f0, f1)
@@ -604,7 +960,12 @@ def _run_s09(ctx: RunContext) -> dict[str, Any]:
                     row_copy.append({"ch": "▏", "fg": [72, 66, 64]})
                     row_copy.extend({"ch": " "} for _ in range(160 - w - 1))
                 padded_rows.append(row_copy)
-            sections.append({"label": f"Width = {w} cols (live PTY TIOCSWINSZ = 20×{w})", "rows": padded_rows})
+            sections.append(
+                {
+                    "label": f"Width = {w} cols (live PTY TIOCSWINSZ = 20×{w})",
+                    "rows": padded_rows,
+                }
+            )
             for r in range(f0, f1):
                 lines.append(f"[{w}] {sc.row_text(r)}")
         ctx.render_png(
@@ -637,26 +998,111 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
         d1, d2, d3, d4, d5 = [tmp / f"run-{i}" for i in range(1, 6)]
         for d in (d1, d2, d3, d4, d5):
             d.mkdir()
-        (d1 / "status.json").write_text(json.dumps({
-            "runId": "r1", "mode": "chain", "chainStepCount": 3, "state": "running", "startedAt": now_ms - 134_000,
-            "steps": [{"childId": "r1-c", "agent": "tester", "description": "Run integration test suite", "status": "running", "currentTool": "bash", "currentToolArgs": "npm test"}],
-        }), encoding="utf-8")
-        (d2 / "status.json").write_text(json.dumps({
-            "runId": "r2", "mode": "single", "state": "running", "startedAt": now_ms - 18_000,
-            "steps": [{"childId": "r2-c", "agent": "scout", "label": "review-auth", "model": "anthropic/claude-sonnet-4-5", "description": "Audit OAuth token refresh and session boundaries", "status": "running", "currentTool": "read", "currentToolArgs": "/repo/src/auth/token.ts"}],
-        }), encoding="utf-8")
-        (d3 / "status.json").write_text(json.dumps({
-            "runId": "r3", "mode": "single", "state": "running", "startedAt": now_ms - 42_000,
-            "steps": [{"childId": "r3-c", "agent": "reviewer", "phase": "audit", "model": "codex/gpt-6.2-astra", "description": "Check worktree concurrency and watcher races", "status": "running", "progressText": "Found 2 lock ordering issues"}],
-        }), encoding="utf-8")
-        (d4 / "status.json").write_text(json.dumps({
-            "runId": "r4", "mode": "single", "state": "running", "startedAt": now_ms - 12_000,
-            "steps": [{"childId": "r4-c", "agent": "docs", "description": "Update README", "status": "pending"}],
-        }), encoding="utf-8")
-        (d5 / "status.json").write_text(json.dumps({
-            "runId": "r5", "mode": "single", "state": "running", "startedAt": now_ms - 9_000,
-            "steps": [{"childId": "r5-c", "agent": "linter", "description": "Verify formatting", "status": "running"}],
-        }), encoding="utf-8")
+        (d1 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r1",
+                    "mode": "chain",
+                    "chainStepCount": 3,
+                    "state": "running",
+                    "startedAt": now_ms - 134_000,
+                    "steps": [
+                        {
+                            "childId": "r1-c",
+                            "agent": "tester",
+                            "description": "Run integration test suite",
+                            "status": "running",
+                            "currentTool": "bash",
+                            "currentToolArgs": "npm test",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d2 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r2",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now_ms - 18_000,
+                    "steps": [
+                        {
+                            "childId": "r2-c",
+                            "agent": "scout",
+                            "label": "review-auth",
+                            "model": "anthropic/claude-sonnet-4-5",
+                            "description": "Audit OAuth token refresh and session boundaries",
+                            "status": "running",
+                            "currentTool": "read",
+                            "currentToolArgs": "/repo/src/auth/token.ts",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d3 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r3",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now_ms - 42_000,
+                    "steps": [
+                        {
+                            "childId": "r3-c",
+                            "agent": "reviewer",
+                            "phase": "audit",
+                            "model": "codex/gpt-6.2-astra",
+                            "description": "Check worktree concurrency and watcher races",
+                            "status": "running",
+                            "progressText": "Found 2 lock ordering issues",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d4 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r4",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now_ms - 12_000,
+                    "steps": [
+                        {
+                            "childId": "r4-c",
+                            "agent": "docs",
+                            "description": "Update README",
+                            "status": "pending",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d5 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r5",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now_ms - 9_000,
+                    "steps": [
+                        {
+                            "childId": "r5-c",
+                            "agent": "linter",
+                            "description": "Verify formatting",
+                            "status": "running",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
 
         em_active = tmp / "em_active.mjs"
         em_active.write_text(
@@ -693,14 +1139,63 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
             encoding="utf-8",
         )
 
-        s_busy, rc1 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em_active)], env_overrides=env, settle_sec=2.6)
-        s_done, rc2 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em_done)], env_overrides=env, settle_sec=2.6)
-        s_narrow, rc3 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 88, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em_active)], env_overrides=env, settle_sec=2.6)
+        s_busy, rc1 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            156,
+            20,
+            extra_args=[
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "-e",
+                str(em_active),
+            ],
+            env_overrides=env,
+            settle_sec=2.6,
+        )
+        s_done, rc2 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            156,
+            20,
+            extra_args=[
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "-e",
+                str(em_done),
+            ],
+            env_overrides=env,
+            settle_sec=2.6,
+        )
+        s_narrow, rc3 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            88,
+            20,
+            extra_args=[
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "-e",
+                str(em_active),
+            ],
+            env_overrides=env,
+            settle_sec=2.6,
+        )
 
         bf0, bf1 = find_footer_bounds(s_busy)
         df0, df1 = find_footer_bounds(s_done)
         nf0, nf1 = find_footer_bounds(s_narrow)
-        b_rows, d_rows, n_rows = s_busy.slice_rows(bf0, bf1), s_done.slice_rows(df0, df1), s_narrow.slice_rows(nf0, nf1)
+        b_rows, d_rows, n_rows = (
+            s_busy.slice_rows(bf0, bf1),
+            s_done.slice_rows(df0, df1),
+            s_narrow.slice_rows(nf0, nf1),
+        )
 
         padded_narrow: list[list[dict[str, Any]]] = []
         for r_cells in n_rows:
@@ -714,16 +1209,29 @@ def _run_s10(ctx: RunContext) -> dict[str, Any]:
             title="S10 · Dynamic Subagent Rows (Heterogeneous Model + Status Rollup + Retention)",
             subtitle="pi 1.8.0 · 156 & 88 cols · Exception-only model override, +2/5 state rollup, 30s done/fail",
             sections=[
-                {"label": "1) 5 concurrent tasks -> top 3 (`scout` overrides model; `reviewer` inherits) + `+2/5 (1 run, 1 queue)`", "rows": b_rows},
-                {"label": "2) 30s post-completion retention (green check + red failure note)", "rows": d_rows},
-                {"label": "3) Narrow split pane (88 cols · compact `+2/5` rollup, task truncated with `...`)", "rows": padded_narrow},
+                {
+                    "label": "1) 5 concurrent tasks -> top 3 (`scout` overrides model; `reviewer` inherits) + `+2/5 (1 run, 1 queue)`",
+                    "rows": b_rows,
+                },
+                {
+                    "label": "2) 30s post-completion retention (green check + red failure note)",
+                    "rows": d_rows,
+                },
+                {
+                    "label": "3) Narrow split pane (88 cols · compact `+2/5` rollup, task truncated with `...`)",
+                    "rows": padded_narrow,
+                },
             ],
         )
         rc = max(rc1, rc2, rc3)
         return {
-            "footerLines": [s_busy.row_text(r) for r in range(bf0, bf1)] + [s_done.row_text(r) for r in range(df0, df1)] + [f"[88] {s_narrow.row_text(r)}" for r in range(nf0, nf1)],
+            "footerLines": [s_busy.row_text(r) for r in range(bf0, bf1)]
+            + [s_done.row_text(r) for r in range(df0, df1)]
+            + [f"[88] {s_narrow.row_text(r)}" for r in range(nf0, nf1)],
             "exitCode": rc,
-            "checks": audit_footer_grids([(156, b_rows), (156, d_rows), (88, n_rows)], ctx.wide_icons, rc),
+            "checks": audit_footer_grids(
+                [(156, b_rows), (156, d_rows), (88, n_rows)], ctx.wide_icons, rc
+            ),
             "notes": "5 concurrent tasks capped at 3 + +2 overflow, urgency sorting, 30s done/failed badges, 88-col truncation",
         }
     finally:
@@ -771,56 +1279,188 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
 
         # 1) Single active schedule (idle)
         clear_scheds()
-        write_sched("nightly-qa", {
-            "id": "nightly-qa", "name": "nightly", "paused": False,
-            "trigger": {"kind": "interval", "every": "6h", "nextRunAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 14 * 60_000 + 30_000) / 1000))},
-        })
-        sc1, rc1 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 18, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)], env_overrides=env, settle_sec=2.3)
+        write_sched(
+            "nightly-qa",
+            {
+                "id": "nightly-qa",
+                "name": "nightly",
+                "paused": False,
+                "trigger": {
+                    "kind": "interval",
+                    "every": "6h",
+                    "nextRunAt": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime((now_ms + 14 * 60_000 + 30_000) / 1000),
+                    ),
+                },
+            },
+        )
+        sc1, rc1 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            156,
+            18,
+            extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)],
+            env_overrides=env,
+            settle_sec=2.3,
+        )
         max_rc = max(max_rc, rc1)
         f0, f1 = find_footer_bounds(sc1)
         r1 = sc1.slice_rows(f0, f1)
-        sections.append({"label": "1) Single active schedule (idle · dedicated Row 4+ subagent schedule row · teal `in 14m`)", "rows": r1})
+        sections.append(
+            {
+                "label": "1) Single active schedule (idle · dedicated Row 4+ subagent schedule row · teal `in 14m`)",
+                "rows": r1,
+            }
+        )
         batches.append((156, r1))
         lines.extend(sc1.row_text(r) for r in range(f0, f1))
 
         # 2) Imminent multi-schedule (<=5m amber) + scheduleOrigin + hung tool + deadline + wrap-up + toolBudget
         clear_scheds()
-        write_sched("nightly-qa", {
-            "id": "nightly-qa", "name": "nightly", "paused": False,
-            "trigger": {"kind": "interval", "every": "6h", "nextRunAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 3 * 60_000 + 30_000) / 1000))},
-        })
-        write_sched("dep-audit", {
-            "id": "dep-audit", "name": "deps", "paused": False,
-            "trigger": {"kind": "interval", "every": "1d", "nextRunAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 90 * 60_000) / 1000))},
-        })
+        write_sched(
+            "nightly-qa",
+            {
+                "id": "nightly-qa",
+                "name": "nightly",
+                "paused": False,
+                "trigger": {
+                    "kind": "interval",
+                    "every": "6h",
+                    "nextRunAt": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime((now_ms + 3 * 60_000 + 30_000) / 1000),
+                    ),
+                },
+            },
+        )
+        write_sched(
+            "dep-audit",
+            {
+                "id": "dep-audit",
+                "name": "deps",
+                "paused": False,
+                "trigger": {
+                    "kind": "interval",
+                    "every": "1d",
+                    "nextRunAt": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime((now_ms + 90 * 60_000) / 1000)
+                    ),
+                },
+            },
+        )
         d1, d2, d3 = tmp / "s11-r1", tmp / "s11-r2", tmp / "s11-r3"
         for d in (d1, d2, d3):
             d.mkdir()
         now2 = int(time.time() * 1000)
-        (d1 / "status.json").write_text(json.dumps({
-            "runId": "r-sched-1", "mode": "single", "state": "running", "startedAt": now2 - 180_000, "deadlineAt": now2 + 92_000,
-            "scheduleOrigin": {"id": "nightly-qa", "name": "nightly"},
-            "steps": [{"childId": "r-sched-1", "agent": "tester", "label": "e2e", "description": "Run nightly integration suite", "status": "running", "activityState": "active_long_running", "currentTool": "bash", "currentToolArgs": "npm run test:e2e", "currentToolStartedAt": now2 - 134_000}],
-        }), encoding="utf-8")
-        (d2 / "status.json").write_text(json.dumps({
-            "runId": "r-wrap-2", "mode": "single", "state": "running", "startedAt": now2 - 65_000, "wrapUpRequested": True,
-            "steps": [{"childId": "r-wrap-2", "agent": "reviewer", "description": "Audit OAuth token refresh boundaries", "status": "running", "currentTool": "read", "currentToolArgs": "/repo/src/auth/token.ts", "currentToolStartedAt": now2 - 6_000}],
-        }), encoding="utf-8")
-        (d3 / "status.json").write_text(json.dumps({
-            "runId": "r-budget-3", "mode": "single", "state": "running", "startedAt": now2 - 40_000,
-            "steps": [{"childId": "r-budget-3", "agent": "worker", "description": "Migrate statusline schema", "status": "running", "progressText": "Updating layout renderers", "toolBudget": {"toolCount": 18, "hard": 20, "outcome": "soft-reached"}}],
-        }), encoding="utf-8")
+        (d1 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r-sched-1",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now2 - 180_000,
+                    "deadlineAt": now2 + 92_000,
+                    "scheduleOrigin": {"id": "nightly-qa", "name": "nightly"},
+                    "steps": [
+                        {
+                            "childId": "r-sched-1",
+                            "agent": "tester",
+                            "label": "e2e",
+                            "description": "Run nightly integration suite",
+                            "status": "running",
+                            "activityState": "active_long_running",
+                            "currentTool": "bash",
+                            "currentToolArgs": "npm run test:e2e",
+                            "currentToolStartedAt": now2 - 134_000,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d2 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r-wrap-2",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now2 - 65_000,
+                    "wrapUpRequested": True,
+                    "steps": [
+                        {
+                            "childId": "r-wrap-2",
+                            "agent": "reviewer",
+                            "description": "Audit OAuth token refresh boundaries",
+                            "status": "running",
+                            "currentTool": "read",
+                            "currentToolArgs": "/repo/src/auth/token.ts",
+                            "currentToolStartedAt": now2 - 6_000,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d3 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r-budget-3",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now2 - 40_000,
+                    "steps": [
+                        {
+                            "childId": "r-budget-3",
+                            "agent": "worker",
+                            "description": "Migrate statusline schema",
+                            "status": "running",
+                            "progressText": "Updating layout renderers",
+                            "toolBudget": {
+                                "toolCount": 18,
+                                "hard": 20,
+                                "outcome": "soft-reached",
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
         em2 = tmp / "em_s11_2.mjs"
-        write_emitter(em2, [
-            {"id": "r-sched-1", "asyncDir": str(d1), "agent": "tester"},
-            {"id": "r-wrap-2", "asyncDir": str(d2), "agent": "reviewer"},
-            {"id": "r-budget-3", "asyncDir": str(d3), "agent": "worker"},
-        ])
-        sc2, rc2 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em2)], env_overrides=env, settle_sec=2.6)
+        write_emitter(
+            em2,
+            [
+                {"id": "r-sched-1", "asyncDir": str(d1), "agent": "tester"},
+                {"id": "r-wrap-2", "asyncDir": str(d2), "agent": "reviewer"},
+                {"id": "r-budget-3", "asyncDir": str(d3), "agent": "worker"},
+            ],
+        )
+        sc2, rc2 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            156,
+            20,
+            extra_args=[
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "-e",
+                str(em2),
+            ],
+            env_overrides=env,
+            settle_sec=2.6,
+        )
         max_rc = max(max_rc, rc2)
         f0, f1 = find_footer_bounds(sc2)
         r2 = sc2.slice_rows(f0, f1)
-        sections.append({"label": "2) 3 active tasks + imminent schedule row (3m amber) + scheduleOrigin, hung tool, deadline (<=2m), wrap-up & tools 18/20", "rows": r2})
+        sections.append(
+            {
+                "label": "2) 3 active tasks + imminent schedule row (3m amber) + scheduleOrigin, hung tool, deadline (<=2m), wrap-up & tools 18/20",
+                "rows": r2,
+            }
+        )
         batches.append((156, r2))
         lines.extend(sc2.row_text(r) for r in range(f0, f1))
 
@@ -829,36 +1469,125 @@ def _run_s11(ctx: RunContext) -> dict[str, Any]:
         d4.mkdir()
         d5.mkdir()
         now3 = int(time.time() * 1000)
-        (d4 / "status.json").write_text(json.dumps({
-            "runId": "r-crit-1", "mode": "single", "state": "running", "startedAt": now3 - 320_000, "deadlineAt": now3 + 22_000,
-            "steps": [{"childId": "r-crit-1", "agent": "tester", "description": "Stress-test database failover", "status": "running", "activityState": "active_long_running", "currentTool": "bash", "currentToolArgs": "pytest tests/failover", "currentToolStartedAt": now3 - 185_000}],
-        }), encoding="utf-8")
-        (d5 / "status.json").write_text(json.dumps({
-            "runId": "r-crit-2", "mode": "single", "state": "running", "startedAt": now3 - 95_000, "usageBudget": {"exhausted": True, "reason": "costUsd"},
-            "steps": [{"childId": "r-crit-2", "agent": "researcher", "description": "Deep-dive multi-repo trace", "status": "running", "progressText": "Wrapping up final summary"}],
-        }), encoding="utf-8")
+        (d4 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r-crit-1",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now3 - 320_000,
+                    "deadlineAt": now3 + 22_000,
+                    "steps": [
+                        {
+                            "childId": "r-crit-1",
+                            "agent": "tester",
+                            "description": "Stress-test database failover",
+                            "status": "running",
+                            "activityState": "active_long_running",
+                            "currentTool": "bash",
+                            "currentToolArgs": "pytest tests/failover",
+                            "currentToolStartedAt": now3 - 185_000,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (d5 / "status.json").write_text(
+            json.dumps(
+                {
+                    "runId": "r-crit-2",
+                    "mode": "single",
+                    "state": "running",
+                    "startedAt": now3 - 95_000,
+                    "usageBudget": {"exhausted": True, "reason": "costUsd"},
+                    "steps": [
+                        {
+                            "childId": "r-crit-2",
+                            "agent": "researcher",
+                            "description": "Deep-dive multi-repo trace",
+                            "status": "running",
+                            "progressText": "Wrapping up final summary",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
         em3 = tmp / "em_s11_3.mjs"
-        write_emitter(em3, [
-            {"id": "r-crit-1", "asyncDir": str(d4), "agent": "tester"},
-            {"id": "r-crit-2", "asyncDir": str(d5), "agent": "researcher"},
-        ])
-        sc3, rc3 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 20, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir), "-e", str(em3)], env_overrides=env, settle_sec=2.6)
+        write_emitter(
+            em3,
+            [
+                {"id": "r-crit-1", "asyncDir": str(d4), "agent": "tester"},
+                {"id": "r-crit-2", "asyncDir": str(d5), "agent": "researcher"},
+            ],
+        )
+        sc3, rc3 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            156,
+            20,
+            extra_args=[
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "-e",
+                str(em3),
+            ],
+            env_overrides=env,
+            settle_sec=2.6,
+        )
         max_rc = max(max_rc, rc3)
         f0, f1 = find_footer_bounds(sc3)
         r3 = sc3.slice_rows(f0, f1)
-        sections.append({"label": "3) Critical red alerts: deadline <=30s + hung tool + hard `cost limit`", "rows": r3})
+        sections.append(
+            {
+                "label": "3) Critical red alerts: deadline <=30s + hung tool + hard `cost limit`",
+                "rows": r3,
+            }
+        )
         batches.append((156, r3))
         lines.extend(sc3.row_text(r) for r in range(f0, f1))
 
         # 4) All schedules paused
         clear_scheds()
-        write_sched("nightly-qa", {"id": "nightly-qa", "name": "nightly", "paused": True, "trigger": {"kind": "interval"}})
-        write_sched("dep-audit", {"id": "dep-audit", "name": "deps", "paused": True, "trigger": {"kind": "interval"}})
-        sc4, rc4 = run_pi_pty(str(ctx.repo_root), str(demo_repo), 156, 18, extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)], env_overrides=env, settle_sec=2.3)
+        write_sched(
+            "nightly-qa",
+            {
+                "id": "nightly-qa",
+                "name": "nightly",
+                "paused": True,
+                "trigger": {"kind": "interval"},
+            },
+        )
+        write_sched(
+            "dep-audit",
+            {
+                "id": "dep-audit",
+                "name": "deps",
+                "paused": True,
+                "trigger": {"kind": "interval"},
+            },
+        )
+        sc4, rc4 = run_pi_pty(
+            str(ctx.repo_root),
+            str(demo_repo),
+            156,
+            18,
+            extra_args=["--no-session", "--no-extensions", "--agent-dir", str(adir)],
+            env_overrides=env,
+            settle_sec=2.3,
+        )
         max_rc = max(max_rc, rc4)
         f0, f1 = find_footer_bounds(sc4)
         r4 = sc4.slice_rows(f0, f1)
-        sections.append({"label": "4) All schedules paused (calm dim `2 schedules paused` on Row 4+ subagent zone)", "rows": r4})
+        sections.append(
+            {
+                "label": "4) All schedules paused (calm dim `2 schedules paused` on Row 4+ subagent zone)",
+                "rows": r4,
+            }
+        )
         batches.append((156, r4))
         lines.extend(sc4.row_text(r) for r in range(f0, f1))
 
@@ -906,7 +1635,12 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
                                     "contextWindow": 500000,
                                     "maxTokens": 32768,
                                     "input": ["text"],
-                                    "cost": {"input": 2.0, "output": 8.0, "cacheRead": 0.2, "cacheWrite": 0},
+                                    "cost": {
+                                        "input": 2.0,
+                                        "output": 8.0,
+                                        "cacheRead": 0.2,
+                                        "cacheWrite": 0,
+                                    },
                                 }
                             ],
                         }
@@ -929,7 +1663,9 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
             "osc52_ok": False,
         }
 
-        def find_token_cell(screen: Any, f0: int, f1: int, needle: str) -> tuple[int, int] | None:
+        def find_token_cell(
+            screen: Any, f0: int, f1: int, needle: str
+        ) -> tuple[int, int] | None:
             for r in range(f0, f1):
                 txt = screen.row_text(r)
                 idx = txt.find(needle)
@@ -966,17 +1702,21 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
                 send_and_drain(sgr_move(*think_pos), 0.35)
                 f0, f1 = find_footer_bounds(screen)
                 captured["r2"] = screen.slice_rows(f0, f1)
-                captured["lines"].extend([f"[hover] {screen.row_text(r)}" for r in range(f0, f1)])
+                captured["lines"].extend(
+                    [f"[hover] {screen.row_text(r)}" for r in range(f0, f1)]
+                )
                 r_idx = think_pos[1] - 1
                 c_idx = think_pos[0] - 1
                 if 0 <= r_idx < screen.rows and 0 <= c_idx < screen.cols:
-                    captured["hover_underline_ok"] = bool(screen.grid[r_idx][c_idx].underline)
+                    captured["hover_underline_ok"] = bool(
+                        screen.grid[r_idx][c_idx].underline
+                    )
 
                 # 3) Direct manipulation clicks: thinking cycle, quota toggle (remaining% -> used% + [used%]), cwd copy (OSC 52 + [copied])
                 send_and_drain(sgr_left_click(*think_pos), 0.3)
 
             f0, f1 = find_footer_bounds(screen)
-            fast_pos = find_token_cell(screen, f0, f0 + 1, "\U000F06D5")
+            fast_pos = find_token_cell(screen, f0, f0 + 1, "\U000f06d5")
             if fast_pos:
                 send_and_drain(sgr_left_click(*fast_pos), 0.25)
 
@@ -995,24 +1735,37 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
             row_texts_3 = [screen.row_text(r) for r in range(f0, f1)]
             captured["lines"].extend([f"[click] {t}" for t in row_texts_3])
             joined_3 = "\n".join(row_texts_3)
-            after_think_changed = before_think_label is not None and (f" {before_think_label} " not in row_texts_3[0])
+            after_think_changed = before_think_label is not None and (
+                f" {before_think_label} " not in row_texts_3[0]
+            )
             captured["click_effects_ok"] = (
                 after_think_changed
-                and ("\U000F0241 [fast]" in row_texts_3[0])
-                and ("\U000F06D5" not in row_texts_3[0])
+                and ("\U000f0241 [fast]" in row_texts_3[0])
+                and ("\U000f06d5" not in row_texts_3[0])
                 and ("88%" in joined_3)
                 and ("[used%]" in joined_3)
                 and ("[copied]" in joined_3)
             )
-            expected_b64 = base64.b64encode(str(demo_repo.resolve()).encode("utf-8")).decode("ascii")
-            captured["osc52_ok"] = any(f"52;c;{expected_b64}" in ev for ev in screen.osc_events)
+            expected_b64 = base64.b64encode(
+                str(demo_repo.resolve()).encode("utf-8")
+            ).decode("ascii")
+            captured["osc52_ok"] = any(
+                f"52;c;{expected_b64}" in ev for ev in screen.osc_events
+            )
 
         _, rc = run_pi_pty_session(
             str(ctx.repo_root),
             str(demo_repo),
             160,
             24,
-            extra_args=["--tui-mode", "fullscreen", "--no-session", "--no-extensions", "--agent-dir", str(adir)],
+            extra_args=[
+                "--tui-mode",
+                "fullscreen",
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+            ],
             env_overrides=env,
             settle_sec=2.5,
             driver=driver,
@@ -1020,35 +1773,52 @@ def _run_s12(ctx: RunContext) -> dict[str, Any]:
 
         batches = [(160, captured["r1"]), (160, captured["r2"]), (160, captured["r3"])]
         checks = audit_footer_grids(batches, ctx.wide_icons, rc)
-        checks.extend([
-            {
-                "id": "live_ttft",
-                "label": "Live TTFT rendered",
-                "ok": bool(captured["ttft_ok"]),
-                "detail": "Row 2 TTFT present" if captured["ttft_ok"] else "Missing ttft on Row 2",
-            },
-            {
-                "id": "fullscreen_hover",
-                "label": "Fullscreen hover SGR 4",
-                "ok": bool(captured["hover_underline_ok"]),
-                "detail": "underline active on hovered segment" if captured["hover_underline_ok"] else "Hover underline missing",
-            },
-            {
-                "id": "fullscreen_clicks",
-                "label": "Fullscreen clicks + OSC 52",
-                "ok": bool(captured["click_effects_ok"] and captured["osc52_ok"]),
-                "detail": "thinking cycled, fast toggled [fast], quota used%, cwd [copied] + OSC 52" if (captured["click_effects_ok"] and captured["osc52_ok"]) else f"clicks={captured['click_effects_ok']} osc52={captured['osc52_ok']}",
-            },
-        ])
+        checks.extend(
+            [
+                {
+                    "id": "live_ttft",
+                    "label": "Live TTFT rendered",
+                    "ok": bool(captured["ttft_ok"]),
+                    "detail": "Row 2 TTFT present"
+                    if captured["ttft_ok"]
+                    else "Missing ttft on Row 2",
+                },
+                {
+                    "id": "fullscreen_hover",
+                    "label": "Fullscreen hover SGR 4",
+                    "ok": bool(captured["hover_underline_ok"]),
+                    "detail": "underline active on hovered segment"
+                    if captured["hover_underline_ok"]
+                    else "Hover underline missing",
+                },
+                {
+                    "id": "fullscreen_clicks",
+                    "label": "Fullscreen clicks + OSC 52",
+                    "ok": bool(captured["click_effects_ok"] and captured["osc52_ok"]),
+                    "detail": "thinking cycled, fast toggled [fast], quota used%, cwd [copied] + OSC 52"
+                    if (captured["click_effects_ok"] and captured["osc52_ok"])
+                    else f"clicks={captured['click_effects_ok']} osc52={captured['osc52_ok']}",
+                },
+            ]
+        )
 
         ctx.render_png(
             "s12_ttft_fullscreen_interactive.png",
             title="S12 · Live Streaming TTFT + Fullscreen Mouse Hover, Clicks & OSC 52 Copy",
             subtitle="pi 1.8.0 --tui-mode fullscreen · 160 cols · Real SSE turn (~350ms TTFT) + live SGR mouse events",
             sections=[
-                {"label": "1) After live streaming turn (Row 2 auto-expands: Last Round · live TTFT · tok/s · Session Total)", "rows": captured["r1"]},
-                {"label": "2) Fullscreen mouse hover over thinking badge (subtle underline SGR 4, zero bold)", "rows": captured["r2"]},
-                {"label": "3) After clicks: thinking cycled, fast `off→fast [fast]`, quota `12%→88% [used%]`, cwd `[copied]` + OSC 52", "rows": captured["r3"]},
+                {
+                    "label": "1) After live streaming turn (Row 2 auto-expands: Last Round · live TTFT · tok/s · Session Total)",
+                    "rows": captured["r1"],
+                },
+                {
+                    "label": "2) Fullscreen mouse hover over thinking badge (subtle underline SGR 4, zero bold)",
+                    "rows": captured["r2"],
+                },
+                {
+                    "label": "3) After clicks: thinking cycled, fast `off→fast [fast]`, quota `12%→88% [used%]`, cwd `[copied]` + OSC 52",
+                    "rows": captured["r3"],
+                },
             ],
         )
         return {
@@ -1104,7 +1874,12 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
                                     "contextWindow": 500000,
                                     "maxTokens": 32768,
                                     "input": ["text"],
-                                    "cost": {"input": 2.0, "output": 8.0, "cacheRead": 0.2, "cacheWrite": 0},
+                                    "cost": {
+                                        "input": 2.0,
+                                        "output": 8.0,
+                                        "cacheRead": 0.2,
+                                        "cacheWrite": 0,
+                                    },
                                 }
                             ],
                         }
@@ -1143,14 +1918,23 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
             row_texts_2 = [screen.row_text(r) for r in range(f0, f1)]
             captured["lines"].extend([f"[settled] {t}" for t in row_texts_2])
             joined_2 = "\n".join(row_texts_2)
-            captured["settled_turns_ok"] = ("2t" in joined_2) and ("ttft" in joined_2) and ("R1" in joined_2)
+            captured["settled_turns_ok"] = (
+                ("2t" in joined_2) and ("ttft" in joined_2) and ("R1" in joined_2)
+            )
 
         _, rc1 = run_pi_pty_session(
             str(ctx.repo_root),
             str(demo_repo),
             160,
             24,
-            extra_args=["--tui-mode", "fullscreen", "--no-session", "--no-extensions", "--agent-dir", str(adir)],
+            extra_args=[
+                "--tui-mode",
+                "fullscreen",
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+            ],
             env_overrides=env,
             settle_sec=2.4,
             driver=driver,
@@ -1161,27 +1945,219 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         ts = "2026-12-06T03:00:00.000Z"
         t0 = 1796526000000
         entries = [
-            {"type": "session", "version": 3, "id": "test-s13-compacted", "timestamp": ts, "cwd": str(demo_repo)},
-            {"type": "model_change", "id": "m1", "parentId": None, "timestamp": ts, "provider": "magpie", "modelId": "codex/gpt-6.2-astra"},
-            {"type": "thinking_level_change", "id": "th1", "parentId": "m1", "timestamp": ts, "thinkingLevel": "high"},
-            {"type": "message", "id": "u1", "parentId": "th1", "timestamp": ts, "message": {"role": "user", "content": [{"type": "text", "text": "Audit module"}], "timestamp": t0}},
-            {"type": "message", "id": "a1", "parentId": "u1", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Done"}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "stop", "timestamp": t0 + 3000, "durationMs": 2800, "usage": {"input": 40000, "output": 300, "cacheRead": 80000, "cacheWrite": 0, "totalTokens": 120300, "cost": {"input": 0.4, "output": 0.04, "cacheRead": 0.06, "cacheWrite": 0, "total": 0.5}}}},
-            {"type": "compaction", "id": "c1", "parentId": "a1", "timestamp": ts, "summary": "First summary", "firstKeptEntryId": "a1", "tokensBefore": 120300},
-            {"type": "compaction", "id": "c2", "parentId": "c1", "timestamp": ts, "summary": "Second summary", "firstKeptEntryId": "c1", "tokensBefore": 180000},
-            {"type": "message", "id": "u2", "parentId": "c2", "timestamp": ts, "message": {"role": "user", "content": [{"type": "text", "text": "Implement migration"}], "timestamp": t0 + 10000}},
-            {"type": "message", "id": "a2", "parentId": "u2", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 1"}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "toolUse", "timestamp": t0 + 14000, "durationMs": 3200, "usage": {"input": 12000, "output": 180, "cacheRead": 140000, "cacheWrite": 0, "totalTokens": 152180, "cost": {"input": 0.1, "output": 0.02, "cacheRead": 0.04, "cacheWrite": 0, "total": 0.16}}}},
-            {"type": "message", "id": "tr1", "parentId": "a2", "timestamp": ts, "message": {"role": "toolResult", "toolCallId": "tc1", "toolName": "bash", "content": [{"type": "text", "text": "exit 1"}], "isError": True, "timestamp": t0 + 16000}},
-            {"type": "message", "id": "a3", "parentId": "tr1", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Step 2"}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "toolUse", "timestamp": t0 + 21000, "durationMs": 4100, "usage": {"input": 14000, "output": 240, "cacheRead": 150000, "cacheWrite": 0, "totalTokens": 164240, "cost": {"input": 0.12, "output": 0.03, "cacheRead": 0.05, "cacheWrite": 0, "total": 0.20}}}},
-            {"type": "message", "id": "a4", "parentId": "a3", "timestamp": ts, "message": {"role": "assistant", "content": [{"type": "text", "text": "Cut off..."}], "api": "openai-completions", "provider": "magpie", "model": "codex/gpt-6.2-astra", "stopReason": "length", "timestamp": t0 + 28000, "durationMs": 5500, "usage": {"input": 16000, "output": 420, "cacheRead": 162000, "cacheWrite": 0, "totalTokens": 178420, "cost": {"input": 0.14, "output": 0.05, "cacheRead": 0.05, "cacheWrite": 0, "total": 0.24}}}},
+            {
+                "type": "session",
+                "version": 3,
+                "id": "test-s13-compacted",
+                "timestamp": ts,
+                "cwd": str(demo_repo),
+            },
+            {
+                "type": "model_change",
+                "id": "m1",
+                "parentId": None,
+                "timestamp": ts,
+                "provider": "magpie",
+                "modelId": "codex/gpt-6.2-astra",
+            },
+            {
+                "type": "thinking_level_change",
+                "id": "th1",
+                "parentId": "m1",
+                "timestamp": ts,
+                "thinkingLevel": "high",
+            },
+            {
+                "type": "message",
+                "id": "u1",
+                "parentId": "th1",
+                "timestamp": ts,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Audit module"}],
+                    "timestamp": t0,
+                },
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "timestamp": ts,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Done"}],
+                    "api": "openai-completions",
+                    "provider": "magpie",
+                    "model": "codex/gpt-6.2-astra",
+                    "stopReason": "stop",
+                    "timestamp": t0 + 3000,
+                    "durationMs": 2800,
+                    "usage": {
+                        "input": 40000,
+                        "output": 300,
+                        "cacheRead": 80000,
+                        "cacheWrite": 0,
+                        "totalTokens": 120300,
+                        "cost": {
+                            "input": 0.4,
+                            "output": 0.04,
+                            "cacheRead": 0.06,
+                            "cacheWrite": 0,
+                            "total": 0.5,
+                        },
+                    },
+                },
+            },
+            {
+                "type": "compaction",
+                "id": "c1",
+                "parentId": "a1",
+                "timestamp": ts,
+                "summary": "First summary",
+                "firstKeptEntryId": "a1",
+                "tokensBefore": 120300,
+            },
+            {
+                "type": "compaction",
+                "id": "c2",
+                "parentId": "c1",
+                "timestamp": ts,
+                "summary": "Second summary",
+                "firstKeptEntryId": "c1",
+                "tokensBefore": 180000,
+            },
+            {
+                "type": "message",
+                "id": "u2",
+                "parentId": "c2",
+                "timestamp": ts,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Implement migration"}],
+                    "timestamp": t0 + 10000,
+                },
+            },
+            {
+                "type": "message",
+                "id": "a2",
+                "parentId": "u2",
+                "timestamp": ts,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Step 1"}],
+                    "api": "openai-completions",
+                    "provider": "magpie",
+                    "model": "codex/gpt-6.2-astra",
+                    "stopReason": "toolUse",
+                    "timestamp": t0 + 14000,
+                    "durationMs": 3200,
+                    "usage": {
+                        "input": 12000,
+                        "output": 180,
+                        "cacheRead": 140000,
+                        "cacheWrite": 0,
+                        "totalTokens": 152180,
+                        "cost": {
+                            "input": 0.1,
+                            "output": 0.02,
+                            "cacheRead": 0.04,
+                            "cacheWrite": 0,
+                            "total": 0.16,
+                        },
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "parentId": "a2",
+                "timestamp": ts,
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "tc1",
+                    "toolName": "bash",
+                    "content": [{"type": "text", "text": "exit 1"}],
+                    "isError": True,
+                    "timestamp": t0 + 16000,
+                },
+            },
+            {
+                "type": "message",
+                "id": "a3",
+                "parentId": "tr1",
+                "timestamp": ts,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Step 2"}],
+                    "api": "openai-completions",
+                    "provider": "magpie",
+                    "model": "codex/gpt-6.2-astra",
+                    "stopReason": "toolUse",
+                    "timestamp": t0 + 21000,
+                    "durationMs": 4100,
+                    "usage": {
+                        "input": 14000,
+                        "output": 240,
+                        "cacheRead": 150000,
+                        "cacheWrite": 0,
+                        "totalTokens": 164240,
+                        "cost": {
+                            "input": 0.12,
+                            "output": 0.03,
+                            "cacheRead": 0.05,
+                            "cacheWrite": 0,
+                            "total": 0.20,
+                        },
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "a4",
+                "parentId": "a3",
+                "timestamp": ts,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Cut off..."}],
+                    "api": "openai-completions",
+                    "provider": "magpie",
+                    "model": "codex/gpt-6.2-astra",
+                    "stopReason": "length",
+                    "timestamp": t0 + 28000,
+                    "durationMs": 5500,
+                    "usage": {
+                        "input": 16000,
+                        "output": 420,
+                        "cacheRead": 162000,
+                        "cacheWrite": 0,
+                        "totalTokens": 178420,
+                        "cost": {
+                            "input": 0.14,
+                            "output": 0.05,
+                            "cacheRead": 0.05,
+                            "cacheWrite": 0,
+                            "total": 0.24,
+                        },
+                    },
+                },
+            },
         ]
-        trunc_sess.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+        trunc_sess.write_text(
+            "\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8"
+        )
 
         sc3, rc2 = run_pi_pty(
             str(ctx.repo_root),
             str(demo_repo),
             160,
             20,
-            extra_args=["--no-extensions", "--agent-dir", str(adir), "--session", str(trunc_sess)],
+            extra_args=[
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "--session",
+                str(trunc_sess),
+            ],
             env_overrides=env,
             settle_sec=2.5,
         )
@@ -1191,41 +2167,62 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         captured["lines"].extend([f"[branch] {t}" for t in row_texts_3])
         joined_3 = "\n".join(row_texts_3)
         captured["branch_badges_ok"] = (
-            ("c2" in joined_3) and ("3t" in joined_3) and ("1 err" in joined_3) and ("trunc" in joined_3) and ("R2" in joined_3)
+            ("c2" in joined_3)
+            and ("3t" in joined_3)
+            and ("1 err" in joined_3)
+            and ("trunc" in joined_3)
+            and ("R2" in joined_3)
         )
 
         rc = max(rc1, rc2)
         batches = [(160, captured["r1"]), (160, captured["r2"]), (160, captured["r3"])]
         checks = audit_footer_grids(batches, ctx.wide_icons, rc)
-        checks.extend([
-            {
-                "id": "live_tool_exec",
-                "label": "In-flight R1 · 1t bash phase",
-                "ok": bool(captured["live_tool_ok"]),
-                "detail": "Live R1 · 1t bash phase rendered in-place on Row 2" if captured["live_tool_ok"] else "Missing live R1 · 1t bash phase",
-            },
-            {
-                "id": "settled_multi_turn",
-                "label": "Settled 2t + TTFT + R1",
-                "ok": bool(captured["settled_turns_ok"]),
-                "detail": "Settled Row 2 shows 2t turns, live TTFT, and R1 round" if captured["settled_turns_ok"] else "Missing 2t/ttft/R1 after settle",
-            },
-            {
-                "id": "branch_anomaly_badges",
-                "label": "Branch c2 / 3t / 1 err / trunc",
-                "ok": bool(captured["branch_badges_ok"]),
-                "detail": "Compaction c2, 3t turns, amber 1 err, red trunc, and R2 rendered" if captured["branch_badges_ok"] else "Missing expected branch/outcome badges",
-            },
-        ])
+        checks.extend(
+            [
+                {
+                    "id": "live_tool_exec",
+                    "label": "In-flight R1 · 1t bash phase",
+                    "ok": bool(captured["live_tool_ok"]),
+                    "detail": "Live R1 · 1t bash phase rendered in-place on Row 2"
+                    if captured["live_tool_ok"]
+                    else "Missing live R1 · 1t bash phase",
+                },
+                {
+                    "id": "settled_multi_turn",
+                    "label": "Settled 2t + TTFT + R1",
+                    "ok": bool(captured["settled_turns_ok"]),
+                    "detail": "Settled Row 2 shows 2t turns, live TTFT, and R1 round"
+                    if captured["settled_turns_ok"]
+                    else "Missing 2t/ttft/R1 after settle",
+                },
+                {
+                    "id": "branch_anomaly_badges",
+                    "label": "Branch c2 / 3t / 1 err / trunc",
+                    "ok": bool(captured["branch_badges_ok"]),
+                    "detail": "Compaction c2, 3t turns, amber 1 err, red trunc, and R2 rendered"
+                    if captured["branch_badges_ok"]
+                    else "Missing expected branch/outcome badges",
+                },
+            ]
+        )
 
         ctx.render_png(
             "s13_execution_lifecycle.png",
             title="S13 · In-Flight Execution Phase, Multi-Turn Settlement & Anomaly Badges",
             subtitle="pi 1.8.0 · 160 cols · Live tool_exec (`R1 · 1t bash`) → settled (`R1 · ... 2t` + `ttft`) → compacted/truncated (`c2`, `R2`, `3t`, `1 err`, `trunc`)",
             sections=[
-                {"label": "1) Live in-flight tool execution (`R1 · 1t bash` replaces `lastRound` in-place on Row 2 with 1s live clock)", "rows": captured["r1"]},
-                {"label": "2) After multi-turn run settles (Row 2 reverts to `R1 ·` settled `2t` turns + live `ttft` + `tok/s`)", "rows": captured["r2"]},
-                {"label": "3) Resumed compacted & truncated branch (`c2` on Row 1 Context · `R2 ·`, `3t`, amber `1 err`, red `trunc` on Row 2)", "rows": captured["r3"]},
+                {
+                    "label": "1) Live in-flight tool execution (`R1 · 1t bash` replaces `lastRound` in-place on Row 2 with 1s live clock)",
+                    "rows": captured["r1"],
+                },
+                {
+                    "label": "2) After multi-turn run settles (Row 2 reverts to `R1 ·` settled `2t` turns + live `ttft` + `tok/s`)",
+                    "rows": captured["r2"],
+                },
+                {
+                    "label": "3) Resumed compacted & truncated branch (`c2` on Row 1 Context · `R2 ·`, `3t`, amber `1 err`, red `trunc` on Row 2)",
+                    "rows": captured["r3"],
+                },
             ],
         )
         return {
@@ -1239,7 +2236,9 @@ def _run_s13(ctx: RunContext) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _write_btw_mock_models(adir: Path, srv_url: str, include_secondary: bool = False) -> None:
+def _write_btw_mock_models(
+    adir: Path, srv_url: str, include_secondary: bool = False
+) -> None:
     models: list[dict[str, Any]] = [
         {
             "id": "codex/gpt-6.2-astra",
@@ -1260,7 +2259,12 @@ def _write_btw_mock_models(adir: Path, srv_url: str, include_secondary: bool = F
                 "contextWindow": 256000,
                 "maxTokens": 16384,
                 "input": ["text"],
-                "cost": {"input": 1.5, "output": 6.0, "cacheRead": 0.15, "cacheWrite": 0},
+                "cost": {
+                    "input": 1.5,
+                    "output": 6.0,
+                    "cacheRead": 0.15,
+                    "cacheWrite": 0,
+                },
             }
         )
     models_file = adir / "models.json"
@@ -1284,14 +2288,35 @@ def _write_btw_mock_models(adir: Path, srv_url: str, include_secondary: bool = F
     )
 
 
-def _write_btw_parent_session(path: Path, cwd: str, session_id: str, turns: int = 2) -> None:
+def _write_btw_parent_session(
+    path: Path, cwd: str, session_id: str, turns: int = 2
+) -> None:
     """Create a deterministic Pi v3 JSONL parent session with fixed leaf IDs (`a1`, `a2`, ...)."""
     ts = "2026-12-06T09:00:00.000Z"
     t0 = 1796547600000
     entries: list[dict[str, Any]] = [
-        {"type": "session", "version": 3, "id": session_id, "timestamp": ts, "cwd": cwd},
-        {"type": "model_change", "id": "m1", "parentId": None, "timestamp": ts, "provider": "magpie", "modelId": "codex/gpt-6.2-astra"},
-        {"type": "thinking_level_change", "id": "th1", "parentId": "m1", "timestamp": ts, "thinkingLevel": "max"},
+        {
+            "type": "session",
+            "version": 3,
+            "id": session_id,
+            "timestamp": ts,
+            "cwd": cwd,
+        },
+        {
+            "type": "model_change",
+            "id": "m1",
+            "parentId": None,
+            "timestamp": ts,
+            "provider": "magpie",
+            "modelId": "codex/gpt-6.2-astra",
+        },
+        {
+            "type": "thinking_level_change",
+            "id": "th1",
+            "parentId": "m1",
+            "timestamp": ts,
+            "thinkingLevel": "max",
+        },
     ]
     parent_id = "th1"
     for i in range(1, turns + 1):
@@ -1303,7 +2328,13 @@ def _write_btw_parent_session(path: Path, cwd: str, session_id: str, turns: int 
                 "id": uid,
                 "parentId": parent_id,
                 "timestamp": ts,
-                "message": {"role": "user", "content": [{"type": "text", "text": f"Parent checkpoint turn {i}"}], "timestamp": t0 + i * 2000},
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"Parent checkpoint turn {i}"}
+                    ],
+                    "timestamp": t0 + i * 2000,
+                },
             }
         )
         entries.append(
@@ -1314,7 +2345,9 @@ def _write_btw_parent_session(path: Path, cwd: str, session_id: str, turns: int 
                 "timestamp": ts,
                 "message": {
                     "role": "assistant",
-                    "content": [{"type": "text", "text": f"Completed parent step {i} cleanly."}],
+                    "content": [
+                        {"type": "text", "text": f"Completed parent step {i} cleanly."}
+                    ],
                     "api": "openai-completions",
                     "provider": "magpie",
                     "model": "codex/gpt-6.2-astra",
@@ -1327,7 +2360,13 @@ def _write_btw_parent_session(path: Path, cwd: str, session_id: str, turns: int 
                         "cacheRead": 8000,
                         "cacheWrite": 0,
                         "totalTokens": 12120,
-                        "cost": {"input": 0.008, "output": 0.001, "cacheRead": 0.0016, "cacheWrite": 0, "total": 0.0106},
+                        "cost": {
+                            "input": 0.008,
+                            "output": 0.001,
+                            "cacheRead": 0.0016,
+                            "cacheWrite": 0,
+                            "total": 0.0106,
+                        },
                     },
                 },
             }
@@ -1345,7 +2384,11 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
     other_dir.mkdir(parents=True, exist_ok=True)
 
     base_ts = 1796547700000
-    parent_model = {"provider": "magpie", "api": "openai-completions", "model": "codex/gpt-6.2-astra"}
+    parent_model = {
+        "provider": "magpie",
+        "api": "openai-completions",
+        "model": "codex/gpt-6.2-astra",
+    }
 
     t_drift = {
         "version": 1,
@@ -1364,10 +2407,22 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
             "parentMessageCount": 5,
             "parentModel": parent_model,
         },
-        "localUsage": {"input": 6200, "output": 340, "cacheRead": 7800, "cacheWrite": 0, "cost": 0.032, "turns": 2},
+        "localUsage": {
+            "input": 6200,
+            "output": 340,
+            "cacheRead": 7800,
+            "cacheWrite": 0,
+            "cost": 0.032,
+            "turns": 2,
+        },
         "lastCacheHitRatio": 0.55,
         "exchanges": [
-            {"id": "u-d1", "timestamp": base_ts + 100, "role": "user", "text": "Inspect auth middleware and confirm whether write calls are blocked in BTW."},
+            {
+                "id": "u-d1",
+                "timestamp": base_ts + 100,
+                "role": "user",
+                "text": "Inspect auth middleware and confirm whether write calls are blocked in BTW.",
+            },
             {
                 "id": "a-d1",
                 "timestamp": base_ts + 400,
@@ -1376,12 +2431,27 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "model": "codex/gpt-6.2-astra",
                 "cacheHitRatio": 0.55,
                 "toolCalls": [
-                    {"id": "tc1", "name": "read", "status": "ok", "summary": "src/auth.ts"},
-                    {"id": "tc2", "name": "write", "status": "blocked", "summary": "src/auth.ts"},
+                    {
+                        "id": "tc1",
+                        "name": "read",
+                        "status": "ok",
+                        "summary": "src/auth.ts",
+                    },
+                    {
+                        "id": "tc2",
+                        "name": "write",
+                        "status": "blocked",
+                        "summary": "src/auth.ts",
+                    },
                 ],
                 "text": "Read-only inspection succeeded on src/auth.ts while mutating write() was attenuated at tool_call.\nThis keeps declared tool schemas identical to parent so prompt cache prefixes remain reusable.",
             },
-            {"id": "u-d2", "timestamp": base_ts + 800, "role": "user", "text": "List every token expiry edge case we need to verify before merging."},
+            {
+                "id": "u-d2",
+                "timestamp": base_ts + 800,
+                "role": "user",
+                "text": "List every token expiry edge case we need to verify before merging.",
+            },
             {
                 "id": "a-d2",
                 "timestamp": base_ts + 1200,
@@ -1391,7 +2461,12 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
                 "cacheHitRatio": 0.82,
                 "text": "1. Clock skew grace window must clamp negative remaining TTL to zero.\n2. Concurrent refresh requests should coalesce on a single in-flight promise.\n3. Revoked refresh tokens must clear cached credentials before surfacing 401.\n4. Session branch switches must isolate per-branch ledger counters.",
             },
-            {"id": "u-d3", "timestamp": base_ts + 1600, "role": "user", "text": "Summarize the minimal patch plan."},
+            {
+                "id": "u-d3",
+                "timestamp": base_ts + 1600,
+                "role": "user",
+                "text": "Summarize the minimal patch plan.",
+            },
             {
                 "id": "a-d3",
                 "timestamp": base_ts + 2000,
@@ -1421,11 +2496,31 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
             "parentMessageCount": 7,
             "parentModel": parent_model,
         },
-        "modelOverride": {"provider": "magpie", "id": "grok/grok-4.7", "api": "openai-completions"},
-        "debateConfig": {"models": ["magpie/codex/gpt-6.2-astra", "magpie/grok/grok-4.7"], "rounds": 1, "transport": "direct"},
-        "localUsage": {"input": 9400, "output": 610, "cacheRead": 0, "cacheWrite": 0, "cost": 0.048, "turns": 2},
+        "modelOverride": {
+            "provider": "magpie",
+            "id": "grok/grok-4.7",
+            "api": "openai-completions",
+        },
+        "debateConfig": {
+            "models": ["magpie/codex/gpt-6.2-astra", "magpie/grok/grok-4.7"],
+            "rounds": 1,
+            "transport": "direct",
+        },
+        "localUsage": {
+            "input": 9400,
+            "output": 610,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": 0.048,
+            "turns": 2,
+        },
         "exchanges": [
-            {"id": "u-deb", "timestamp": base_ts + 600, "role": "user", "text": "[Multi-Model Debate | codex/gpt-6.2-astra vs grok/grok-4.7 | 1r]\nShould BTW share parent prompt_cache_key?"},
+            {
+                "id": "u-deb",
+                "timestamp": base_ts + 600,
+                "role": "user",
+                "text": "[Multi-Model Debate | codex/gpt-6.2-astra vs grok/grok-4.7 | 1r]\nShould BTW share parent prompt_cache_key?",
+            },
             {
                 "id": "a-deb1",
                 "timestamp": base_ts + 1100,
@@ -1468,10 +2563,22 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
         },
         "promotedRunId": "sub9f42a1",
         "promotedAgent": "worker",
-        "localUsage": {"input": 3200, "output": 180, "cacheRead": 9600, "cacheWrite": 0, "cost": 0.016, "turns": 1},
+        "localUsage": {
+            "input": 3200,
+            "output": 180,
+            "cacheRead": 9600,
+            "cacheWrite": 0,
+            "cost": 0.016,
+            "turns": 1,
+        },
         "lastCacheHitRatio": 0.75,
         "exchanges": [
-            {"id": "u-p1", "timestamp": base_ts + 450, "role": "user", "text": "Promote this investigation to refactor parser.ts with tests."},
+            {
+                "id": "u-p1",
+                "timestamp": base_ts + 450,
+                "role": "user",
+                "text": "Promote this investigation to refactor parser.ts with tests.",
+            },
             {
                 "id": "n-p1",
                 "timestamp": base_ts + 500,
@@ -1509,11 +2616,30 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
             "parentMessageCount": 3,
             "parentModel": parent_model,
         },
-        "localUsage": {"input": 1500, "output": 90, "cacheRead": 4500, "cacheWrite": 0, "cost": 0.008, "turns": 1},
+        "localUsage": {
+            "input": 1500,
+            "output": 90,
+            "cacheRead": 4500,
+            "cacheWrite": 0,
+            "cost": 0.008,
+            "turns": 1,
+        },
         "lastCacheHitRatio": 0.75,
         "exchanges": [
-            {"id": "u-o1", "timestamp": base_ts - 4900, "role": "user", "text": "Check legacy invoice rounding rules."},
-            {"id": "a-o1", "timestamp": base_ts - 4500, "role": "assistant", "provider": "magpie", "model": "codex/gpt-6.2-astra", "text": "Legacy invoices round per-line to 4 decimals before summing."},
+            {
+                "id": "u-o1",
+                "timestamp": base_ts - 4900,
+                "role": "user",
+                "text": "Check legacy invoice rounding rules.",
+            },
+            {
+                "id": "a-o1",
+                "timestamp": base_ts - 4500,
+                "role": "assistant",
+                "provider": "magpie",
+                "model": "codex/gpt-6.2-astra",
+                "text": "Legacy invoices round per-line to 4 decimals before summing.",
+            },
         ],
     }
 
@@ -1538,17 +2664,29 @@ def _seed_btw_store(adir: Path, session_id: str, cwd: str) -> None:
             out["lastCacheHitRatio"] = rec["lastCacheHitRatio"]
         return out
 
-    for rec, folder in ((t_drift, sess_dir), (t_debate, sess_dir), (t_promoted, sess_dir), (t_other, other_dir)):
-        (folder / f"{rec['id']}.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    for rec, folder in (
+        (t_drift, sess_dir),
+        (t_debate, sess_dir),
+        (t_promoted, sess_dir),
+        (t_other, other_dir),
+    ):
+        (folder / f"{rec['id']}.json").write_text(
+            json.dumps(rec, indent=2), encoding="utf-8"
+        )
 
     index = {
         "version": 1,
-        "threads": {rec["id"]: summarize(rec) for rec in (t_drift, t_debate, t_promoted, t_other)},
+        "threads": {
+            rec["id"]: summarize(rec)
+            for rec in (t_drift, t_debate, t_promoted, t_other)
+        },
     }
     (root / "index.json").write_text(json.dumps(index, indent=2), encoding="utf-8")
 
 
-def _find_token_cell(screen: TerminalScreen, r0: int, r1: int, needle: str) -> tuple[int, int] | None:
+def _find_token_cell(
+    screen: TerminalScreen, r0: int, r1: int, needle: str
+) -> tuple[int, int] | None:
     for r in range(max(0, r0), min(screen.rows, r1)):
         txt = screen.row_text(r)
         idx = txt.find(needle)
@@ -1561,7 +2699,9 @@ def _sgr_left_click(col1: int, row1: int) -> str:
     return f"\x1b[<0;{col1};{row1}M\x1b[<0;{col1};{row1}m"
 
 
-def _pad_rows_with_guide(rows_slice: list[list[dict[str, Any]]], width: int, target_cols: int) -> list[list[dict[str, Any]]]:
+def _pad_rows_with_guide(
+    rows_slice: list[list[dict[str, Any]]], width: int, target_cols: int
+) -> list[list[dict[str, Any]]]:
     if width >= target_cols:
         return rows_slice
     padded: list[list[dict[str, Any]]] = []
@@ -1642,7 +2782,9 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
                 and "keep-my-draft" not in after_min_all
             )
             # Ambient `btw draft` re-entry badge visible on statusline Row 2 while closed with draft
-            captured["ambient_badge_ok"] = "btw draft" in "\n".join(after_min_texts[-4:])
+            captured["ambient_badge_ok"] = "btw draft" in "\n".join(
+                after_min_texts[-4:]
+            )
 
             # 3) Clear main draft and reopen via `/btw` slash command; confirm `keep-my-draft` survived intact
             send_and_drain("\x15", 0.2)
@@ -1650,7 +2792,9 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
             captured["r3"] = screen.slice_rows(0, screen.rows)
             captured["m3"] = slice_btw_modal_cells(screen)
             reopen_texts = [screen.row_text(r) for r in range(screen.rows)]
-            captured["draft_restored_ok"] = any("keep-my-draft" in t for t in reopen_texts) and any("╭" in t for t in reopen_texts)
+            captured["draft_restored_ok"] = any(
+                "keep-my-draft" in t for t in reopen_texts
+            ) and any("╭" in t for t in reopen_texts)
 
             # 4) Clean teardown: Esc closes overlay so Pi exits cleanly with code 0
             send_and_drain("\x1b", 0.3)
@@ -1660,7 +2804,14 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
             str(demo_repo),
             cols=160,
             rows=28,
-            extra_args=["--tui-mode", "fullscreen", "--no-session", "--no-extensions", "--agent-dir", str(adir)],
+            extra_args=[
+                "--tui-mode",
+                "fullscreen",
+                "--no-session",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+            ],
             env_overrides=env,
             settle_sec=2.2,
             driver=driver,
@@ -1676,47 +2827,68 @@ def _run_s14(ctx: RunContext) -> dict[str, Any]:
         ]
         checks = audit_footer_grids(batches, ctx.wide_icons, rc)
         checks.append(audit_zero_unicode_ellipsis(batches))
-        checks.extend([
-            {
-                "id": "btw_centered_frame",
-                "label": "Clear-and-Center modal framing + margins",
-                "ok": bool(captured["centered_ok"]),
-                "detail": "Centered ╭─╮ rounded frame with surrounding margins & intact statusline below" if captured["centered_ok"] else "Modal not centered or missing margins/statusline",
-            },
-            {
-                "id": "btw_shared_tokens",
-                "label": "Shared Design Tokens (no | or $0.0000)",
-                "ok": bool(captured["shared_tokens_ok"]),
-                "detail": "Nerd Font icons + middle-dot sep + progressive disclosure" if captured["shared_tokens_ok"] else "Legacy ASCII pipes or idle noise detected",
-            },
-            {
-                "id": "btw_focus_return",
-                "label": "Esc closes & returns focus to main editor",
-                "ok": bool(captured["focus_return_ok"]),
-                "detail": "`hello-main` landed 100% in main editor after Esc closed modal" if captured["focus_return_ok"] else "Focus failed to return cleanly to main editor after Esc",
-            },
-            {
-                "id": "btw_ambient_badge",
-                "label": "Ambient `btw draft` statusline badge",
-                "ok": bool(captured["ambient_badge_ok"]),
-                "detail": "Row 2 shows clickable `btw draft` re-entry pill while closed" if captured["ambient_badge_ok"] else "Missing `btw draft` badge on statusline while closed",
-            },
-            {
-                "id": "btw_draft_preserved",
-                "label": "/btw reopens modal with draft preserved",
-                "ok": bool(captured["draft_restored_ok"]),
-                "detail": "Preserved `keep-my-draft` restored inside centered modal on /btw" if captured["draft_restored_ok"] else "Modal failed to reopen or lost composer draft",
-            },
-        ])
+        checks.extend(
+            [
+                {
+                    "id": "btw_centered_frame",
+                    "label": "Clear-and-Center modal framing + margins",
+                    "ok": bool(captured["centered_ok"]),
+                    "detail": "Centered ╭─╮ rounded frame with surrounding margins & intact statusline below"
+                    if captured["centered_ok"]
+                    else "Modal not centered or missing margins/statusline",
+                },
+                {
+                    "id": "btw_shared_tokens",
+                    "label": "Shared Design Tokens (no | or $0.0000)",
+                    "ok": bool(captured["shared_tokens_ok"]),
+                    "detail": "Nerd Font icons + middle-dot sep + progressive disclosure"
+                    if captured["shared_tokens_ok"]
+                    else "Legacy ASCII pipes or idle noise detected",
+                },
+                {
+                    "id": "btw_focus_return",
+                    "label": "Esc closes & returns focus to main editor",
+                    "ok": bool(captured["focus_return_ok"]),
+                    "detail": "`hello-main` landed 100% in main editor after Esc closed modal"
+                    if captured["focus_return_ok"]
+                    else "Focus failed to return cleanly to main editor after Esc",
+                },
+                {
+                    "id": "btw_ambient_badge",
+                    "label": "Ambient `btw draft` statusline badge",
+                    "ok": bool(captured["ambient_badge_ok"]),
+                    "detail": "Row 2 shows clickable `btw draft` re-entry pill while closed"
+                    if captured["ambient_badge_ok"]
+                    else "Missing `btw draft` badge on statusline while closed",
+                },
+                {
+                    "id": "btw_draft_preserved",
+                    "label": "/btw reopens modal with draft preserved",
+                    "ok": bool(captured["draft_restored_ok"]),
+                    "detail": "Preserved `keep-my-draft` restored inside centered modal on /btw"
+                    if captured["draft_restored_ok"]
+                    else "Modal failed to reopen or lost composer draft",
+                },
+            ]
+        )
 
         ctx.render_png(
             "s14_btw_centered_modal.png",
             title="S14 · pi-btw Centered Modal Sheet (Esc Close & /btw Slash Workflow)",
             subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Clear-and-Center rounded frame · Esc close + focus return · /btw restores draft",
             sections=[
-                {"label": "1) /btw centered modal open (╭─╮ rounded frame, Esc-only close, slash-command workflow)", "rows": captured["r1"]},
-                {"label": "2) After typing `keep-my-draft` -> Esc close -> typing `hello-main` (100% in main editor + `btw draft` badge on Row 2)", "rows": captured["r2"]},
-                {"label": "3) /btw reopens centered modal with `keep-my-draft` intact inside btw>", "rows": captured["r3"]},
+                {
+                    "label": "1) /btw centered modal open (╭─╮ rounded frame, Esc-only close, slash-command workflow)",
+                    "rows": captured["r1"],
+                },
+                {
+                    "label": "2) After typing `keep-my-draft` -> Esc close -> typing `hello-main` (100% in main editor + `btw draft` badge on Row 2)",
+                    "rows": captured["r2"],
+                },
+                {
+                    "label": "3) /btw reopens centered modal with `keep-my-draft` intact inside btw>",
+                    "rows": captured["r3"],
+                },
             ],
         )
         return {
@@ -1813,12 +2985,18 @@ def _run_s15(ctx: RunContext) -> dict[str, Any]:
             # 2) Submit Turn 2 (1.35s TTFT), click `[x]` pill while streaming -> observe live background `btw` then settled `btw ready`
             send_and_drain("Summarize key invariants\r", 0.25)
             bounds = find_btw_modal_bounds(screen)
-            x_pos = _find_token_cell(screen, bounds[0], bounds[0] + 3, "[x]") if bounds else None
+            x_pos = (
+                _find_token_cell(screen, bounds[0], bounds[0] + 3, "[x]")
+                if bounds
+                else None
+            )
             if x_pos:
                 send_and_drain(_sgr_left_click(*x_pos), 0.35)
             else:
                 send_and_drain("/btw:close\r", 0.35)
-            mid_status = "\n".join(screen.row_text(r) for r in range(screen.rows - 4, screen.rows))
+            mid_status = "\n".join(
+                screen.row_text(r) for r in range(screen.rows - 4, screen.rows)
+            )
             saw_streaming_badge = "btw" in mid_status
 
             # Wait for background turn to finish -> Row 2 flips to amber `btw ready`
@@ -1834,7 +3012,9 @@ def _run_s15(ctx: RunContext) -> dict[str, Any]:
             )
 
             # 3) Click `btw ready` on statusline Row 2 -> reopens centered modal with Turn 2 reply; run `/btw:copy` (OSC 52)
-            ready_pos = _find_token_cell(screen, screen.rows - 4, screen.rows, "btw ready")
+            ready_pos = _find_token_cell(
+                screen, screen.rows - 4, screen.rows, "btw ready"
+            )
             if ready_pos:
                 send_and_drain(_sgr_left_click(*ready_pos), 0.8)
             else:
@@ -1863,8 +3043,7 @@ def _run_s15(ctx: RunContext) -> dict[str, Any]:
             t4 = [screen.row_text(r) for r in range(screen.rows)]
             joined4 = "\n".join(t4)
             captured["inject_ok"] = (
-                "╭" not in joined4
-                and "Key invariants: zero subprocesses" in joined4
+                "╭" not in joined4 and "Key invariants: zero subprocesses" in joined4
             )
 
             # Clean teardown: clear injected text from main editor so Pi exits cleanly with code 0
@@ -1875,51 +3054,88 @@ def _run_s15(ctx: RunContext) -> dict[str, Any]:
             str(demo_repo),
             cols=160,
             rows=28,
-            extra_args=["--tui-mode", "fullscreen", "--no-extensions", "--agent-dir", str(adir), "--session", str(parent_sess)],
+            extra_args=[
+                "--tui-mode",
+                "fullscreen",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "--session",
+                str(parent_sess),
+            ],
             env_overrides=env,
             settle_sec=2.3,
             driver=driver,
         )
 
-        batches = [captured["m1"], captured["f1"], captured["f2"], captured["m3"], captured["f3"], captured["f4"]]
+        batches = [
+            captured["m1"],
+            captured["f1"],
+            captured["f2"],
+            captured["m3"],
+            captured["f3"],
+            captured["f4"],
+        ]
         checks = audit_footer_grids(batches, ctx.wide_icons, rc)
         checks.append(audit_zero_unicode_ellipsis(batches))
-        checks.extend([
-            {
-                "id": "btw_live_tool_cache",
-                "label": "Live SSE reply + read() pill + 80% cache",
-                "ok": bool(captured["live_reply_ok"]),
-                "detail": "Rendered read(README.md), 80% cache hit, 2t & cost in BTW footer" if captured["live_reply_ok"] else "Missing live reply, tool pill, cache%, or populated footer",
-            },
-            {
-                "id": "btw_bg_ready_badge",
-                "label": "Background stream -> `btw ready` badge",
-                "ok": bool(captured["bg_ready_ok"]),
-                "detail": "[x] closed during streaming; Row 2 transitioned to clickable `btw ready`" if captured["bg_ready_ok"] else "Missing background `btw` -> `btw ready` statusline badge",
-            },
-            {
-                "id": "btw_click_reopen_osc52",
-                "label": "Click `btw ready` reopen + /btw:copy OSC 52",
-                "ok": bool(captured["click_reopen_copy_ok"]),
-                "detail": "Row 2 click reopened modal with 85% reply; /btw:copy emitted OSC 52" if captured["click_reopen_copy_ok"] else "Failed click reopen or /btw:copy OSC 52",
-            },
-            {
-                "id": "btw_inject_reintegrate",
-                "label": "/btw:inject auto-closes into main editor",
-                "ok": bool(captured["inject_ok"]),
-                "detail": "Modal auto-closed and BTW reply staged into main editor" if captured["inject_ok"] else "Failed /btw:inject into main editor",
-            },
-        ])
+        checks.extend(
+            [
+                {
+                    "id": "btw_live_tool_cache",
+                    "label": "Live SSE reply + read() pill + 80% cache",
+                    "ok": bool(captured["live_reply_ok"]),
+                    "detail": "Rendered read(README.md), 80% cache hit, 2t & cost in BTW footer"
+                    if captured["live_reply_ok"]
+                    else "Missing live reply, tool pill, cache%, or populated footer",
+                },
+                {
+                    "id": "btw_bg_ready_badge",
+                    "label": "Background stream -> `btw ready` badge",
+                    "ok": bool(captured["bg_ready_ok"]),
+                    "detail": "[x] closed during streaming; Row 2 transitioned to clickable `btw ready`"
+                    if captured["bg_ready_ok"]
+                    else "Missing background `btw` -> `btw ready` statusline badge",
+                },
+                {
+                    "id": "btw_click_reopen_osc52",
+                    "label": "Click `btw ready` reopen + /btw:copy OSC 52",
+                    "ok": bool(captured["click_reopen_copy_ok"]),
+                    "detail": "Row 2 click reopened modal with 85% reply; /btw:copy emitted OSC 52"
+                    if captured["click_reopen_copy_ok"]
+                    else "Failed click reopen or /btw:copy OSC 52",
+                },
+                {
+                    "id": "btw_inject_reintegrate",
+                    "label": "/btw:inject auto-closes into main editor",
+                    "ok": bool(captured["inject_ok"]),
+                    "detail": "Modal auto-closed and BTW reply staged into main editor"
+                    if captured["inject_ok"]
+                    else "Failed /btw:inject into main editor",
+                },
+            ]
+        )
 
         ctx.render_png(
             "s15_btw_live_stream_reintegration.png",
             title="S15 · pi-btw Live SSE Streaming, Tool Pill, Statusline Re-Entry & Reintegration",
             subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Real MockMagpieServer SSE · read() tool · 80%/85% cache · `btw ready` click · /btw:copy (OSC 52) · /btw:inject",
             sections=[
-                {"label": "1) Live BTW turn settled: `read(README.md)` tool pill · green `80%` cache hit · populated footer (`47k · 2t · $cost`) + combined statusline Row 2", "rows": captured["r1"]},
-                {"label": "2) Closed via `[x]` mid-stream -> Turn 2 settles in background -> Row 2 shows clickable `btw ready` badge", "rows": captured["r2"]},
-                {"label": "3) Clicking `btw ready` reopens modal with Turn 2 (`85%` cache) + `/btw:copy` emits OSC 52 & amber status confirmation", "rows": captured["r3"]},
-                {"label": "4) `/btw:inject` auto-closes centered modal cleanly and stages the BTW reply directly into Pi's main editor", "rows": captured["r4"]},
+                {
+                    "label": "1) Live BTW turn settled: `read(README.md)` tool pill · green `80%` cache hit · populated footer (`47k · 2t · $cost`) + combined statusline Row 2",
+                    "rows": captured["r1"],
+                },
+                {
+                    "label": "2) Closed via `[x]` mid-stream -> Turn 2 settles in background -> Row 2 shows clickable `btw ready` badge",
+                    "rows": captured["r2"],
+                },
+                {
+                    "label": "3) Clicking `btw ready` reopens modal with Turn 2 (`85%` cache) + `/btw:copy` emits OSC 52 & amber status confirmation",
+                    "rows": captured["r3"],
+                },
+                {
+                    "label": "4) `/btw:inject` auto-closes centered modal cleanly and stages the BTW reply directly into Pi's main editor",
+                    "rows": captured["r4"],
+                },
             ],
         )
         return {
@@ -1980,7 +3196,17 @@ def _run_s16(ctx: RunContext) -> dict[str, Any]:
             captured["r1"] = slice_modal_band(screen)
             captured["m1"] = slice_btw_modal_cells(screen)
             t1 = "\n".join(screen.row_text(r) for r in range(screen.rows))
-            captured["lines"].append("[drawer] " + " | ".join(line.strip() for line in t1.splitlines() if "Threads" in line or "[RO]" in line or "[SUB]" in line or "[DEB]" in line))
+            captured["lines"].append(
+                "[drawer] "
+                + " | ".join(
+                    line.strip()
+                    for line in t1.splitlines()
+                    if "Threads" in line
+                    or "[RO]" in line
+                    or "[SUB]" in line
+                    or "[DEB]" in line
+                )
+            )
             captured["drawer_ok"] = (
                 "Threads [All]" in t1
                 and "Search:" in t1
@@ -1998,7 +3224,9 @@ def _run_s16(ctx: RunContext) -> dict[str, Any]:
             captured["m2"] = slice_btw_modal_cells(screen)
             t2_rows = [screen.row_text(r) for r in range(screen.rows)]
             t2 = "\n".join(t2_rows)
-            jump_row_txt = next((line for line in t2_rows if "[v Jump to latest]" in line), "")
+            jump_row_txt = next(
+                (line for line in t2_rows if "[v Jump to latest]" in line), ""
+            )
             captured["lines"].append(f"[drift-scroll] {jump_row_txt.strip()}")
             captured["drift_scroll_ok"] = (
                 "[+2 sync]" in t2
@@ -2006,7 +3234,10 @@ def _run_s16(ctx: RunContext) -> dict[str, Any]:
                 and "write(src/auth.ts) RO" in t2
                 and "55%" in t2
                 and "[v Jump to latest]" in t2
-                and ("[v Jump to latest]│" in jump_row_txt or "[v Jump to latest]┃" in jump_row_txt)
+                and (
+                    "[v Jump to latest]│" in jump_row_txt
+                    or "[v Jump to latest]┃" in jump_row_txt
+                )
             )
 
             # 3) Multi-model Debate + Cross-model Cold Cache footer (wait 3.3s so transient toast clears and settled footer renders)
@@ -2042,7 +3273,15 @@ def _run_s16(ctx: RunContext) -> dict[str, Any]:
             str(demo_repo),
             cols=160,
             rows=28,
-            extra_args=["--tui-mode", "fullscreen", "--no-extensions", "--agent-dir", str(adir), "--session", str(parent_sess)],
+            extra_args=[
+                "--tui-mode",
+                "fullscreen",
+                "--no-extensions",
+                "--agent-dir",
+                str(adir),
+                "--session",
+                str(parent_sess),
+            ],
             env_overrides=env,
             settle_sec=2.3,
             driver=driver,
@@ -2051,42 +3290,64 @@ def _run_s16(ctx: RunContext) -> dict[str, Any]:
         batches = [captured["m1"], captured["m2"], captured["m3"], captured["m4"]]
         checks = audit_footer_grids(batches, ctx.wide_icons, rc)
         checks.append(audit_zero_unicode_ellipsis(batches))
-        checks.extend([
-            {
-                "id": "btw_threads_drawer",
-                "label": "Threads drawer [All] + [RO]/[SUB]/[DEB]",
-                "ok": bool(captured["drawer_ok"]),
-                "detail": "Drawer lists all 4 threads across session/all scopes with search cursor" if captured["drawer_ok"] else "Missing expected drawer items or [All] scope",
-            },
-            {
-                "id": "btw_drift_blocked_scroll",
-                "label": "Drift [+2 sync] + RO gate + scrollbar",
-                "ok": bool(captured["drift_scroll_ok"]),
-                "detail": "Amber [+2 sync], write() RO pill, 55% cache, continuous scrollbar + [v Jump to latest]" if captured["drift_scroll_ok"] else "Missing drift badge, blocked RO pill, or continuous jump scrollbar",
-            },
-            {
-                "id": "btw_debate_xmodel",
-                "label": "Debate [DEBATE] + cold xmodel footer",
-                "ok": bool(captured["debate_xmodel_ok"]),
-                "detail": "R1 speaker headers + exception-only grok/grok-4.7 & amber `cold xmodel`" if captured["debate_xmodel_ok"] else "Missing debate headers or cross-model cold cache indicator",
-            },
-            {
-                "id": "btw_promoted_subagent",
-                "label": "Promoted [SUB:sub9f4] + green `sub>`",
-                "ok": bool(captured["promoted_ok"]),
-                "detail": "Promoted header badge, green `sub>` composer, and subagent attribution rendered" if captured["promoted_ok"] else "Missing promoted [SUB] header or `sub>` prompt",
-            },
-        ])
+        checks.extend(
+            [
+                {
+                    "id": "btw_threads_drawer",
+                    "label": "Threads drawer [All] + [RO]/[SUB]/[DEB]",
+                    "ok": bool(captured["drawer_ok"]),
+                    "detail": "Drawer lists all 4 threads across session/all scopes with search cursor"
+                    if captured["drawer_ok"]
+                    else "Missing expected drawer items or [All] scope",
+                },
+                {
+                    "id": "btw_drift_blocked_scroll",
+                    "label": "Drift [+2 sync] + RO gate + scrollbar",
+                    "ok": bool(captured["drift_scroll_ok"]),
+                    "detail": "Amber [+2 sync], write() RO pill, 55% cache, continuous scrollbar + [v Jump to latest]"
+                    if captured["drift_scroll_ok"]
+                    else "Missing drift badge, blocked RO pill, or continuous jump scrollbar",
+                },
+                {
+                    "id": "btw_debate_xmodel",
+                    "label": "Debate [DEBATE] + cold xmodel footer",
+                    "ok": bool(captured["debate_xmodel_ok"]),
+                    "detail": "R1 speaker headers + exception-only grok/grok-4.7 & amber `cold xmodel`"
+                    if captured["debate_xmodel_ok"]
+                    else "Missing debate headers or cross-model cold cache indicator",
+                },
+                {
+                    "id": "btw_promoted_subagent",
+                    "label": "Promoted [SUB:sub9f4] + green `sub>`",
+                    "ok": bool(captured["promoted_ok"]),
+                    "detail": "Promoted header badge, green `sub>` composer, and subagent attribution rendered"
+                    if captured["promoted_ok"]
+                    else "Missing promoted [SUB] header or `sub>` prompt",
+                },
+            ]
+        )
 
         ctx.render_png(
             "s16_btw_threads_drift_debate.png",
             title="S16 · pi-btw Threads Drawer, Drift/RO-Gate/Scroll, Multi-Model Debate & Promoted [SUB]",
             subtitle="pi 1.8.0 --tui-mode fullscreen · 160x28 · Deterministic session & store · Every BTW mode & visual state",
             sections=[
-                {"label": "1) Threads Drawer (`/btw:list` + `Tab` -> `[All]`): `[RO]` / `[SUB]` / `[DEB]` + cross-session scope + focused `Search:` cursor", "rows": captured["r1"]},
-                {"label": "2) Drifted RO Thread (`[+2 sync]`, `read()` + amber `write() RO` blocked pill, `55%` amber cache, scrolled up with `[v Jump to latest]` & continuous scrollbar)", "rows": captured["r2"]},
-                {"label": "3) Multi-Model Debate (`[DEBATE]`, amber `R1` speaker headers, exception-only `grok/grok-4.7` & amber `cold xmodel` footer)", "rows": captured["r3"]},
-                {"label": "4) Promoted Subagent Thread (`[SUB:sub9f4]`, green `sub>` steering prompt, `sub:sub9f4` footer & run attribution)", "rows": captured["r4"]},
+                {
+                    "label": "1) Threads Drawer (`/btw:list` + `Tab` -> `[All]`): `[RO]` / `[SUB]` / `[DEB]` + cross-session scope + focused `Search:` cursor",
+                    "rows": captured["r1"],
+                },
+                {
+                    "label": "2) Drifted RO Thread (`[+2 sync]`, `read()` + amber `write() RO` blocked pill, `55%` amber cache, scrolled up with `[v Jump to latest]` & continuous scrollbar)",
+                    "rows": captured["r2"],
+                },
+                {
+                    "label": "3) Multi-Model Debate (`[DEBATE]`, amber `R1` speaker headers, exception-only `grok/grok-4.7` & amber `cold xmodel` footer)",
+                    "rows": captured["r3"],
+                },
+                {
+                    "label": "4) Promoted Subagent Thread (`[SUB:sub9f4]`, green `sub>` steering prompt, `sub:sub9f4` footer & run attribution)",
+                    "rows": captured["r4"],
+                },
             ],
         )
         return {
@@ -2112,7 +3373,15 @@ def _run_s17(ctx: RunContext) -> dict[str, Any]:
         _write_btw_parent_session(parent_sess, str(demo_repo), "test-s17-btw", turns=2)
         _seed_btw_store(adir, "test-s17-btw", str(demo_repo))
         env = {"PI_CODING_AGENT_DIR": str(adir), "GIT_CONFIG_GLOBAL": "/dev/null"}
-        common = ["--tui-mode", "fullscreen", "--no-extensions", "--agent-dir", str(adir), "--session", str(parent_sess)]
+        common = [
+            "--tui-mode",
+            "fullscreen",
+            "--no-extensions",
+            "--agent-dir",
+            str(adir),
+            "--session",
+            str(parent_sess),
+        ]
 
         sections: list[dict[str, Any]] = []
         batches: list[tuple[int, list[list[dict[str, Any]]]]] = []
@@ -2124,12 +3393,30 @@ def _run_s17(ctx: RunContext) -> dict[str, Any]:
 
         # 1 & 2) Narrow (84x22) and ultra-narrow (68x20) centered modals with right-edge guide `▏`
         for cols, rows_h, label in (
-            (84, 22, "1) Narrow centered modal (`84x22`, right boundary marked by `▏` — compact margins & unobstructed bottom dock)"),
-            (68, 20, "2) Ultra-narrow centered modal (`68x20`, right boundary marked by `▏` — Row 2 pills gracefully pruned & ASCII `...` truncation)"),
+            (
+                84,
+                22,
+                "1) Narrow centered modal (`84x22`, right boundary marked by `▏` — compact margins & unobstructed bottom dock)",
+            ),
+            (
+                68,
+                20,
+                "2) Ultra-narrow centered modal (`68x20`, right boundary marked by `▏` — Row 2 pills gracefully pruned & ASCII `...` truncation)",
+            ),
         ):
-            cap_narrow: dict[str, Any] = {"screen_rows": [], "modal": (cols, []), "footer": (cols, []), "ok": False}
+            cap_narrow: dict[str, Any] = {
+                "screen_rows": [],
+                "modal": (cols, []),
+                "footer": (cols, []),
+                "ok": False,
+            }
 
-            def narrow_driver(screen: TerminalScreen, send_and_drain: Any, _c: int = cols, _cap: dict[str, Any] = cap_narrow) -> None:
+            def narrow_driver(
+                screen: TerminalScreen,
+                send_and_drain: Any,
+                _c: int = cols,
+                _cap: dict[str, Any] = cap_narrow,
+            ) -> None:
                 send_and_drain("/btw:resume Auth middleware audit\r", 1.0)
                 _cap["screen_rows"] = screen.slice_rows(0, screen.rows)
                 _cap["modal"] = slice_btw_modal_cells(screen)
@@ -2147,18 +3434,36 @@ def _run_s17(ctx: RunContext) -> dict[str, Any]:
                 send_and_drain("\x1b", 0.3)
 
             sc_n, rc_n = run_pi_pty_session(
-                str(ctx.repo_root), str(demo_repo), cols, rows_h,
-                extra_args=common, env_overrides=env, settle_sec=2.2, driver=narrow_driver,
+                str(ctx.repo_root),
+                str(demo_repo),
+                cols,
+                rows_h,
+                extra_args=common,
+                env_overrides=env,
+                settle_sec=2.2,
+                driver=narrow_driver,
             )
             max_rc = max(max_rc, rc_n)
             narrow_ok = narrow_ok and bool(cap_narrow["ok"])
             batches.append(cap_narrow["modal"])
             batches.append(cap_narrow["footer"])
-            sections.append({"label": label, "rows": _pad_rows_with_guide(cap_narrow["screen_rows"], cols, 140)})
-            lines.append(f"[{cols}x{rows_h}] modal_ok={cap_narrow['ok']} top={sc_n.row_text(1)[:60]}")
+            sections.append(
+                {
+                    "label": label,
+                    "rows": _pad_rows_with_guide(cap_narrow["screen_rows"], cols, 140),
+                }
+            )
+            lines.append(
+                f"[{cols}x{rows_h}] modal_ok={cap_narrow['ok']} top={sc_n.row_text(1)[:60]}"
+            )
 
         # 3) Borderless fullscreen mode (`/btw:layout full` at `140x24`) + `/btw:layout center` restore check
-        cap_full: dict[str, Any] = {"screen_rows": [], "modal": (140, []), "full_ok": False, "restore_ok": False}
+        cap_full: dict[str, Any] = {
+            "screen_rows": [],
+            "modal": (140, []),
+            "full_ok": False,
+            "restore_ok": False,
+        }
 
         def full_driver(screen: TerminalScreen, send_and_drain: Any) -> None:
             send_and_drain("/btw:resume Auth middleware audit\r", 0.9)
@@ -2180,41 +3485,59 @@ def _run_s17(ctx: RunContext) -> dict[str, Any]:
             send_and_drain("\x1b", 0.3)
 
         _, rc_f = run_pi_pty_session(
-            str(ctx.repo_root), str(demo_repo), 140, 24,
-            extra_args=common, env_overrides=env, settle_sec=2.2, driver=full_driver,
+            str(ctx.repo_root),
+            str(demo_repo),
+            140,
+            24,
+            extra_args=common,
+            env_overrides=env,
+            settle_sec=2.2,
+            driver=full_driver,
         )
         max_rc = max(max_rc, rc_f)
         full_mode_ok = bool(cap_full["full_ok"])
         center_restore_ok = bool(cap_full["restore_ok"])
         batches.append(cap_full["modal"])
-        sections.append({
-            "label": "3) Borderless fullscreen mode (`/btw:layout full` at `140x24` — zero side `│` frames for clean Shift+drag copy, `[Center]` pill)",
-            "rows": cap_full["screen_rows"],
-        })
-        lines.append(f"[140x24 full] full_ok={full_mode_ok} restore_ok={center_restore_ok}")
+        sections.append(
+            {
+                "label": "3) Borderless fullscreen mode (`/btw:layout full` at `140x24` — zero side `│` frames for clean Shift+drag copy, `[Center]` pill)",
+                "rows": cap_full["screen_rows"],
+            }
+        )
+        lines.append(
+            f"[140x24 full] full_ok={full_mode_ok} restore_ok={center_restore_ok}"
+        )
 
         checks = audit_footer_grids(batches, ctx.wide_icons, max_rc)
         checks.append(audit_zero_unicode_ellipsis(batches))
-        checks.extend([
-            {
-                "id": "btw_narrow_centered",
-                "label": "Narrow 84x22 & 68x20 centered frames",
-                "ok": narrow_ok,
-                "detail": "Centered frames & pruned pills fit cleanly within 84 and 68 cols" if narrow_ok else "Narrow modal frame missing or overflowed",
-            },
-            {
-                "id": "btw_full_borderless",
-                "label": "/btw:layout full borderless + [Center]",
-                "ok": full_mode_ok,
-                "detail": "Zero ╭/╰ borders in full mode with [Center] pill on row 0" if full_mode_ok else "Full mode did not render borderless layout or [Center] pill",
-            },
-            {
-                "id": "btw_center_restore",
-                "label": "/btw:layout center restores rounded box",
-                "ok": center_restore_ok,
-                "detail": "Rounded ╭─╮╰─╯ centered frame restored cleanly from full mode" if center_restore_ok else "Failed to restore centered frame from full mode",
-            },
-        ])
+        checks.extend(
+            [
+                {
+                    "id": "btw_narrow_centered",
+                    "label": "Narrow 84x22 & 68x20 centered frames",
+                    "ok": narrow_ok,
+                    "detail": "Centered frames & pruned pills fit cleanly within 84 and 68 cols"
+                    if narrow_ok
+                    else "Narrow modal frame missing or overflowed",
+                },
+                {
+                    "id": "btw_full_borderless",
+                    "label": "/btw:layout full borderless + [Center]",
+                    "ok": full_mode_ok,
+                    "detail": "Zero ╭/╰ borders in full mode with [Center] pill on row 0"
+                    if full_mode_ok
+                    else "Full mode did not render borderless layout or [Center] pill",
+                },
+                {
+                    "id": "btw_center_restore",
+                    "label": "/btw:layout center restores rounded box",
+                    "ok": center_restore_ok,
+                    "detail": "Rounded ╭─╮╰─╯ centered frame restored cleanly from full mode"
+                    if center_restore_ok
+                    else "Failed to restore centered frame from full mode",
+                },
+            ]
+        )
 
         ctx.render_png(
             "s17_btw_responsive_and_full.png",
@@ -2238,23 +3561,176 @@ def _run_s17(ctx: RunContext) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 SCENARIOS: list[ScenarioSpec] = [
-    ScenarioSpec("S01", "s01_main_baseline", "Main Repo Baseline (Live Magpie)", "Live Magpie Codex + pi-extensions repo", ("quota", "baseline", "layout"), 160, False, _run_s01),
-    ScenarioSpec("S02", "s02_rich_session_active", "Full-Load Active Session", "Stratified 3-row default + high context + billing + 2 subagents", ("usage", "subagents", "layout"), 180, False, _run_s02),
-    ScenarioSpec("S03", "s03_magpie_group_routing", "Magpie Routing Group", "Dynamic group/* route attribution + peers", ("quota",), 160, False, _run_s03),
-    ScenarioSpec("S04", "s04_git_worktree_comparison", "Git Worktree Comparison", "Main repo vs locked local-tracking worktree", ("git",), 160, True, _run_s04),
-    ScenarioSpec("S05", "s05_git_conflict_detached", "Git Conflict & Detached HEAD", "Active MERGE conflict + detached short SHA", ("git",), 160, True, _run_s05),
-    ScenarioSpec("S06", "s06_thinking_levels_7", "All 7 Thinking Effort Levels", "off → minimal → low → medium → high → xhigh → max", ("icons", "layout"), 140, True, _run_s06),
-    ScenarioSpec("S07", "s07_semantic_colors_quota", "Banked Reset & Quota Semantics", ">7d blue / 48h..7d amber / <=48h red + used%", ("quota", "colors"), 160, True, _run_s07),
-    ScenarioSpec("S08", "s08_layout_modes", "Layout Modes (1 / 2 / 3 Lines)", "Live `/statusline mode` compact / balanced / auto", ("layout", "usage"), 140, True, _run_s08),
-    ScenarioSpec("S09", "s09_responsive_widths", "Responsive Width Degradation", "160 → 120 → 88 → 64 → 52 cols zero-overflow matrix", ("layout", "git", "usage"), 160, True, _run_s09),
-    ScenarioSpec("S10", "s10_subagent_task_rows", "Dynamic Subagent Task Rows", "Cap 3 + +2 overflow + urgency sort + 30s retention", ("subagents",), 156, False, _run_s10),
-    ScenarioSpec("S11", "s11_subagent_schedules_alerts", "Schedules, Tool-Hang & Alerts", "Row 4+ schedule row + scheduleOrigin + hung tool + pressure pills", ("subagents", "schedules"), 156, False, _run_s11),
-    ScenarioSpec("S12", "s12_ttft_fullscreen_interactive", "Live TTFT & Fullscreen Mouse", "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation", ("usage", "layout", "interactive"), 160, False, _run_s12),
-    ScenarioSpec("S13", "s13_execution_lifecycle", "In-Flight Phase & Turns", "Live tool_exec phase, multi-turn settle, compaction & truncation badges", ("usage", "layout", "execution"), 160, False, _run_s13),
-    ScenarioSpec("S14", "s14_btw_centered_modal", "BTW Centered Modal & Focus", "Clear-and-Center modal, Esc close/focus return, ambient statusline badge & draft restore", ("btw", "layout", "interactive"), 160, False, _run_s14),
-    ScenarioSpec("S15", "s15_btw_live_stream_reintegration", "BTW Live Stream & Reintegration", "Real SSE streaming, read() tool pill, 80%/85% cache, `btw ready` click re-entry, /btw:copy & /btw:inject", ("btw", "usage", "interactive"), 160, False, _run_s15),
-    ScenarioSpec("S16", "s16_btw_threads_drift_debate", "BTW Drawer, Drift, Debate & SUB", "Threads drawer [All], [+2 sync] drift + blocked RO tool + scrollbar, [DEBATE] cold xmodel, [SUB] mode", ("btw", "layout"), 160, True, _run_s16),
-    ScenarioSpec("S17", "s17_btw_responsive_and_full", "BTW Responsive & Full Mode", "Narrow 84x22 & 68x20 centered modals + borderless `/btw:layout full` (140x24) & center restore", ("btw", "layout"), 140, True, _run_s17),
+    ScenarioSpec(
+        "S01",
+        "s01_main_baseline",
+        "Main Repo Baseline (Live Magpie)",
+        "Live Magpie Codex + pi-extensions repo",
+        ("quota", "baseline", "layout"),
+        160,
+        False,
+        _run_s01,
+    ),
+    ScenarioSpec(
+        "S02",
+        "s02_rich_session_active",
+        "Full-Load Active Session",
+        "Stratified 3-row default + high context + billing + 2 subagents",
+        ("usage", "subagents", "layout"),
+        180,
+        False,
+        _run_s02,
+    ),
+    ScenarioSpec(
+        "S03",
+        "s03_magpie_group_routing",
+        "Magpie Routing Group",
+        "Dynamic group/* route attribution + peers",
+        ("quota",),
+        160,
+        False,
+        _run_s03,
+    ),
+    ScenarioSpec(
+        "S04",
+        "s04_git_worktree_comparison",
+        "Git Worktree Comparison",
+        "Main repo vs locked local-tracking worktree",
+        ("git",),
+        160,
+        True,
+        _run_s04,
+    ),
+    ScenarioSpec(
+        "S05",
+        "s05_git_conflict_detached",
+        "Git Conflict & Detached HEAD",
+        "Active MERGE conflict + detached short SHA",
+        ("git",),
+        160,
+        True,
+        _run_s05,
+    ),
+    ScenarioSpec(
+        "S06",
+        "s06_thinking_levels_7",
+        "All 7 Thinking Effort Levels",
+        "off → minimal → low → medium → high → xhigh → max",
+        ("icons", "layout"),
+        140,
+        True,
+        _run_s06,
+    ),
+    ScenarioSpec(
+        "S07",
+        "s07_semantic_colors_quota",
+        "Banked Reset & Quota Semantics",
+        ">7d blue / 48h..7d amber / <=48h red + used%",
+        ("quota", "colors"),
+        160,
+        True,
+        _run_s07,
+    ),
+    ScenarioSpec(
+        "S08",
+        "s08_layout_modes",
+        "Layout Modes (1 / 2 / 3 Lines)",
+        "Live `/statusline mode` compact / balanced / auto",
+        ("layout", "usage"),
+        140,
+        True,
+        _run_s08,
+    ),
+    ScenarioSpec(
+        "S09",
+        "s09_responsive_widths",
+        "Responsive Width Degradation",
+        "160 → 120 → 88 → 64 → 52 cols zero-overflow matrix",
+        ("layout", "git", "usage"),
+        160,
+        True,
+        _run_s09,
+    ),
+    ScenarioSpec(
+        "S10",
+        "s10_subagent_task_rows",
+        "Dynamic Subagent Task Rows",
+        "Cap 3 + +2 overflow + urgency sort + 30s retention",
+        ("subagents",),
+        156,
+        False,
+        _run_s10,
+    ),
+    ScenarioSpec(
+        "S11",
+        "s11_subagent_schedules_alerts",
+        "Schedules, Tool-Hang & Alerts",
+        "Row 4+ schedule row + scheduleOrigin + hung tool + pressure pills",
+        ("subagents", "schedules"),
+        156,
+        False,
+        _run_s11,
+    ),
+    ScenarioSpec(
+        "S12",
+        "s12_ttft_fullscreen_interactive",
+        "Live TTFT & Fullscreen Mouse",
+        "Real SSE turn TTFT + SGR hover/click/OSC 52 direct manipulation",
+        ("usage", "layout", "interactive"),
+        160,
+        False,
+        _run_s12,
+    ),
+    ScenarioSpec(
+        "S13",
+        "s13_execution_lifecycle",
+        "In-Flight Phase & Turns",
+        "Live tool_exec phase, multi-turn settle, compaction & truncation badges",
+        ("usage", "layout", "execution"),
+        160,
+        False,
+        _run_s13,
+    ),
+    ScenarioSpec(
+        "S14",
+        "s14_btw_centered_modal",
+        "BTW Centered Modal & Focus",
+        "Clear-and-Center modal, Esc close/focus return, ambient statusline badge & draft restore",
+        ("btw", "layout", "interactive"),
+        160,
+        False,
+        _run_s14,
+    ),
+    ScenarioSpec(
+        "S15",
+        "s15_btw_live_stream_reintegration",
+        "BTW Live Stream & Reintegration",
+        "Real SSE streaming, read() tool pill, 80%/85% cache, `btw ready` click re-entry, /btw:copy & /btw:inject",
+        ("btw", "usage", "interactive"),
+        160,
+        False,
+        _run_s15,
+    ),
+    ScenarioSpec(
+        "S16",
+        "s16_btw_threads_drift_debate",
+        "BTW Drawer, Drift, Debate & SUB",
+        "Threads drawer [All], [+2 sync] drift + blocked RO tool + scrollbar, [DEBATE] cold xmodel, [SUB] mode",
+        ("btw", "layout"),
+        160,
+        True,
+        _run_s16,
+    ),
+    ScenarioSpec(
+        "S17",
+        "s17_btw_responsive_and_full",
+        "BTW Responsive & Full Mode",
+        "Narrow 84x22 & 68x20 centered modals + borderless `/btw:layout full` (140x24) & center restore",
+        ("btw", "layout"),
+        140,
+        True,
+        _run_s17,
+    ),
 ]
 
 SCENARIO_BY_ID: dict[str, ScenarioSpec] = {s.id: s for s in SCENARIOS}
@@ -2263,7 +3739,10 @@ FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
     ("extensions/statusline/git.ts", ("S04", "S05", "S09")),
     ("extensions/statusline/subagents.ts", ("S02", "S10", "S11", "S14", "S15")),
     ("extensions/statusline/quota/", ("S01", "S03", "S07")),
-    ("extensions/statusline/usage.ts", ("S02", "S08", "S09", "S12", "S13", "S14", "S15")),
+    (
+        "extensions/statusline/usage.ts",
+        ("S02", "S08", "S09", "S12", "S13", "S14", "S15"),
+    ),
     ("extensions/btw/", ("S14", "S15", "S16", "S17")),
     ("extensions/shared/", None),
     # Core layout / icons / format / config / types / index affect the entire matrix (None = ALL)
@@ -2276,7 +3755,9 @@ FILE_TO_SCENARIOS: list[tuple[str, tuple[str, ...] | None]] = [
 ]
 
 
-def select_scenarios_for_files(changed_files: list[str]) -> tuple[list[ScenarioSpec], str]:
+def select_scenarios_for_files(
+    changed_files: list[str],
+) -> tuple[list[ScenarioSpec], str]:
     """Map changed repo-relative paths to the minimal affected scenario set."""
     if not changed_files:
         return list(SCENARIOS), "all scenarios (no changed extension files detected)"

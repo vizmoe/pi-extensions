@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG } from "../extensions/statusline/config.ts";
 import { QuotaManager } from "../extensions/statusline/quota/index.ts";
@@ -75,7 +75,7 @@ describe("cross-process quota cache, singleflight lease, and focus revalidation"
 				provider: "deepseek",
 				id: "deepseek-chat",
 				baseUrl: "https://api.deepseek.com/v1",
-			} as unknown as Model<any>;
+			} as unknown as Model<Api>;
 			const fakeRegistry = {
 				getApiKeyAndHeaders: async () => ({ ok: false as const }),
 			} as unknown as ModelRegistry;

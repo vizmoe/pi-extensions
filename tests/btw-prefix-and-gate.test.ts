@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { getCurrentTools, type Api, type AssistantMessage, type Model, type SystemMessage, type Tool } from "@earendil-works/pi-ai";
-import { evaluateBtwToolCall, extractShellMutatedPaths, FileOverlapTracker } from "../extensions/btw/capability-gate.ts";
+import {
+	type Api,
+	type AssistantMessage,
+	getCurrentTools,
+	type Model,
+	type SystemMessage,
+	type Tool,
+} from "@earendil-works/pi-ai";
+import {
+	evaluateBtwToolCall,
+	extractShellMutatedPaths,
+	FileOverlapTracker,
+} from "../extensions/btw/capability-gate.ts";
 import {
 	applyBtwSessionAffinity,
 	captureParentPrefixSnapshot,
@@ -126,7 +137,13 @@ describe("BTW prefix invariance, fork surgery, thinking portability, and affinit
 		assert.equal(repaired[2], tr1);
 		// Orphaned toolResult removed; synthetic toolResult appended strictly for call-2
 		assert.equal(repaired.length, 4);
-		const synth = repaired[3] as { role: string; toolCallId: string; toolName: string; isError: boolean; content: Array<{ text: string }> };
+		const synth = repaired[3] as {
+			role: string;
+			toolCallId: string;
+			toolName: string;
+			isError: boolean;
+			content: Array<{ text: string }>;
+		};
 		assert.equal(synth.role, "toolResult");
 		assert.equal(synth.toolCallId, "call-2");
 		assert.equal(synth.toolName, "bash");
@@ -153,7 +170,10 @@ describe("BTW prefix invariance, fork surgery, thinking portability, and affinit
 		const otherTarget = { provider: "openai", api: "openai-responses" as Api, id: "gpt-5" };
 		const crossOut = sanitizeThinkingBlocksForModel([signedMsg], otherTarget);
 		const converted = crossOut[0] as AssistantMessage;
-		assert.equal(converted.content.some((b) => b.type === "thinking"), false);
+		assert.equal(
+			converted.content.some((b) => b.type === "thinking"),
+			false,
+		);
 		assert.equal(converted.content.length, 2);
 		assert.match((converted.content[0] as { text: string }).text, /Internal trace/);
 		assert.equal((converted.content[1] as { text: string }).text, "Answer");

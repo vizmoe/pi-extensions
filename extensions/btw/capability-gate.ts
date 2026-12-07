@@ -73,7 +73,8 @@ export function extractShellMutatedPaths(command: string, cwd: string): string[]
 		if (norm) found.add(norm);
 	}
 
-	const cmdTargetRe = /\b(?:tee(?:\s+-a)?|touch|rm(?:\s+-[rf]+)?|sed\s+-i(?:\s+['"][^'"]*['"])?\s+['"][^'"]*['"])\s+("[^"]+"|'[^']+'|[^\s|;&]+)/g;
+	const cmdTargetRe =
+		/\b(?:tee(?:\s+-a)?|touch|rm(?:\s+-[rf]+)?|sed\s+-i(?:\s+['"][^'"]*['"])?\s+['"][^'"]*['"])\s+("[^"]+"|'[^']+'|[^\s|;&]+)/g;
 	for (const match of command.matchAll(cmdTargetRe)) {
 		const raw = match[1];
 		if (!raw) continue;
@@ -177,11 +178,11 @@ export class FileOverlapTracker {
 				out.push(rec.path);
 			}
 		}
-		return out.sort();
+		return out.sort((a, b) => a.localeCompare(b));
 	}
 
 	getAllTouchedFiles(): string[] {
-		return [...this.touched.keys()].sort();
+		return [...this.touched.keys()].sort((a, b) => a.localeCompare(b));
 	}
 
 	shouldIsolateWorktree(sinceMs: number): { isolate: boolean; reason?: string; touchedFiles: string[] } {

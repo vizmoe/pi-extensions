@@ -157,7 +157,8 @@ export function emptyBtwUsage(): BtwUsageTotals {
 export function addBtwUsage(target: BtwUsageTotals, delta: Partial<BtwUsageTotals> | undefined): void {
 	if (!delta) return;
 	if (typeof delta.input === "number" && Number.isFinite(delta.input) && delta.input > 0) target.input += delta.input;
-	if (typeof delta.output === "number" && Number.isFinite(delta.output) && delta.output > 0) target.output += delta.output;
+	if (typeof delta.output === "number" && Number.isFinite(delta.output) && delta.output > 0)
+		target.output += delta.output;
 	if (typeof delta.cacheRead === "number" && Number.isFinite(delta.cacheRead) && delta.cacheRead > 0) {
 		target.cacheRead += delta.cacheRead;
 	}
@@ -179,7 +180,9 @@ export function cloneBtwUsage(src: BtwUsageTotals): BtwUsageTotals {
 	};
 }
 
-export function computeCacheHitRatio(usage: Pick<BtwUsageTotals, "input" | "cacheRead" | "cacheWrite">): number | undefined {
+export function computeCacheHitRatio(
+	usage: Pick<BtwUsageTotals, "input" | "cacheRead" | "cacheWrite">,
+): number | undefined {
 	const totalInput = usage.input + usage.cacheRead + usage.cacheWrite;
 	if (totalInput <= 0) return undefined;
 	return usage.cacheRead / totalInput;

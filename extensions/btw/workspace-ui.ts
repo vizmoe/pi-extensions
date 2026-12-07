@@ -268,7 +268,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}) {
 		this.tui = options.tui;
 		this.theme = options.theme;
-		void options.config;
 		this.overlayOptions = options.overlayOptions;
 		this.state = options.initialState;
 		this.callbacks = options.callbacks;
@@ -393,7 +392,10 @@ export class BtwWorkspacePane implements Component, Focusable {
 				if (this.panelMode === "threads") {
 					if (this.drawerResults.length > 0) {
 						const step = delta > 0 ? 1 : -1;
-						this.drawerSelectedIdx = Math.max(0, Math.min(this.drawerResults.length - 1, this.drawerSelectedIdx + step));
+						this.drawerSelectedIdx = Math.max(
+							0,
+							Math.min(this.drawerResults.length - 1, this.drawerSelectedIdx + step),
+						);
 					}
 				} else {
 					this.scrollTranscriptBy(delta);
@@ -757,7 +759,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 			if (ex.toolCalls && ex.toolCalls.length > 0) {
 				const pillTokens = ex.toolCalls.map((tc) => {
 					const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
-					if (tc.status === "blocked") return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
+					if (tc.status === "blocked")
+						return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
 					if (tc.status === "error") return `${styledIcon(t, ICONS.failed, "error")}${t.fg("error", tag)}`;
 					return `${styledIcon(t, ICONS.tool, "dim")}${t.fg("dim", tag)}`;
 				});
@@ -776,7 +779,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 				const sep = renderSep(t);
 				const pillTokens = this.state.streamingTools.map((tc) => {
 					const tag = tc.summary ? `${tc.name}(${tc.summary})` : tc.name;
-					if (tc.status === "blocked") return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
+					if (tc.status === "blocked")
+						return `${styledIcon(t, ICONS.lock, "amber")}${paintTone(t, "amber", `${tag} RO`)}`;
 					if (tc.status === "running") return `${styledIcon(t, ICONS.tool, "accent")}${t.fg("accent", `${tag}...`)}`;
 					if (tc.status === "error") return `${styledIcon(t, ICONS.failed, "error")}${t.fg("error", `${tag} err`)}`;
 					return `${styledIcon(t, ICONS.tool, "dim")}${t.fg("dim", tag)}`;
@@ -793,14 +797,21 @@ export class BtwWorkspacePane implements Component, Focusable {
 		return lines;
 	}
 
-	private buildThreadsDrawerLines(innerWidth: number, bodyRows: number, rowOffset: number, contentLeftCol: number): string[] {
+	private buildThreadsDrawerLines(
+		innerWidth: number,
+		bodyRows: number,
+		rowOffset: number,
+		contentLeftCol: number,
+	): string[] {
 		const t = this.theme;
 		const lines: string[] = [];
 		const scopeLabel = this.drawerAllSessions ? "All" : "Session";
 		const hintRaw = "Tab:scope · ^R:name · ^D:del · Esc:back";
 		const headerLeft = `${styledIcon(t, ICONS.rounds, "accent")}${t.fg("text", "Threads")} ${t.fg("dim", `[${scopeLabel}]`)}`;
 		const remainingHint = Math.max(0, innerWidth - visibleWidth(headerLeft) - 1);
-		lines.push(remainingHint >= 8 ? `${headerLeft} ${t.fg("muted", truncateAscii(hintRaw, remainingHint))}` : headerLeft);
+		lines.push(
+			remainingHint >= 8 ? `${headerLeft} ${t.fg("muted", truncateAscii(hintRaw, remainingHint))}` : headerLeft,
+		);
 		const filterLine = `${t.fg("muted", "Search: ")}${t.fg("text", this.drawerQuery)}${this.focused ? `${CURSOR_MARKER}${renderFakeCursor(" ")}` : ""}`;
 		lines.push(filterLine);
 		lines.push(t.fg("borderMuted", "─".repeat(Math.max(4, innerWidth))));
@@ -811,7 +822,10 @@ export class BtwWorkspacePane implements Component, Focusable {
 		}
 
 		const maxItems = Math.max(1, bodyRows - 3);
-		const start = Math.max(0, Math.min(this.drawerSelectedIdx - Math.floor(maxItems / 2), Math.max(0, this.drawerResults.length - maxItems)));
+		const start = Math.max(
+			0,
+			Math.min(this.drawerSelectedIdx - Math.floor(maxItems / 2), Math.max(0, this.drawerResults.length - maxItems)),
+		);
 		for (let i = start; i < Math.min(this.drawerResults.length, start + maxItems); i++) {
 			const item = this.drawerResults[i]!;
 			const selected = i === this.drawerSelectedIdx;
@@ -992,7 +1006,9 @@ export class BtwWorkspacePane implements Component, Focusable {
 
 		// Header Row 2: Anchor + Cache Warmth + Drift ... [Inject] [Copy] [Promote] [Debate]
 		const row2Idx = out.length;
-		const leafLabel = this.state.thread.anchor.anchorLeafId ? `@${this.state.thread.anchor.anchorLeafId.slice(0, 6)}` : "@root";
+		const leafLabel = this.state.thread.anchor.anchorLeafId
+			? `@${this.state.thread.anchor.anchorLeafId.slice(0, 6)}`
+			: "@root";
 		const leftPieces2: string[] = [`${styledIcon(t, ICONS.branch, "dim")}${t.fg("dim", leafLabel)}`];
 
 		const warmTone = this.state.parentCache.state === "warm" ? "dim" : "amber";
@@ -1066,9 +1082,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		} else if (this.panelMode === "rename") {
 			out.push(frameLine(t.fg("accent", "Rename thread (Enter to save, Esc to cancel):")));
 			out.push(
-				frameLine(
-					`${t.fg("text", this.renameDraft)}${this.focused ? `${CURSOR_MARKER}${renderFakeCursor(" ")}` : ""}`,
-				),
+				frameLine(`${t.fg("text", this.renameDraft)}${this.focused ? `${CURSOR_MARKER}${renderFakeCursor(" ")}` : ""}`),
 			);
 			for (let r = 2; r < bodyRows; r++) out.push(frameLine(""));
 		} else {

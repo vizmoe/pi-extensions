@@ -120,7 +120,8 @@ function sanitizeIncomingDraftForQuestion(
 		if (question.allowCustom && typeof rawDraft.customText === "string") {
 			const clamped = clampString(rawDraft.customText) ?? "";
 			patch.customText = clamped;
-			patch.customEnabled = typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
+			patch.customEnabled =
+				typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
 		}
 	} else if (question.type === "multi") {
 		if (Array.isArray(rawDraft.multiSelected)) {
@@ -128,13 +129,13 @@ function sanitizeIncomingDraftForQuestion(
 			const filtered = [
 				...new Set(rawDraft.multiSelected.filter((v): v is string => typeof v === "string" && valid.has(v))),
 			];
-			patch.multiSelected =
-				question.maxSelections !== undefined ? filtered.slice(0, question.maxSelections) : filtered;
+			patch.multiSelected = question.maxSelections !== undefined ? filtered.slice(0, question.maxSelections) : filtered;
 		}
 		if (question.allowCustom && typeof rawDraft.customText === "string") {
 			const clamped = clampString(rawDraft.customText) ?? "";
 			patch.customText = clamped;
-			patch.customEnabled = typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
+			patch.customEnabled =
+				typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
 		}
 	} else if (question.type === "text") {
 		if (typeof rawDraft.textValue === "string") {
@@ -147,7 +148,8 @@ function sanitizeIncomingDraftForQuestion(
 		if (question.allowCustom && typeof rawDraft.customText === "string") {
 			const clamped = clampString(rawDraft.customText) ?? "";
 			patch.customText = clamped;
-			patch.customEnabled = typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
+			patch.customEnabled =
+				typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
 		}
 	}
 
@@ -192,7 +194,7 @@ function sanitizeIncomingDraftMap(
  */
 export function parseGlimpseGuestMessage(raw: unknown, request: InterviewRequest): GlimpseGuestMessage | undefined {
 	const rec = asRecord(raw);
-	if (!rec || rec.v !== 1 || typeof rec.type !== "string") return undefined;
+	if (rec?.v !== 1 || typeof rec.type !== "string") return undefined;
 
 	switch (rec.type) {
 		case "ready":
@@ -266,7 +268,7 @@ export function buildGlimpseHtml(
 	const initialPayload = safeJsonForScript(buildGlimpseHostPayload(model));
 	const runtimeConfig = safeJsonForScript({
 		transport,
-		webToken: transport === "web" ? options.webToken ?? "" : "",
+		webToken: transport === "web" ? (options.webToken ?? "") : "",
 	});
 	const appearance = options.appearance === "light" ? "light" : "dark";
 	const safeTitle = escapeHtml(model.request.title);

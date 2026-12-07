@@ -5,14 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { EventBus, SessionEntry } from "@earendil-works/pi-coding-agent";
-import {
-	BTW_LEDGER_CHANGED_EVENT,
-	BTW_LEDGER_REPLY_PREFIX,
-	BTW_LEDGER_REQUEST_EVENT,
-	type BtwLedgerRequest,
-	type BtwLedgerSnapshot,
-} from "../extensions/shared/btw-protocol.ts";
-import { totalUsageTokens } from "../extensions/shared/format.ts";
+import { BtwThreadStore, computeAnchorDrift, extractIncrementalParentUpdates } from "../extensions/btw/store.ts";
 import {
 	buildMultiModelDebateScript,
 	formatSelectiveReintegration,
@@ -22,7 +15,14 @@ import {
 	SUBAGENT_RPC_REQUEST_EVENT,
 	SubagentRpcClient,
 } from "../extensions/btw/subagent-bridge.ts";
-import { BtwThreadStore, computeAnchorDrift, extractIncrementalParentUpdates } from "../extensions/btw/store.ts";
+import {
+	BTW_LEDGER_CHANGED_EVENT,
+	BTW_LEDGER_REPLY_PREFIX,
+	BTW_LEDGER_REQUEST_EVENT,
+	type BtwLedgerRequest,
+	type BtwLedgerSnapshot,
+} from "../extensions/shared/btw-protocol.ts";
+import { totalUsageTokens } from "../extensions/shared/format.ts";
 import { SubagentTracker } from "../extensions/statusline/subagents.ts";
 import { applySubagentCostOverlay, computeSessionUsage } from "../extensions/statusline/usage.ts";
 
@@ -130,7 +130,14 @@ describe("BtwThreadStore tree anchoring, search, drift, and incremental updates"
 					model: "gpt-5",
 					stopReason: "stop",
 					timestamp: 200,
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					usage: {
+						input: 10,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 15,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
 				},
 			},
 			{
@@ -153,7 +160,14 @@ describe("BtwThreadStore tree anchoring, search, drift, and incremental updates"
 					model: "gpt-5",
 					stopReason: "stop",
 					timestamp: 400,
-					usage: { input: 20, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					usage: {
+						input: 20,
+						output: 10,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 30,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
 				},
 			},
 		];
@@ -263,7 +277,12 @@ describe("pi-subagents RPC promotion, multi-model debate, and unified statusline
 				},
 			});
 			store.appendExchange(thread.id, { id: "u1", timestamp: 1100, role: "user", text: "Fix cookie flags" });
-			store.appendExchange(thread.id, { id: "a1", timestamp: 1200, role: "assistant", text: "Need HttpOnly + SameSite=Lax" });
+			store.appendExchange(thread.id, {
+				id: "a1",
+				timestamp: 1200,
+				role: "assistant",
+				text: "Need HttpOnly + SameSite=Lax",
+			});
 
 			const res = await promoteBtwToSubagent(rpc, thread, {
 				agent: "worker",
@@ -489,7 +508,12 @@ describe("pi-subagents RPC promotion, multi-model debate, and unified statusline
 				},
 			});
 			store.appendExchange(thread.id, { id: "u1", timestamp: 600, role: "user", text: "Check TTL" });
-			store.appendExchange(thread.id, { id: "a2", timestamp: 700, role: "assistant", text: "Use 5m short retention on child." });
+			store.appendExchange(thread.id, {
+				id: "a2",
+				timestamp: 700,
+				role: "assistant",
+				text: "Use 5m short retention on child.",
+			});
 
 			const last = formatSelectiveReintegration(thread, "last");
 			assert.match(last ?? "", /\[BTW handoff: cache-plan @ a1\]/);

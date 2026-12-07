@@ -1,5 +1,5 @@
 import { existsSync, type FSWatcher, watch } from "node:fs";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { QuotaSnapshot, StatuslineConfig } from "../types.ts";
 import { fetchBuiltinProviderQuota, supportsBuiltinQuota } from "./builtin.ts";
@@ -24,12 +24,12 @@ const MAGPIE_USAGE_WATCH_MIN_GAP_MS = 8_000;
 const BLURRED_POLL_MULTIPLIER = 3;
 
 interface QuotaContextInput {
-	model: Model<any> | undefined;
+	model: Model<Api> | undefined;
 	modelRegistry: ModelRegistry;
 	latestResponseId?: string;
 }
 
-function builtinCacheKey(model: Model<any>): string {
+function builtinCacheKey(model: Model<Api>): string {
 	if (model.baseUrl) {
 		try {
 			const host = new URL(model.baseUrl).host;
@@ -294,7 +294,7 @@ export class QuotaManager {
 	}
 
 	private async refreshMagpie(
-		model: Model<any>,
+		model: Model<Api>,
 		modelRegistry: ModelRegistry,
 		latestResponseId: string | undefined,
 		cfg: StatuslineConfig["quota"],
@@ -319,7 +319,9 @@ export class QuotaManager {
 			}
 
 			const needModels =
-				forceModelsRefresh || this.magpieFastCapableModels === undefined || this.magpieModelsEndpoint !== modelsEndpoint;
+				forceModelsRefresh ||
+				this.magpieFastCapableModels === undefined ||
+				this.magpieModelsEndpoint !== modelsEndpoint;
 			const modelsPromise = needModels
 				? fetchMagpieFastCapableModelsHttp(modelsEndpoint, apiKey, controller.signal).catch(() => undefined)
 				: Promise.resolve(undefined);
@@ -338,9 +340,13 @@ export class QuotaManager {
 			}
 			if (fetchedFastModels !== undefined) {
 				const prevSig = this.magpieFastCapableModels
-					? Array.from(this.magpieFastCapableModels).sort().join(",")
+					? Array.from(this.magpieFastCapableModels)
+							.sort((a, b) => a.localeCompare(b))
+							.join(",")
 					: undefined;
-				const nextSig = Array.from(fetchedFastModels).sort().join(",");
+				const nextSig = Array.from(fetchedFastModels)
+					.sort((a, b) => a.localeCompare(b))
+					.join(",");
 				this.magpieFastCapableModels = fetchedFastModels;
 				this.magpieModelsEndpoint = modelsEndpoint;
 				if (prevSig !== nextSig) {
@@ -364,7 +370,7 @@ export class QuotaManager {
 	}
 
 	private async refreshBuiltin(
-		model: Model<any>,
+		model: Model<Api>,
 		modelRegistry: ModelRegistry,
 		effectiveIntervalMs: number,
 		force: boolean,

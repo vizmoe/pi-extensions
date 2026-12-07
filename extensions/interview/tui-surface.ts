@@ -790,11 +790,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 		if (this.model.collapsed) {
 			const expandLabel = "[Expand]";
 			const glimpseLabel =
-				this.model.glimpseState === "open"
-					? "[Glimpse live]"
-					: this.model.glimpseState === "closed"
-						? "[Glimpse]"
-						: "";
+				this.model.glimpseState === "open" ? "[Glimpse live]" : this.model.glimpseState === "closed" ? "[Glimpse]" : "";
 			const rightPlain = glimpseLabel ? `${glimpseLabel} ${expandLabel}` : expandLabel;
 			const leftBudget = Math.max(8, innerWidth - rightPlain.length - 1);
 			const lead = `${styledIcon(t, ICONS.progress, "accent")}${t.fg("text", truncateAscii(this.model.request.title, Math.max(4, leftBudget - 10)))} ${t.fg("dim", `${answered}/${answerable}`)}`;
@@ -957,7 +953,9 @@ export class InterviewTuiComponent implements Component, Focusable {
 
 		const err = this.model.validationErrors[q.id];
 		if (err) {
-			out.push(frameLine(`${styledIcon(t, ICONS.warning, "error")}${t.fg("error", truncateAscii(err, innerWidth - 4))}`));
+			out.push(
+				frameLine(`${styledIcon(t, ICONS.warning, "error")}${t.fg("error", truncateAscii(err, innerWidth - 4))}`),
+			);
 		}
 
 		out.push(frameLine(""));
@@ -969,8 +967,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 				const isCursor = cursor === i && this.model.inputMode === "navigate";
 				const isSelected =
 					q.type === "single" ? draft.singleSelected === opt.value : draft.multiSelected.includes(opt.value);
-				const isRec =
-					q.type === "single" ? q.recommended === opt.value : q.recommended.includes(opt.value);
+				const isRec = q.type === "single" ? q.recommended === opt.value : q.recommended.includes(opt.value);
 
 				const rowIdx = out.length;
 				const pointer = isCursor ? t.fg("accent", "> ") : "  ";
@@ -1028,7 +1025,9 @@ export class InterviewTuiComponent implements Component, Focusable {
 					action: "option",
 					index: q.options.length,
 				});
-				out.push(frameLine(this.renderEditableLine(prefix, draft.customText, placeholder, innerWidth, isEditingCustom)));
+				out.push(
+					frameLine(this.renderEditableLine(prefix, draft.customText, placeholder, innerWidth, isEditingCustom)),
+				);
 			}
 
 			if (focusedPreview) {
@@ -1122,11 +1121,7 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 	}
 
-	private renderSubmitBody(
-		out: string[],
-		innerWidth: number,
-		frameLine: (content: string) => string,
-	): void {
+	private renderSubmitBody(out: string[], innerWidth: number, frameLine: (content: string) => string): void {
 		const t = this.theme;
 		const answers = buildAnswersFromDrafts(this.model.request, this.model.drafts);
 
@@ -1147,11 +1142,16 @@ export class InterviewTuiComponent implements Component, Focusable {
 			this.hitRegions.push({ row: rowIdx, x0: 2, x1: 2 + innerWidth, action: "tab", index: i });
 			out.push(frameLine(`${head}${paintTone(t, valTone, truncateAscii(summary, valBudget))}`));
 			if (draft?.note.trim()) {
-				out.push(frameLine(`    ${t.fg("dim", `note: ${truncateAscii(draft.note.trim(), Math.max(6, innerWidth - 10))}`)}`));
+				out.push(
+					frameLine(`    ${t.fg("dim", `note: ${truncateAscii(draft.note.trim(), Math.max(6, innerWidth - 10))}`)}`),
+				);
 			}
 		}
 
-		if (this.model.request.allowGlobalNote && (this.model.inputMode === "global_note" || this.model.globalNote.trim())) {
+		if (
+			this.model.request.allowGlobalNote &&
+			(this.model.inputMode === "global_note" || this.model.globalNote.trim())
+		) {
 			out.push(frameLine(""));
 			const prefix = `${t.fg("dim", "Global note:")} `;
 			out.push(
@@ -1209,8 +1209,6 @@ export class InterviewTuiComponent implements Component, Focusable {
 		}
 
 		const joined = parts.map((p) => t.fg("dim", p)).join(sep);
-		return visibleWidth(joined) <= innerWidth
-			? joined
-			: t.fg("dim", truncateAscii(parts.join(" · "), innerWidth));
+		return visibleWidth(joined) <= innerWidth ? joined : t.fg("dim", truncateAscii(parts.join(" · "), innerWidth));
 	}
 }

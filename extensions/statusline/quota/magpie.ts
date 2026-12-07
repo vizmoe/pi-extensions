@@ -370,7 +370,7 @@ export function readMagpieQuotasFromDisk(configDir = getMagpieConfigDir()): Magp
 		const q = record?.quota;
 		if (!q || typeof q !== "object") continue;
 
-		// Match served.json keys like "codex@ai@viz.moe" or "opencode-go#b1e4bac8e8"
+		// Match served.json keys like "codex@example.com" or "opencode-go#b1e4bac8e8"
 		let lastServedAt: string | undefined;
 		let isLast = false;
 		const provider = q.provider?.toLowerCase();
@@ -746,7 +746,7 @@ export function selectMagpieQuota(
 					const route =
 						opts.routeAttribution === undefined
 							? readRecentMagpieRoute(modelId, opts.latestResponseId)
-							: opts.routeAttribution ?? undefined;
+							: (opts.routeAttribution ?? undefined);
 					const attributedIdx = route ? memberCandidates.findIndex((c) => c.vendor === route.provider) : -1;
 
 					if (attributedIdx >= 0) {
@@ -796,7 +796,7 @@ export function selectMagpieQuota(
 		const route =
 			opts.routeAttribution === undefined
 				? readRecentMagpieRoute(modelId, opts.latestResponseId)
-				: opts.routeAttribution ?? undefined;
+				: (opts.routeAttribution ?? undefined);
 		if (route) {
 			const matched = entries
 				.filter((e) => e.provider?.toLowerCase() === route.provider)

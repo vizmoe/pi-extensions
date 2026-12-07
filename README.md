@@ -43,10 +43,13 @@ Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-wor
 ## Installation
 
 ```bash
-# Try for a single session
+# Install from GitHub
+pi install git:github.com/vizmoe/pi-extensions
+
+# Or try for a single session from a local checkout
 pi -e /path/to/pi-extensions
 
-# Or install persistently as a local package
+# Or install persistently from a local checkout
 pi install /path/to/pi-extensions
 ```
 

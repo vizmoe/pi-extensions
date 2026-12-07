@@ -298,7 +298,10 @@ function compactToolArgs(toolName: string | undefined, rawArgs: unknown): string
 	const lowerTool = toolName?.toLowerCase() ?? "";
 	if (lowerTool === "read" || lowerTool === "write" || lowerTool === "edit") {
 		// Show concise trailing path segments (e.g. `src/auth.ts`)
-		const parts = cleaned.replace(/^["']|["']$/g, "").split("/").filter(Boolean);
+		const parts = cleaned
+			.replace(/^["']|["']$/g, "")
+			.split("/")
+			.filter(Boolean);
 		if (parts.length >= 2) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 		return basename(cleaned) || cleaned;
 	}
@@ -432,7 +435,10 @@ function extractBudgetAlert(
 		const tokens = asRecord(usageBudget.tokens);
 		if (usageBudget.exhausted === true) {
 			const reason = asNonEmptyString(usageBudget.reason);
-			return { label: reason === "costUsd" ? "cost limit" : reason === "tokens" ? "tok limit" : "budget hit", severity: "error" };
+			return {
+				label: reason === "costUsd" ? "cost limit" : reason === "tokens" ? "tok limit" : "budget hit",
+				severity: "error",
+			};
 		}
 		if (cost) {
 			const used = asFiniteNumber(cost.used) ?? 0;
@@ -615,7 +621,7 @@ export class SubagentTracker {
 
 	private ingestBtwLedger(raw: unknown): void {
 		const rec = asRecord(raw);
-		if (!rec || rec.version !== 1) return;
+		if (rec?.version !== 1) return;
 		const sessionId = asNonEmptyString(rec.sessionId);
 		if (!sessionId) return;
 		if (this.activeSessionId && sessionId !== this.activeSessionId) return;
@@ -647,7 +653,9 @@ export class SubagentTracker {
 					cost: finiteNonNeg(usageRec.cost),
 					turns: Math.max(0, Math.round(finiteNonNeg(usageRec.turns))),
 				},
-				...(asFiniteNumber(t.lastCacheHitRatio) !== undefined ? { lastCacheHitRatio: asFiniteNumber(t.lastCacheHitRatio) } : {}),
+				...(asFiniteNumber(t.lastCacheHitRatio) !== undefined
+					? { lastCacheHitRatio: asFiniteNumber(t.lastCacheHitRatio) }
+					: {}),
 			});
 		}
 
@@ -716,8 +724,7 @@ export class SubagentTracker {
 				this.removeToolPlaceholders(toolCallId);
 			} else {
 				const targetAgent =
-					asNonEmptyString(data.agent) ??
-					(Array.isArray(data.agents) ? asNonEmptyString(data.agents[0]) : undefined);
+					asNonEmptyString(data.agent) ?? (Array.isArray(data.agents) ? asNonEmptyString(data.agents[0]) : undefined);
 				for (const [tcId, specs] of this.toolPrompts) {
 					if (!targetAgent || specs.some((s) => s.agent === targetAgent)) {
 						inheritedSpecs = specs;
@@ -765,7 +772,8 @@ export class SubagentTracker {
 						const agentName = agentList[i]!;
 						// Avoid setting `task` to the bare agent name when pi-subagents falls back description -> agent name
 						const resolvedTask =
-							spec?.task ?? (fallbackDesc && fallbackDesc.toLowerCase() !== agentName.toLowerCase() ? fallbackDesc : undefined);
+							spec?.task ??
+							(fallbackDesc && fallbackDesc.toLowerCase() !== agentName.toLowerCase() ? fallbackDesc : undefined);
 						const modelInfo = mergeTaskModel(undefined, asNonEmptyString(data.model), spec?.model);
 						this.upsertTask(itemId, {
 							id: itemId,
@@ -795,7 +803,8 @@ export class SubagentTracker {
 			const data = asRecord(raw);
 			if (!data) return;
 			const runId = asNonEmptyString(data.runId);
-			const childId = asNonEmptyString(data.childRunId) ?? asNonEmptyString(data.childId) ?? asNonEmptyString(data.workflowKey);
+			const childId =
+				asNonEmptyString(data.childRunId) ?? asNonEmptyString(data.childId) ?? asNonEmptyString(data.workflowKey);
 			const status = asNonEmptyString(data.status);
 			if (!childId || !status) return;
 
@@ -937,8 +946,7 @@ export class SubagentTracker {
 			const childId = asNonEmptyString(ev.childId) ?? asNonEmptyString(ev.childRunId);
 			const tool = asNonEmptyString(ev.currentTool);
 			const note =
-				cleanSingleLine(ev.reason ?? ev.summary ?? ev.message, 48) ??
-				(tool ? `${tool} waiting` : "needs attention");
+				cleanSingleLine(ev.reason ?? ev.summary ?? ev.message, 48) ?? (tool ? `${tool} waiting` : "needs attention");
 
 			let changed = false;
 			if (childId && this.tasks.has(childId)) {
@@ -1171,7 +1179,8 @@ export class SubagentTracker {
 				currentTool: tool,
 				currentToolArgs: tool ? toolArgs : undefined,
 				currentToolStartedAtMs: tool
-					? (asFiniteNumber(p.currentToolStartedAt) ?? (tool === existing?.currentTool ? existing?.currentToolStartedAtMs : now))
+					? (asFiniteNumber(p.currentToolStartedAt) ??
+						(tool === existing?.currentTool ? existing?.currentToolStartedAtMs : now))
 					: undefined,
 				longRunningTool: tool ? longRunningTool : false,
 				state: existing?.state === "attention" ? "attention" : state,
@@ -1528,7 +1537,12 @@ export class SubagentTracker {
 		return true;
 	}
 
-	private finalizeByRunId(runId: string, terminal: SubagentTaskState, note: string | undefined, nowMs: number): boolean {
+	private finalizeByRunId(
+		runId: string,
+		terminal: SubagentTaskState,
+		note: string | undefined,
+		nowMs: number,
+	): boolean {
 		let changed = false;
 		for (const [key, item] of [...this.tasks.entries()]) {
 			if (item.id === runId || item.runId === runId) {
@@ -1695,7 +1709,8 @@ export class SubagentTracker {
 				currentTool: tool,
 				currentToolArgs: tool ? toolArgs : undefined,
 				currentToolStartedAtMs: tool
-					? (asFiniteNumber(step.currentToolStartedAt) ?? (tool === existing?.currentTool ? existing?.currentToolStartedAtMs : nowMs))
+					? (asFiniteNumber(step.currentToolStartedAt) ??
+						(tool === existing?.currentTool ? existing?.currentToolStartedAtMs : nowMs))
 					: undefined,
 				longRunningTool: tool ? stepActivityLong : false,
 				scheduleOrigin: resolvedScheduleOrigin,
@@ -2271,7 +2286,7 @@ export class SubagentTracker {
 				currentToolStartedAtMs: tool
 					? (asFiniteNumber(activity?.currentToolStartedAt) ?? existing?.currentToolStartedAtMs)
 					: undefined,
-				longRunningTool: tool ? (longRunningTool || existing?.longRunningTool || false) : false,
+				longRunningTool: tool ? longRunningTool || existing?.longRunningTool || false : false,
 				state: existing?.state === "attention" ? "attention" : state,
 				startedAtMs,
 				source: existing?.source === "status_file" ? "status_file" : "rpc",

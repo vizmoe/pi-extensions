@@ -79,10 +79,7 @@ export class SharedQuotaCache {
 				pid: process.pid,
 			};
 			const payload: SharedQuotaCacheFile = { version: 1, entries };
-			const tmpPath = join(
-				this.cacheDir,
-				`.${CACHE_FILENAME}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
-			);
+			const tmpPath = join(this.cacheDir, `.${CACHE_FILENAME}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
 			writeFileSync(tmpPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
 			renameSync(tmpPath, this.cachePath);
 		} catch {

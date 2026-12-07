@@ -220,10 +220,7 @@ export function loadInterviewConfig(
 
 export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = process.env): boolean {
 	return Boolean(
-		env.SSH_CONNECTION?.trim() ||
-			env.SSH_CLIENT?.trim() ||
-			env.SSH_TTY?.trim() ||
-			env.MOSH_SERVER_SIGNAL_TMOUT?.trim(),
+		env.SSH_CONNECTION?.trim() || env.SSH_CLIENT?.trim() || env.SSH_TTY?.trim() || env.MOSH_SERVER_SIGNAL_TMOUT?.trim(),
 	);
 }
 
@@ -296,9 +293,7 @@ export interface CapabilityProbeOptions {
  * Runtime Capability Negotiation across Pi's 4 execution modes (`tui`, `rpc`, `json`, `print`),
  * SSH/headless display detection, optional `glimpseui` native binary, and pure-Node loopback web surface.
  */
-export async function probeInterviewCapabilities(
-	options: CapabilityProbeOptions,
-): Promise<InterviewCapabilities> {
+export async function probeInterviewCapabilities(options: CapabilityProbeOptions): Promise<InterviewCapabilities> {
 	const env = options.env ?? process.env;
 	const platform = options.platform ?? process.platform;
 	const pathExists = options.pathExists ?? existsSync;
@@ -344,8 +339,7 @@ export async function probeInterviewCapabilities(
 	const webAvailable = tuiSupported && options.config.web !== "off";
 	const shouldAutoStartWeb =
 		webAvailable &&
-		(options.config.web === "always" ||
-			(options.config.web === "auto" && (isRemote || !glimpseAvailable)));
+		(options.config.web === "always" || (options.config.web === "auto" && (isRemote || !glimpseAvailable)));
 
 	let recommendedTransport: InterviewCapabilities["recommendedTransport"];
 	if (tuiSupported) {

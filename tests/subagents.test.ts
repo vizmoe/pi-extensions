@@ -27,7 +27,10 @@ function createFakeBus(): { bus: EventBus; emit: (channel: string, data: unknown
 
 describe("SubagentTracker", () => {
 	it("tracks foreground tool_execution_start/update/end with live task, tool, progress, dedup, and 30s retention", () => {
-		const tracker = new SubagentTracker(() => {}, () => 30_000);
+		const tracker = new SubagentTracker(
+			() => {},
+			() => 30_000,
+		);
 		const { bus, emit } = createFakeBus();
 		tracker.attach(bus);
 
@@ -53,24 +56,29 @@ describe("SubagentTracker", () => {
 		assert.equal(snap1.items[0]!.task, "Audit OAuth token refresh and session boundaries");
 
 		// Live streaming progress update from foreground executor
-		tracker.onToolUpdate("tc-1", "subagent", {}, {
-			details: {
-				mode: "single",
-				runId: "fg-1",
-				progress: [
-					{
-						index: 0,
-						agent: "scout",
-						sessionName: "review-auth",
-						status: "running",
-						task: "Audit OAuth token refresh and session boundaries",
-						currentTool: "read",
-						currentToolArgs: "/repo/src/auth/token.ts",
-						progressText: "Found race in refresh lock",
-					},
-				],
+		tracker.onToolUpdate(
+			"tc-1",
+			"subagent",
+			{},
+			{
+				details: {
+					mode: "single",
+					runId: "fg-1",
+					progress: [
+						{
+							index: 0,
+							agent: "scout",
+							sessionName: "review-auth",
+							status: "running",
+							task: "Audit OAuth token refresh and session boundaries",
+							currentTool: "read",
+							currentToolArgs: "/repo/src/auth/token.ts",
+							progressText: "Found race in refresh lock",
+						},
+					],
+				},
 			},
-		});
+		);
 
 		const snap2 = tracker.getSnapshot();
 		assert.equal(snap2.activeCount, 1);
@@ -101,7 +109,10 @@ describe("SubagentTracker", () => {
 	it("ingests async status.json, inherits unredacted task prompts, prioritizes attention, and handles jobs-changed", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-sl-sub-"));
 		try {
-			const tracker = new SubagentTracker(() => {}, () => 30_000);
+			const tracker = new SubagentTracker(
+				() => {},
+				() => 30_000,
+			);
 			const { bus, emit } = createFakeBus();
 			tracker.attach(bus);
 
@@ -213,7 +224,10 @@ describe("SubagentTracker", () => {
 	});
 
 	it("reconciles active runs via in-process RPC status snapshot on jobs-changed", async () => {
-		const tracker = new SubagentTracker(() => {}, () => 30_000);
+		const tracker = new SubagentTracker(
+			() => {},
+			() => 30_000,
+		);
 		const { bus, emit } = createFakeBus();
 
 		// Mock pi-subagents RPC bridge answering `status`
@@ -272,9 +286,12 @@ describe("SubagentTracker", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-sl-watch-"));
 		try {
 			let changes = 0;
-			const tracker = new SubagentTracker(() => {
-				changes += 1;
-			}, () => 30_000);
+			const tracker = new SubagentTracker(
+				() => {
+					changes += 1;
+				},
+				() => 30_000,
+			);
 			const { bus, emit } = createFakeBus();
 			tracker.attach(bus);
 
@@ -388,7 +405,10 @@ describe("SubagentTracker", () => {
 				}),
 			);
 
-			const tracker = new SubagentTracker(() => {}, () => 30_000);
+			const tracker = new SubagentTracker(
+				() => {},
+				() => 30_000,
+			);
 			const { bus, emit } = createFakeBus();
 
 			let rpcMode: "active" | "empty" = "active";
@@ -450,7 +470,11 @@ describe("SubagentTracker", () => {
 			const fgItem = afterReconcile.items.find((i) => i.id === "tc-fg-1:0");
 
 			assert.equal(recItem?.state, "completed", "Zombie run older than grace window should retire cleanly");
-			assert.equal(freshItem?.state, "running", "Fresh run inside 2s launch grace window must not be prematurely retired");
+			assert.equal(
+				freshItem?.state,
+				"running",
+				"Fresh run inside 2s launch grace window must not be prematurely retired",
+			);
 			assert.equal(fgItem?.state, "running", "Foreground tool runs must not be retired by asyncSnapshot");
 
 			tracker.detach();
@@ -501,7 +525,10 @@ describe("SubagentTracker", () => {
 				}),
 			);
 
-			const tracker = new SubagentTracker(() => {}, () => 30_000);
+			const tracker = new SubagentTracker(
+				() => {},
+				() => 30_000,
+			);
 			const { bus } = createFakeBus();
 			tracker.attach(bus);
 			tracker.setCwd(projectDir);
@@ -551,7 +578,10 @@ describe("SubagentTracker", () => {
 	it("captures subagent requested model and upgrades to effective model from status.json / progress without downgrading", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-sl-model-"));
 		try {
-			const tracker = new SubagentTracker(() => {}, () => 30_000);
+			const tracker = new SubagentTracker(
+				() => {},
+				() => 30_000,
+			);
 			const { bus, emit } = createFakeBus();
 			tracker.attach(bus);
 
@@ -564,21 +594,26 @@ describe("SubagentTracker", () => {
 			assert.equal(tracker.getSnapshot().items[0]!.model, "group/auto-fast");
 
 			// Effective model from foreground progress update supersedes requested alias
-			tracker.onToolUpdate("tc-m1", "subagent", {}, {
-				details: {
-					mode: "single",
-					runId: "fg-m1",
-					progress: [
-						{
-							index: 0,
-							agent: "scout",
-							status: "running",
-							model: "anthropic/claude-sonnet-4-5",
-							currentTool: "read",
-						},
-					],
+			tracker.onToolUpdate(
+				"tc-m1",
+				"subagent",
+				{},
+				{
+					details: {
+						mode: "single",
+						runId: "fg-m1",
+						progress: [
+							{
+								index: 0,
+								agent: "scout",
+								status: "running",
+								model: "anthropic/claude-sonnet-4-5",
+								currentTool: "read",
+							},
+						],
+					},
 				},
-			});
+			);
 			assert.equal(tracker.getSnapshot().items[0]!.model, "anthropic/claude-sonnet-4-5");
 
 			// Async status.json effective step.model supersedes requested tool arg model
@@ -637,9 +672,12 @@ describe("SubagentTracker", () => {
 			});
 
 			let changes = 0;
-			const tracker = new SubagentTracker(() => {
-				changes += 1;
-			}, () => 30_000);
+			const tracker = new SubagentTracker(
+				() => {
+					changes += 1;
+				},
+				() => 30_000,
+			);
 			tracker.attach(bus);
 
 			// 1. Live foreground update: merges results[] and progress[] per index via max (zero double-count), skips detached
@@ -649,19 +687,32 @@ describe("SubagentTracker", () => {
 					{ agent: "worker", task: "Check B" },
 				],
 			});
-			tracker.onToolUpdate("tc-cost-1", "subagent", {}, {
-				details: {
-					mode: "parallel",
-					progress: [
-						{ index: 0, agent: "scout", status: "running", inputTokens: 1_200, outputTokens: 300, cacheRead: 400 },
-						{ index: 1, agent: "worker", status: "detached", inputTokens: 9_999, outputTokens: 999 },
-					],
-					results: [
-						{ index: 0, agent: "scout", usage: { input: 1_200, output: 300, cacheRead: 400, cacheWrite: 50, cost: 0.06 } },
-						{ index: 1, agent: "worker", usage: { input: 9_999, output: 999, cacheRead: 0, cacheWrite: 0, cost: 0.99 } },
-					],
+			tracker.onToolUpdate(
+				"tc-cost-1",
+				"subagent",
+				{},
+				{
+					details: {
+						mode: "parallel",
+						progress: [
+							{ index: 0, agent: "scout", status: "running", inputTokens: 1_200, outputTokens: 300, cacheRead: 400 },
+							{ index: 1, agent: "worker", status: "detached", inputTokens: 9_999, outputTokens: 999 },
+						],
+						results: [
+							{
+								index: 0,
+								agent: "scout",
+								usage: { input: 1_200, output: 300, cacheRead: 400, cacheWrite: 50, cost: 0.06 },
+							},
+							{
+								index: 1,
+								agent: "worker",
+								usage: { input: 9_999, output: 999, cacheRead: 0, cacheWrite: 0, cost: 0.99 },
+							},
+						],
+					},
 				},
-			});
+			);
 
 			const fgSnap = tracker.getCostSnapshot();
 			assert.equal(fgSnap.inFlightForeground?.input, 1_200);
@@ -773,7 +824,11 @@ describe("SubagentTracker", () => {
 					{ details: { mode: "management", results: [], completions: [{ runId: "run-waited-live", results: [] }] } },
 					false,
 				);
-				assert.equal(tracker.getCostSnapshot().inFlightAsync, undefined, "bg_wait completion must prune liveAsyncUsage");
+				assert.equal(
+					tracker.getCostSnapshot().inFlightAsync,
+					undefined,
+					"bg_wait completion must prune liveAsyncUsage",
+				);
 			} finally {
 				rmSync(dir2, { recursive: true, force: true });
 			}

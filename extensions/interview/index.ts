@@ -54,9 +54,7 @@ function makeSimpleComponent(renderFn: (width: number) => string[]): Component {
 		invalidate() {},
 		render(width: number): string[] {
 			const safeW = Math.max(16, width);
-			return renderFn(safeW).map((line) =>
-				visibleWidth(line) > safeW ? sliceByColumn(line, 0, safeW, true) : line,
-			);
+			return renderFn(safeW).map((line) => (visibleWidth(line) > safeW ? sliceByColumn(line, 0, safeW, true) : line));
 		},
 	};
 }
@@ -147,7 +145,8 @@ export function buildDemoInterviewRequest(): InterviewRequest {
 					{
 						kind: "diff",
 						title: "Proposed cache hook",
-						content: "@@ -12,2 +12,5 @@\n export async function fetchUser(id: string) {\n+  const hit = cache.get(id);\n+  if (hit) return hit;\n   return await httpGet(`/users/${id}`);\n }",
+						content:
+							'@@ -12,2 +12,5 @@\n export async function fetchUser(id: string) {\n+  const hit = cache.get(id);\n+  if (hit) return hit;\n   return await httpGet("/users/" + id);\n }',
 					},
 				],
 				options: [
@@ -325,7 +324,9 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 						const ans = outcome.answers[q.id];
 						const prefix = `  ${theme.fg("muted", `${q.label}:`)} `;
 						const summary = formatAnswerSummary(q, ans);
-						lines.push(`${prefix}${theme.fg("text", truncateAscii(summary, Math.max(8, width - visibleWidth(prefix))))}`);
+						lines.push(
+							`${prefix}${theme.fg("text", truncateAscii(summary, Math.max(8, width - visibleWidth(prefix))))}`,
+						);
 						if (options.expanded && ans?.note) {
 							lines.push(`    ${theme.fg("dim", `note: ${truncateAscii(ans.note, Math.max(8, width - 10))}`)}`);
 						}
@@ -334,7 +335,9 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 						lines.push(theme.fg("dim", `  +${answerable.length - maxVisible} more answer(s)`));
 					}
 					if (outcome.globalNote) {
-						lines.push(`  ${theme.fg("dim", `global note: ${truncateAscii(outcome.globalNote, Math.max(8, width - 15))}`)}`);
+						lines.push(
+							`  ${theme.fg("dim", `global note: ${truncateAscii(outcome.globalNote, Math.max(8, width - 15))}`)}`,
+						);
 					}
 				} else if (outcome.action === "decline") {
 					const head = `${styledIcon(theme, ICONS.warning, "amber")}${paintTone(theme, "amber", "declined")}${sep}${theme.fg("muted", truncateAscii(request.title, Math.max(8, width - 28)))}${sep}${theme.fg("dim", outcome.surface)}`;
@@ -460,7 +463,10 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 					);
 					return;
 				}
-				ctx.ui.notify(formatInterviewResultForModel(demoReq, outcome), outcome.action === "accept" ? "info" : "warning");
+				ctx.ui.notify(
+					formatInterviewResultForModel(demoReq, outcome),
+					outcome.action === "accept" ? "info" : "warning",
+				);
 				return;
 			}
 

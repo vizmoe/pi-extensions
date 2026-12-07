@@ -9,10 +9,7 @@ export function totalUsageTokens(usage: {
 	cacheWrite: number;
 }): number {
 	return (
-		Math.max(0, usage.input) +
-		Math.max(0, usage.output) +
-		Math.max(0, usage.cacheRead) +
-		Math.max(0, usage.cacheWrite)
+		Math.max(0, usage.input) + Math.max(0, usage.output) + Math.max(0, usage.cacheRead) + Math.max(0, usage.cacheWrite)
 	);
 }
 

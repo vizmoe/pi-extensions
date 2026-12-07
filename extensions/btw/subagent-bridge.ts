@@ -54,11 +54,7 @@ function extractRunIdFromRecord(rec: Record<string, unknown> | undefined): strin
 	if (direct) return direct;
 	const details = asRecord(rec.details);
 	if (details) {
-		return (
-			asNonEmptyString(details.runId) ??
-			asNonEmptyString(details.asyncId) ??
-			asNonEmptyString(details.id)
-		);
+		return asNonEmptyString(details.runId) ?? asNonEmptyString(details.asyncId) ?? asNonEmptyString(details.id);
 	}
 	return undefined;
 }
@@ -68,7 +64,7 @@ function extractAsyncDirFromRecord(rec: Record<string, unknown> | undefined): st
 	const direct = asNonEmptyString(rec.asyncDir) ?? asNonEmptyString(rec.dir);
 	if (direct) return direct;
 	const details = asRecord(rec.details);
-	return details ? asNonEmptyString(details.asyncDir) ?? asNonEmptyString(details.dir) : undefined;
+	return details ? (asNonEmptyString(details.asyncDir) ?? asNonEmptyString(details.dir)) : undefined;
 }
 
 function usageToTotals(usage: Usage | undefined): BtwUsageTotals {
@@ -205,7 +201,10 @@ export class SubagentRpcClient {
 		return res.success;
 	}
 
-	async spawn(params: Record<string, unknown>, timeoutMs = 6_000): Promise<{
+	async spawn(
+		params: Record<string, unknown>,
+		timeoutMs = 6_000,
+	): Promise<{
 		ok: boolean;
 		runId?: string;
 		asyncDir?: string;
@@ -225,7 +224,11 @@ export class SubagentRpcClient {
 		};
 	}
 
-	async steer(runId: string, message: string, mode: "steer" | "follow_up" | "auto" = "auto"): Promise<{
+	async steer(
+		runId: string,
+		message: string,
+		mode: "steer" | "follow_up" | "auto" = "auto",
+	): Promise<{
 		ok: boolean;
 		text?: string;
 		error?: string;
@@ -237,7 +240,10 @@ export class SubagentRpcClient {
 		return { ok: true, text: asNonEmptyString(asRecord(res.data)?.text) };
 	}
 
-	async resume(runId: string, message: string): Promise<{
+	async resume(
+		runId: string,
+		message: string,
+	): Promise<{
 		ok: boolean;
 		runId?: string;
 		asyncDir?: string;
@@ -265,7 +271,10 @@ export class SubagentRpcClient {
 		return { ok: true };
 	}
 
-	async status(runId: string, lines = 40): Promise<{ ok: boolean; text?: string; details?: Record<string, unknown>; error?: string }> {
+	async status(
+		runId: string,
+		lines = 40,
+	): Promise<{ ok: boolean; text?: string; details?: Record<string, unknown>; error?: string }> {
 		const res = await this.request("status", { id: runId, lines }, 3_000);
 		if (!res.success) {
 			return { ok: false, error: res.error?.message ?? "Subagent RPC status failed." };
@@ -316,7 +325,9 @@ export function buildPromotionHandoffTask(thread: BtwThreadRecord, options: Prom
 
 	if (options.worktree) {
 		const detail = options.overlapReason ? ` (${options.overlapReason})` : "";
-		sections.push(`## Workspace Isolation\nRunning in a managed git worktree${detail}. Keep changes clean and report modified paths.`);
+		sections.push(
+			`## Workspace Isolation\nRunning in a managed git worktree${detail}. Keep changes clean and report modified paths.`,
+		);
 	} else if (options.overlapFiles && options.overlapFiles.length > 0) {
 		sections.push(
 			`## Concurrency Warning\nMain session recently touched: ${options.overlapFiles.join(", ")}. Avoid clobbering concurrent edits.`,
@@ -364,11 +375,13 @@ export async function promoteBtwToSubagent(
 /**
  * Read final output text from a `pi-subagents` async run directory (`status.json`) without spawning any process.
  */
-export function readPromotedRunOutput(asyncDir: string | undefined): {
-	state?: string;
-	output?: string;
-	error?: string;
-} | undefined {
+export function readPromotedRunOutput(asyncDir: string | undefined):
+	| {
+			state?: string;
+			output?: string;
+			error?: string;
+	  }
+	| undefined {
 	if (!asyncDir) return undefined;
 	const statusPath = join(asyncDir, "status.json");
 	if (!existsSync(statusPath)) return undefined;
@@ -585,7 +598,9 @@ export async function runDirectMultiModelDebate(options: {
 			"Produce a crisp summary with three sections: Consensus, Key Disagreements, and Recommended Decision.";
 		const synthPrompt = [
 			`Topic: ${options.topic}`,
-			entries.map((e) => `[Round ${e.debateRound ?? 1} | ${e.debateSpeaker ?? e.model ?? "model"}]\n${e.text}`).join("\n\n"),
+			entries
+				.map((e) => `[Round ${e.debateRound ?? 1} | ${e.debateSpeaker ?? e.model ?? "model"}]\n${e.text}`)
+				.join("\n\n"),
 		].join("\n\n");
 		synthesis = await runSpeaker(
 			rounds + 1,
@@ -639,11 +654,11 @@ export function formatSelectiveReintegration(
 	if (scope === "summary") {
 		const picks: string[] = [];
 		const userTurns = thread.exchanges.filter((e) => e.role === "user");
-		const lastReply = [...thread.exchanges]
-			.reverse()
-			.find((e) => e.role === "assistant" || e.role === "debate_round");
+		const lastReply = [...thread.exchanges].reverse().find((e) => e.role === "assistant" || e.role === "debate_round");
 		if (userTurns.length > 0) {
-			picks.push(`Questions (${userTurns.length}): ${userTurns.map((u) => truncateAscii(u.text.replace(/\s+/g, " ").trim(), 120)).join(" | ")}`);
+			picks.push(
+				`Questions (${userTurns.length}): ${userTurns.map((u) => truncateAscii(u.text.replace(/\s+/g, " ").trim(), 120)).join(" | ")}`,
+			);
 		}
 		if (lastReply) {
 			picks.push(`Conclusion:\n${lastReply.text.trim()}`);

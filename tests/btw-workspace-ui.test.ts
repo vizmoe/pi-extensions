@@ -5,11 +5,18 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { Theme, type ThemeBg, type ThemeColor } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, type OverlayHandle, type OverlayOptions, renderFakeCursor, type TUI, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	CURSOR_MARKER,
+	type OverlayHandle,
+	type OverlayOptions,
+	renderFakeCursor,
+	type TUI,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import { DEFAULT_BTW_CONFIG, loadBtwConfig } from "../extensions/btw/config.ts";
 import btwExtension from "../extensions/btw/index.ts";
-import { SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_EVENT } from "../extensions/btw/subagent-bridge.ts";
 import { BtwThreadStore } from "../extensions/btw/store.ts";
+import { SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_EVENT } from "../extensions/btw/subagent-bridge.ts";
 import {
 	applyOverlayLayoutOptions,
 	BtwWorkspacePane,
@@ -96,7 +103,13 @@ describe("BtwWorkspacePane centered modal sheet rendering & Esc-only shortcuts",
 				overlayOptions,
 				initialState: {
 					thread,
-					drift: { state: "drifted", driftTurns: 3, currentLeafId: "leaf-new", compactedAfterAnchor: false, parentTouchedFiles: ["src/a.ts"] },
+					drift: {
+						state: "drifted",
+						driftTurns: 3,
+						currentLeafId: "leaf-new",
+						compactedAfterAnchor: false,
+						parentTouchedFiles: ["src/a.ts"],
+					},
 					parentCache: { state: "warm", remainingMs: 240_000, label: "main 4m" },
 					streaming: false,
 					streamingText: "",
@@ -169,7 +182,11 @@ describe("BtwWorkspacePane centered modal sheet rendering & Esc-only shortcuts",
 
 					if (mode === "center") {
 						assert.ok(stripVTControlCharacters(lines[0]!).trim().startsWith("╭"));
-						assert.ok(stripVTControlCharacters(lines[lines.length - 1]!).trim().startsWith("╰"));
+						assert.ok(
+							stripVTControlCharacters(lines[lines.length - 1]!)
+								.trim()
+								.startsWith("╰"),
+						);
 					} else {
 						const bodyPlain = stripVTControlCharacters(lines[4] ?? "");
 						assert.equal(bodyPlain.startsWith("│") || bodyPlain.startsWith("┃"), false);
@@ -297,7 +314,13 @@ describe("BtwWorkspacePane centered modal sheet rendering & Esc-only shortcuts",
 				overlayOptions: {},
 				initialState: {
 					thread,
-					drift: { state: "aligned", driftTurns: 0, currentLeafId: "leaf112233", compactedAfterAnchor: false, parentTouchedFiles: [] },
+					drift: {
+						state: "aligned",
+						driftTurns: 0,
+						currentLeafId: "leaf112233",
+						compactedAfterAnchor: false,
+						parentTouchedFiles: [],
+					},
 					parentCache: { state: "warm", remainingMs: 240_000, label: "main 4m" },
 					streaming: true,
 					streamingText: "Checking tool pills...",
@@ -345,17 +368,31 @@ describe("BtwWorkspacePane centered modal sheet rendering & Esc-only shortcuts",
 				assert.equal(stripVTControlCharacters(clean).includes("[38;"), false);
 			}
 
-			const jumpPlain = scrolledLines.map((l) => stripVTControlCharacters(l)).find((l) => l.includes("[v Jump to latest]"));
+			const jumpPlain = scrolledLines
+				.map((l) => stripVTControlCharacters(l))
+				.find((l) => l.includes("[v Jump to latest]"));
 			assert.ok(jumpPlain, "Must render [v Jump to latest] when scrolled up");
-			assert.match(jumpPlain!, /\[v Jump to latest\][│┃]\s*│/, "Scrollbar must stay continuous right next to [v Jump to latest]");
+			assert.match(
+				jumpPlain!,
+				/\[v Jump to latest\][│┃]\s*│/,
+				"Scrollbar must stay continuous right next to [v Jump to latest]",
+			);
 
 			// Threads drawer search line emits the SOLE CURSOR_MARKER and fake cursor (composer must not duplicate cursor)
 			pane.openThreadsDrawer("", false);
 			const drawerLines = pane.render(76);
 			const searchLine = drawerLines.find((l) => stripVTControlCharacters(l).includes("Search:"));
-			assert.ok(searchLine && searchLine.includes(CURSOR_MARKER) && searchLine.includes(renderFakeCursor(" ")));
-			assert.equal(drawerLines.filter((l) => l.includes(CURSOR_MARKER)).length, 1, "Drawer mode must emit exactly one cursor");
-			assert.equal(drawerLines.filter((l) => l.includes(renderFakeCursor(" "))).length, 1, "Composer must not show duplicate fake cursor in drawer mode");
+			assert.ok(searchLine?.includes(CURSOR_MARKER) && searchLine.includes(renderFakeCursor(" ")));
+			assert.equal(
+				drawerLines.filter((l) => l.includes(CURSOR_MARKER)).length,
+				1,
+				"Drawer mode must emit exactly one cursor",
+			);
+			assert.equal(
+				drawerLines.filter((l) => l.includes(renderFakeCursor(" "))).length,
+				1,
+				"Composer must not show duplicate fake cursor in drawer mode",
+			);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -483,7 +520,13 @@ describe("btwExtension centered modal Esc-close, slash-command workflow, and sta
 			isIdle: () => true,
 			thinkingLevel: "max",
 			getContextUsage: () => ({ tokens: 0, contextWindow: 272_000, percent: 0 }),
-			model: { provider: "anthropic", id: "claude-sonnet-4-6", api: "anthropic-messages", reasoning: true, contextWindow: 272_000 },
+			model: {
+				provider: "anthropic",
+				id: "claude-sonnet-4-6",
+				api: "anthropic-messages",
+				reasoning: true,
+				contextWindow: 272_000,
+			},
 			modelRegistry: { getAvailable: () => [], find: () => undefined },
 			sessionManager: {
 				getSessionId: () => "sess-modal-1",
@@ -578,7 +621,9 @@ describe("btwExtension centered modal Esc-close, slash-command workflow, and sta
 		assert.equal(mountedPane.getDraft(), "unsent side question");
 
 		// While BTW modal is open, cache_warming_decision keeps parent prompt cache warm
-		const warmRes = (hooks.get("cache_warming_decision") ?? [])[0]?.({ action: "stop" }, fakeCtx) as { action?: string } | undefined;
+		const warmRes = (hooks.get("cache_warming_decision") ?? [])[0]?.({ action: "stop" }, fakeCtx) as
+			| { action?: string }
+			| undefined;
 		assert.equal(warmRes?.action, "warm");
 
 		// Selective reintegration via slash commands: /btw:copy + /btw:inject auto-closes cleanly!
@@ -589,7 +634,10 @@ describe("btwExtension centered modal Esc-close, slash-command workflow, and sta
 			text: "Key finding: Esc closes overlay cleanly while preserving draft.",
 		});
 		await commands.get("btw:copy")!.handler("last", fakeCtx);
-		assert.ok(terminalWrites.some((w) => w.startsWith("\x1b]52;c;")), "Copy must emit OSC 52 clipboard sequence");
+		assert.ok(
+			terminalWrites.some((w) => w.startsWith("\x1b]52;c;")),
+			"Copy must emit OSC 52 clipboard sequence",
+		);
 
 		await commands.get("btw:inject")!.handler("last", fakeCtx);
 		assert.equal(overlayOpen, false, "Inject must close the modal cleanly so main editor is unobstructed");

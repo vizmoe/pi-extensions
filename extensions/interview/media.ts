@@ -61,10 +61,7 @@ function detectMimeByMagicBytes(buf: Buffer): AllowedImageMime | undefined {
 	return undefined;
 }
 
-export function resolveLocalImageToDataUri(
-	src: string,
-	cwd: string,
-): { dataUri?: string; error?: string } {
+export function resolveLocalImageToDataUri(src: string, cwd: string): { dataUri?: string; error?: string } {
 	const trimmed = src.trim();
 	if (DATA_IMAGE_RE.test(trimmed)) {
 		if (trimmed.length > Math.ceil((MAX_LOCAL_IMAGE_BYTES * 4) / 3) + 64) {
@@ -104,10 +101,7 @@ export function resolveLocalImageToDataUri(
  * Resolve local image paths into bounded base64 data URIs and pre-render Mermaid ASCII lines
  * via Pi's bundled `lovely-mermaid` (when available), returning an immutable enriched request.
  */
-export async function resolveRequestMedia(
-	request: InterviewRequest,
-	cwd: string,
-): Promise<InterviewRequest> {
+export async function resolveRequestMedia(request: InterviewRequest, cwd: string): Promise<InterviewRequest> {
 	const hasAnyMedia = request.questions.some((q) => q.media && q.media.length > 0);
 	if (!hasAnyMedia) return request;
 
@@ -166,11 +160,7 @@ function padPlain(text: string, cols: number): string {
 /**
  * Render any `InterviewMediaBlock` into zero-bold, zero-overflow TUI lines (Terminal-first).
  */
-export function renderMediaBlockToTuiLines(
-	block: InterviewMediaBlock,
-	theme: Theme,
-	innerWidth: number,
-): string[] {
+export function renderMediaBlockToTuiLines(block: InterviewMediaBlock, theme: Theme, innerWidth: number): string[] {
 	const lines: string[] = [];
 	const titleLabel = block.title ? `${block.title} [${block.kind}]` : `[${block.kind}]`;
 	lines.push(theme.fg("dim", truncateAscii(titleLabel, innerWidth)));
@@ -237,9 +227,7 @@ export function renderMediaBlockToTuiLines(
 			});
 			const totalNat = natural.reduce((a, b) => a + b, 0);
 			const widths =
-				totalNat <= usable
-					? natural
-					: natural.map((w) => Math.max(4, Math.floor((w / totalNat) * usable)));
+				totalNat <= usable ? natural : natural.map((w) => Math.max(4, Math.floor((w / totalNat) * usable)));
 
 			const formatRow = (cells: readonly string[], tone: "accent" | "text") =>
 				cells
@@ -248,12 +236,7 @@ export function renderMediaBlockToTuiLines(
 					.join(theme.fg("borderMuted", " │ "));
 
 			lines.push(`${prefix}${formatRow(block.headers, "accent")}`);
-			lines.push(
-				`${prefix}${theme.fg(
-					"borderMuted",
-					widths.map((w) => "─".repeat(w)).join("─┼─"),
-				)}`,
-			);
+			lines.push(`${prefix}${theme.fg("borderMuted", widths.map((w) => "─".repeat(w)).join("─┼─"))}`);
 			for (const row of block.rows.slice(0, 6)) {
 				lines.push(`${prefix}${formatRow(row, "text")}`);
 			}
@@ -261,7 +244,8 @@ export function renderMediaBlockToTuiLines(
 		}
 
 		case "mermaid": {
-			const diagramLines = block.asciiLines && block.asciiLines.length > 0 ? block.asciiLines : block.content.split(/\r?\n/);
+			const diagramLines =
+				block.asciiLines && block.asciiLines.length > 0 ? block.asciiLines : block.content.split(/\r?\n/);
 			for (const dl of diagramLines.slice(0, 10)) {
 				lines.push(`${prefix}${theme.fg("muted", truncateAscii(dl, bodyWidth))}`);
 			}
@@ -272,10 +256,7 @@ export function renderMediaBlockToTuiLines(
 			const primary = block.series[0];
 			if (primary) {
 				const maxVal = Math.max(1, ...primary.values.map((v) => Math.abs(v)));
-				const labelWidth = Math.min(
-					16,
-					Math.max(4, ...block.labels.map((l) => visibleWidth(l))),
-				);
+				const labelWidth = Math.min(16, Math.max(4, ...block.labels.map((l) => visibleWidth(l))));
 				const barWidth = Math.max(6, Math.min(20, bodyWidth - labelWidth - 14));
 				const unit = block.unit ? ` ${block.unit}` : "";
 				for (let i = 0; i < Math.min(block.labels.length, primary.values.length, 6); i++) {
@@ -293,7 +274,9 @@ export function renderMediaBlockToTuiLines(
 		case "image": {
 			const desc = block.alt ?? (block.src.startsWith("data:") ? "inline image" : basename(block.src));
 			if (block.error) {
-				lines.push(`${prefix}${paintTone(theme, "amber", truncateAscii(`image unavailable: ${block.error}`, bodyWidth))}`);
+				lines.push(
+					`${prefix}${paintTone(theme, "amber", truncateAscii(`image unavailable: ${block.error}`, bodyWidth))}`,
+				);
 			} else {
 				lines.push(
 					`${prefix}${theme.fg("accent", ICONS.folder)}${iconGap(ICONS.folder)}${theme.fg("muted", truncateAscii(`${desc} (open Glimpse/Web to view)`, bodyWidth - 4))}`,
@@ -303,8 +286,13 @@ export function renderMediaBlockToTuiLines(
 		}
 
 		case "html": {
-			const plainSnippet = block.content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-			const summary = plainSnippet ? `${plainSnippet} (sandboxed HTML -- view in Glimpse/Web)` : "Sandboxed HTML block -- view in Glimpse/Web";
+			const plainSnippet = block.content
+				.replace(/<[^>]+>/g, " ")
+				.replace(/\s+/g, " ")
+				.trim();
+			const summary = plainSnippet
+				? `${plainSnippet} (sandboxed HTML -- view in Glimpse/Web)`
+				: "Sandboxed HTML block -- view in Glimpse/Web";
 			lines.push(`${prefix}${theme.fg("muted", truncateAscii(summary, bodyWidth))}`);
 			break;
 		}

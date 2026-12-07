@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -46,7 +55,11 @@ describe("pure-TS zero-subprocess GitStatusMonitor", () => {
 					checkDir(full);
 				} else if (entry.name.endsWith(".ts")) {
 					const src = readFileSync(full, "utf8");
-					assert.equal(/child_process|spawnSync|execFile|execSync/.test(src), false, `Found subprocess reference in ${full}`);
+					assert.equal(
+						/child_process|spawnSync|execFile|execSync/.test(src),
+						false,
+						`Found subprocess reference in ${full}`,
+					);
 				}
 			}
 		};

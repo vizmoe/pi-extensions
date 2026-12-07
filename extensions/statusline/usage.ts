@@ -135,7 +135,9 @@ function subagentCostSignature(subagentCost: SubagentCostSnapshot | undefined): 
 	const parts: string[] = [];
 	if (subagentCost.rpcSettled) {
 		const r = subagentCost.rpcSettled;
-		parts.push(`r:${r.input}:${r.output}:${r.cacheRead}:${r.cacheWrite}:${r.cost.toFixed(6)}:${r.runs}:${r.settledRunIds.size}`);
+		parts.push(
+			`r:${r.input}:${r.output}:${r.cacheRead}:${r.cacheWrite}:${r.cost.toFixed(6)}:${r.runs}:${r.settledRunIds.size}`,
+		);
 	}
 	if (subagentCost.inFlightForeground) {
 		const f = subagentCost.inFlightForeground;
@@ -450,9 +452,7 @@ function finalizeRoundAccumulator(acc: RoundAccumulator | undefined): RoundUsage
 		}
 	}
 	const durationMs =
-		wallMs !== undefined && inferenceMs !== undefined
-			? Math.max(wallMs, inferenceMs)
-			: (wallMs ?? inferenceMs);
+		wallMs !== undefined && inferenceMs !== undefined ? Math.max(wallMs, inferenceMs) : (wallMs ?? inferenceMs);
 
 	return {
 		input: acc.input,
@@ -581,7 +581,7 @@ export function computeLatestOutputRate(
 ): OutputRateSnapshot | undefined {
 	for (let i = branchEntries.length - 1; i >= 0; i--) {
 		const entry = branchEntries[i];
-		if (!entry || entry.type !== "message" || entry.message.role !== "assistant") continue;
+		if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
 		const msg = entry.message;
 		if (!COMPLETED_STOP_REASONS.has(msg.stopReason)) continue;
 
@@ -835,12 +835,7 @@ export class UsageTracker {
 		return true;
 	}
 
-	onToolEnd(
-		toolCallId: string,
-		isError: boolean,
-		reportedDurationMs?: number,
-		nowMonoMs = performance.now(),
-	): boolean {
+	onToolEnd(toolCallId: string, isError: boolean, reportedDurationMs?: number, nowMonoMs = performance.now()): boolean {
 		if (!this.activeRun || this.activeRun.standaloneCompaction) return false;
 		const state = this.activeRun.activeTools.get(toolCallId);
 		this.activeRun.activeTools.delete(toolCallId);
@@ -888,8 +883,7 @@ export class UsageTracker {
 			return true;
 		}
 		if (status >= 200 && status < 300) {
-			const wasRetrying =
-				this.activeRun.phase === "retrying" || this.activeRun.retryWaitStartMonoMs !== undefined;
+			const wasRetrying = this.activeRun.phase === "retrying" || this.activeRun.retryWaitStartMonoMs !== undefined;
 			this.closeRetryWait(this.activeRun, nowMonoMs);
 			this.activeRun.retryHttpStatus = undefined;
 			this.activeRun.retryAfterAtMs = undefined;
@@ -973,8 +967,7 @@ export class UsageTracker {
 		this.closeHumanWait(this.activeRun, nowMonoMs);
 		if (this.activeRun.phase === "awaiting_input") {
 			this.activeRun.phase =
-				this.activeRun.phaseBeforePrompt ??
-				(this.countTopLevelTools(this.activeRun) > 0 ? "tool_exec" : "prefill");
+				this.activeRun.phaseBeforePrompt ?? (this.countTopLevelTools(this.activeRun) > 0 ? "tool_exec" : "prefill");
 			this.activeRun.phaseBeforePrompt = undefined;
 			this.activeRun.promptKind = undefined;
 		}
@@ -982,11 +975,7 @@ export class UsageTracker {
 		return true;
 	}
 
-	onAgentSettled(
-		branchEntries: readonly SessionEntry[],
-		aborted = false,
-		nowMonoMs = performance.now(),
-	): void {
+	onAgentSettled(branchEntries: readonly SessionEntry[], aborted = false, nowMonoMs = performance.now()): void {
 		this.activeTurnStartMs = undefined;
 		this.liveStreamContextTokens = undefined;
 		const run = this.activeRun;
@@ -1223,7 +1212,11 @@ export class UsageTracker {
 					...(meta.retryCount > 0 ? { retryCount: meta.retryCount } : {}),
 					...(meta.aborted ? { outcome: "aborted" } : {}),
 				};
-			} else if (this.activeRun && !this.activeRun.standaloneCompaction && userEntryId === this.findLatestUserEntryId(branch)) {
+			} else if (
+				this.activeRun &&
+				!this.activeRun.standaloneCompaction &&
+				userEntryId === this.findLatestUserEntryId(branch)
+			) {
 				this.liveRoundActiveUserId = userEntryId;
 				const liveElapsed = Math.max(0, Math.round(performance.now() - this.activeRun.startedAtMonoMs));
 				if (liveElapsed > 0) {

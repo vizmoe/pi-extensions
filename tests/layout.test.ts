@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
@@ -59,10 +60,12 @@ function loadDarkTheme(): Theme {
 const DARK_THEME = loadDarkTheme();
 
 const NOW = Date.parse("2026-12-05T18:18:00Z");
+const DEMO_REPO_ROOT = join(homedir(), "workspace", "pi-extensions");
+const DEMO_WT_ROOT = join(homedir(), "workspace", ".worktrees", "pi-extensions", "fix-auth");
 
 const RICH_SNAPSHOT: StatusSnapshot = {
 	nowMs: NOW,
-	cwd: "/Users/shiro/workspace/pi-extensions",
+	cwd: DEMO_REPO_ROOT,
 	model: {
 		provider: "magpie",
 		id: "codex/gpt-6.2-astra",
@@ -135,7 +138,7 @@ const RICH_SNAPSHOT: StatusSnapshot = {
 	git: {
 		isRepo: true,
 		scanned: true,
-		repoRoot: "/Users/shiro/workspace/pi-extensions",
+		repoRoot: DEMO_REPO_ROOT,
 		branch: "main",
 		detached: false,
 		isWorktree: false,
@@ -199,7 +202,10 @@ describe("responsive multi-line statusline layout", () => {
 				assert.ok(lines.length >= 1 && lines.length <= maxAllowed, `mode=${mode} width=${w} lines=${lines.length}`);
 				for (const line of lines) {
 					const vw = visibleWidth(line);
-					assert.ok(vw <= w, `Overflow at mode=${mode} width=${w}: visibleWidth=${vw} line=${stripVTControlCharacters(line)}`);
+					assert.ok(
+						vw <= w,
+						`Overflow at mode=${mode} width=${w}: visibleWidth=${vw} line=${stripVTControlCharacters(line)}`,
+					);
 				}
 			}
 		}
@@ -219,23 +225,26 @@ describe("responsive multi-line statusline layout", () => {
 		const line5 = stripVTControlCharacters(lines[4]!);
 
 		// Row 1 (Control & Capacity): model · thinking · context · fastMode on Left, full quota on Right
-		assert.match(line1, /\uF2DB  codex\/gpt-6\.2-astra/);
-		assert.match(line1, /\uF135  max/);
-		assert.match(line1, /\uF1C0  473k\/500k \(94\.7%\)/);
+		assert.match(line1, /\uF2DB {2}codex\/gpt-6\.2-astra/);
+		assert.match(line1, /\uF135 {2}max/);
+		assert.match(line1, /\uF1C0 {2}473k\/500k \(94\.7%\)/);
 		assert.doesNotMatch(line1, /\uF066/); // default auto-compact indicator removed
-		assert.match(line1, /· \u{F0241}  /u); // filled lightning Fast Mode indicator (no text)
+		assert.match(line1, /· \u{F0241} {2}/u); // filled lightning Fast Mode indicator (no text)
 		assert.doesNotMatch(line1, /\bfast\b/i);
-		assert.ok(lines[0]!.includes(paintTone(DARK_THEME, "amber", "\u{F0241}")), "Active Fast Mode uses amber filled lightning icon");
-		assert.match(line1, /\uF0E4  codex 7d [▏▎▍▌▋▊▉█]░+ 12% \uF021  4d13h/);
-		assert.match(line1, /\uF0D6  39k\b/);
+		assert.ok(
+			lines[0]!.includes(paintTone(DARK_THEME, "amber", "\u{F0241}")),
+			"Active Fast Mode uses amber filled lightning icon",
+		);
+		assert.match(line1, /\uF0E4 {2}codex 7d [▏▎▍▌▋▊▉█]░+ 12% \uF021 {2}4d13h/);
+		assert.match(line1, /\uF0D6 {2}39k\b/);
 		assert.doesNotMatch(line1, /credits/i);
-		assert.match(line1, /\uF19C  2 \(7d1h\)/);
+		assert.match(line1, /\uF19C {2}2 \(7d1h\)/);
 
 		// Row 2 (Dedicated Telemetry & Spend): lastRound (with inline R4 · right of history icon + narrow FA arrows + 3t turns) · ttft · tok/s on Left, sessionTotal on Right
-		assert.match(line2, /\uF1DA  R4 · \uF062 18k \uF063 451 \uF1B2  21k \$0\.287 3t/);
-		assert.match(line2, /\uF251  420ms ttft/);
-		assert.match(line2, /\uF0E7  68\.4 tok\/s/);
-		assert.match(line2, /\uF51E  1\.4M  \$3\.42$/);
+		assert.match(line2, /\uF1DA {2}R4 · \uF062 18k \uF063 451 \uF1B2 {2}21k \$0\.287 3t/);
+		assert.match(line2, /\uF251 {2}420ms ttft/);
+		assert.match(line2, /\uF0E7 {2}68\.4 tok\/s/);
+		assert.match(line2, /\uF51E {2}1\.4M {2}\$3\.42$/);
 		const idxIcon = line2.indexOf("\uF1DA");
 		const idxRounds = line2.indexOf("R4");
 		const idxLast = line2.indexOf("$0.287");
@@ -248,18 +257,21 @@ describe("responsive multi-line statusline layout", () => {
 		);
 
 		// Row 3 (Workspace): dir · git
-		assert.match(line3, /\uF07C  ~\/workspace\/pi-extensions/);
+		assert.match(line3, /\uF07C {2}~\/workspace\/pi-extensions/);
 		assert.match(line3, /\uE725 main/);
-		assert.match(line3, /\uF457  2/); // staged icon + 2
-		assert.match(line3, /\uF459  3/); // unstaged icon + 3
+		assert.match(line3, /\uF457 {2}2/); // staged icon + 2
+		assert.match(line3, /\uF459 {2}3/); // unstaged icon + 3
 		assert.match(line3, /\uF128 1/); // untracked icon + 1
 		assert.match(line3, /\uF062 1/); // ahead icon + 1
 
 		// Row 4 & 5: dedicated per-subagent task rows
-		assert.match(line4, /\uEE0D  scout \(review-auth\) · Audit OAuth token refresh.* \uF0AD  read src\/auth\.ts/);
-		assert.match(line4, /\uF017  18s$/);
-		assert.match(line5, /\uEE0D  reviewer \[audit\] · Check worktree concurrency.* \uF075  Found 2 lock ordering issues/);
-		assert.match(line5, /\uF017  42s$/);
+		assert.match(line4, /\uEE0D {2}scout \(review-auth\) · Audit OAuth token refresh.* \uF0AD {2}read src\/auth\.ts/);
+		assert.match(line4, /\uF017 {2}18s$/);
+		assert.match(
+			line5,
+			/\uEE0D {2}reviewer \[audit\] · Check worktree concurrency.* \uF075 {2}Found 2 lock ordering issues/,
+		);
+		assert.match(line5, /\uF017 {2}42s$/);
 
 		// Fresh idle session (no telemetry yet) auto-collapses Row 2 cleanly to strictly 2 lines
 		const freshIdle: StatusSnapshot = {
@@ -267,7 +279,17 @@ describe("responsive multi-line statusline layout", () => {
 			lastRound: undefined,
 			ttft: undefined,
 			outputRate: undefined,
-			sessionTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, subagentRuns: 0, subagentTokens: 0, subagentCost: 0 },
+			sessionTotal: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: 0,
+				subagentRuns: 0,
+				subagentTokens: 0,
+				subagentCost: 0,
+			},
 			subagents: { activeCount: 0, attentionCount: 0, items: [] },
 		};
 		assert.equal(renderStatusline(DARK_THEME, freshIdle, DEFAULT_CONFIG, 160).length, 2);
@@ -372,22 +394,27 @@ describe("responsive multi-line statusline layout", () => {
 		const row2 = stripVTControlCharacters(lines[4]!);
 		const row3 = stripVTControlCharacters(lines[5]!);
 
-		assert.match(row1, /\uEE0D  \uF071  tester \(2\/3\).*bash waiting 2m/);
-		assert.match(row2, /\uEE0D  scout \(review-auth\).*\uF0AD  read src\/auth\.ts/);
-		assert.match(row3, /\uEE0D  \uF00C  worker · Refactor config parser/);
-		assert.match(row3, /\uF017  40s · \+2\/5 \(1 queue, 1 fail\)$/);
+		assert.match(row1, /\uEE0D {2}\uF071 {2}tester \(2\/3\).*bash waiting 2m/);
+		assert.match(row2, /\uEE0D {2}scout \(review-auth\).*\uF0AD {2}read src\/auth\.ts/);
+		assert.match(row3, /\uEE0D {2}\uF00C {2}worker · Refactor config parser/);
+		assert.match(row3, /\uF017 {2}40s · \+2\/5 \(1 queue, 1 fail\)$/);
 
 		// Mid-width degrades overflow rollup cleanly to `+2/5`, narrow to `+2`
 		const midRow3 = stripVTControlCharacters(renderStatusline(DARK_THEME, busySnap, DEFAULT_CONFIG, 88)[5]!);
-		assert.match(midRow3, /\uF017  40s · \+2\/5$/);
+		assert.match(midRow3, /\uF017 {2}40s · \+2\/5$/);
 		const tinyRow3 = stripVTControlCharacters(renderStatusline(DARK_THEME, busySnap, DEFAULT_CONFIG, 60)[5]!);
-		assert.match(tinyRow3, /\uF017  40s · \+2$/);
+		assert.match(tinyRow3, /\uF017 {2}40s · \+2$/);
 
 		// Compact 1-line mode keeps strictly 1 row with inline summary
-		const compactLines = renderStatusline(DARK_THEME, busySnap, { ...DEFAULT_CONFIG, layout: "compact", maxLines: 1 }, 140);
+		const compactLines = renderStatusline(
+			DARK_THEME,
+			busySnap,
+			{ ...DEFAULT_CONFIG, layout: "compact", maxLines: 1 },
+			140,
+		);
 		assert.equal(compactLines.length, 1);
 		assert.ok(visibleWidth(compactLines[0]!) <= 140);
-		assert.match(stripVTControlCharacters(compactLines[0]!), /\uEE0D  3/);
+		assert.match(stripVTControlCharacters(compactLines[0]!), /\uEE0D {2}3/);
 	});
 
 	it("supports quota used% mode cleanly", () => {
@@ -429,7 +456,7 @@ describe("responsive multi-line statusline layout", () => {
 		};
 		// Row 2 has lastRound (ending with wide spinner) · ttft · tok/s
 		const line2 = stripVTControlCharacters(renderStatusline(DARK_THEME, streamingSnap, DEFAULT_CONFIG, 184)[1]!);
-		assert.match(line2, /\uF110  · /);
+		assert.match(line2, /\uF110 {2}· /);
 	});
 
 	it("applies exact semantic text color rules for banked reset expiration, speed, spend, cache hit, quota reset, and balance", () => {
@@ -508,7 +535,17 @@ describe("responsive multi-line statusline layout", () => {
 			model: { ...RICH_SNAPSHOT.model!, id: "group/auto-deepseek-flash" },
 			lastRound: undefined,
 			outputRate: undefined,
-			sessionTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, subagentRuns: 0, subagentTokens: 0, subagentCost: 0 },
+			sessionTotal: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: 0,
+				subagentRuns: 0,
+				subagentTokens: 0,
+				subagentCost: 0,
+			},
 			quota: {
 				source: "magpie",
 				providerId: "opencode-go",
@@ -533,9 +570,9 @@ describe("responsive multi-line statusline layout", () => {
 		};
 
 		const wide = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 156)[0]!);
-		assert.match(wide, /\uF0E4  \uF074  opencode-go/);
+		assert.match(wide, /\uF0E4 {2}\uF074 {2}opencode-go/);
 		assert.match(wide, /5h .+ 100% \| 7d 93%/);
-		assert.match(wide, /\uF0D6  deepseek ¥174\.44/);
+		assert.match(wide, /\uF0D6 {2}deepseek ¥174\.44/);
 
 		const narrow = stripVTControlCharacters(renderStatusline(DARK_THEME, groupSnap, DEFAULT_CONFIG, 70)[0]!);
 		assert.ok(visibleWidth(narrow) <= 70);
@@ -545,11 +582,11 @@ describe("responsive multi-line statusline layout", () => {
 	it("renders worktree badges for linked worktrees (repo name, count, lock) and main repos with active worktrees", () => {
 		const linkedWtSnap: StatusSnapshot = {
 			...RICH_SNAPSHOT,
-			cwd: "/Users/shiro/workspace/.worktrees/pi-extensions/fix-auth",
+			cwd: DEMO_WT_ROOT,
 			subagents: { activeCount: 0, attentionCount: 0, items: [] },
 			git: {
 				...RICH_SNAPSHOT.git,
-				repoRoot: "/Users/shiro/workspace/.worktrees/pi-extensions/fix-auth",
+				repoRoot: DEMO_WT_ROOT,
 				branch: "fix/auth",
 				isWorktree: true,
 				worktreeName: "fix-auth",
@@ -566,12 +603,12 @@ describe("responsive multi-line statusline layout", () => {
 		// Full tier: branch · flags · worktree icon + mainRepoName (count) + lock icon (Row 3 = index 2 with telemetry)
 		const wideLine3 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, DEFAULT_CONFIG, 140)[2]!);
 		assert.match(wideLine3, /\uE725 fix\/auth/);
-		assert.match(wideLine3, /\uF1BB  pi-extensions \(3\) \uF023/);
+		assert.match(wideLine3, /\uF1BB {2}pi-extensions \(3\) \uF023/);
 
 		// Compact tier (when git degrades to compact while cwd collapsed to `fix-auth`): still preserves mainRepoName + lock
 		const midLine3 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, DEFAULT_CONFIG, 58)[2]!);
 		assert.ok(visibleWidth(midLine3) <= 58);
-		assert.match(midLine3, /\uF1BB  pi-extensions \uF023/);
+		assert.match(midLine3, /\uF1BB {2}pi-extensions \uF023/);
 
 		// Minimal tier: preserves worktree icon with zero collision after dirty icon
 		const tinyLine3 = stripVTControlCharacters(renderStatusline(DARK_THEME, linkedWtSnap, DEFAULT_CONFIG, 34)[2]!);
@@ -594,7 +631,7 @@ describe("responsive multi-line statusline layout", () => {
 			},
 		};
 		const mainLine3 = stripVTControlCharacters(renderStatusline(DARK_THEME, mainWithWtSnap, DEFAULT_CONFIG, 120)[2]!);
-		assert.match(mainLine3, /\uE725 main \uF00C  \uF1BB  2/);
+		assert.match(mainLine3, /\uE725 main \uF00C {2}\uF1BB {2}2/);
 
 		// Can be disabled cleanly via git.showWorktree = false
 		const disabledCfg = { ...DEFAULT_CONFIG, git: { ...DEFAULT_CONFIG.git, showWorktree: false } };
@@ -669,38 +706,47 @@ describe("responsive multi-line statusline layout", () => {
 		assert.doesNotMatch(workspaceLine, /\uF073/);
 
 		// Dedicated Row 4+ subagent schedule row shows schedule name + right-aligned `in 14m` countdown + hit-box
-		assert.match(schedRow, /\uF073  schedule · nightly/);
-		assert.match(schedRow, /\uF017  in 14m$/);
+		assert.match(schedRow, /\uF073 {2}schedule · nightly/);
+		assert.match(schedRow, /\uF017 {2}in 14m$/);
 		assert.ok(layout.hitBoxes.some((b) => b.id === "schedules" && b.row === 6));
 
 		// Row 1: schedule origin, amber hung tool with duration (2m14s), amber deadline (1m30s left)
-		assert.match(row1, /tester \(e2e\) \uF073  nightly/);
-		assert.match(row1, /\uF0AD  bash npm test \(2m14s\)/);
+		assert.match(row1, /tester \(e2e\) \uF073 {2}nightly/);
+		assert.match(row1, /\uF0AD {2}bash npm test \(2m14s\)/);
 		assert.ok(lines[3]!.includes(paintTone(DARK_THEME, "amber", "bash")), "Long-running tool should be amber");
 		assert.ok(lines[3]!.includes(paintTone(DARK_THEME, "amber", "1m30s left")), "Deadline <=2m should be amber");
 
 		// Row 2: normal tool (<30s, no tool duration) + amber wrap-up pill
-		assert.match(row2, /\uF0AD  read src\/auth\.ts/);
+		assert.match(row2, /\uF0AD {2}read src\/auth\.ts/);
 		assert.doesNotMatch(row2, /\(8s\)/);
 		assert.ok(lines[4]!.includes(paintTone(DARK_THEME, "amber", "wrap-up")));
 
 		// Row 3: amber tool budget alert right-pinned before clock
-		assert.match(row3, /tools 18\/20 · \uF017  40s$/);
+		assert.match(row3, /tools 18\/20 · \uF017 {2}40s$/);
 
 		// Critical deadline <=30s turns red; multi-schedule row shows active count, next name, paused count & amber imminent countdown
 		const critSnap: StatusSnapshot = {
 			...alertSnap,
 			subagents: {
 				...alertSnap.subagents,
-				schedules: { activeCount: 2, pausedCount: 1, runningCount: 0, nextName: "nightly", nextRunAtMs: NOW + 3 * 60_000 },
+				schedules: {
+					activeCount: 2,
+					pausedCount: 1,
+					runningCount: 0,
+					nextName: "nightly",
+					nextRunAtMs: NOW + 3 * 60_000,
+				},
 				items: [{ ...alertSnap.subagents.items[0]!, deadlineAtMs: NOW + 20_000 }],
 			},
 		};
 		const critLines = renderStatusline(DARK_THEME, critSnap, DEFAULT_CONFIG, 150);
 		assert.equal(critLines.length, 5); // 3 base + 1 subagent + 1 schedule row
 		assert.ok(critLines[3]!.includes(paintTone(DARK_THEME, "error", "20s left")), "Deadline <=30s should be red");
-		assert.ok(critLines[4]!.includes(paintTone(DARK_THEME, "amber", "\uF017  in 3m")), "Imminent schedule <=5m should be amber");
-		assert.match(stripVTControlCharacters(critLines[4]!), /\uF073  2 schedules · next: nightly · 1 paused/);
+		assert.ok(
+			critLines[4]!.includes(paintTone(DARK_THEME, "amber", "\uF017  in 3m")),
+			"Imminent schedule <=5m should be amber",
+		);
+		assert.match(stripVTControlCharacters(critLines[4]!), /\uF073 {2}2 schedules · next: nightly · 1 paused/);
 
 		// Idle with schedules only -> schedule row occupies Row 4 directly; all-paused renders calm dim summary
 		const pausedSnap: StatusSnapshot = {
@@ -714,7 +760,7 @@ describe("responsive multi-line statusline layout", () => {
 		};
 		const pausedLines = renderStatusline(DARK_THEME, pausedSnap, DEFAULT_CONFIG, 140);
 		assert.equal(pausedLines.length, 4); // 3 base + Row 4 schedule row
-		assert.match(stripVTControlCharacters(pausedLines[3]!), /\uF073  2 schedules paused$/);
+		assert.match(stripVTControlCharacters(pausedLines[3]!), /\uF073 {2}2 schedules paused$/);
 
 		// showSchedules=false removes dedicated schedule row cleanly
 		const hiddenCfg = { ...DEFAULT_CONFIG, subagents: { ...DEFAULT_CONFIG.subagents, showSchedules: false } };
@@ -783,12 +829,17 @@ describe("responsive multi-line statusline layout", () => {
 		assert.match(line2, /\$0\.287 24s/);
 		// Respects lastRound.showDuration = false
 		const noDurLine2 = stripVTControlCharacters(
-			renderStatusline(DARK_THEME, snap, { ...DEFAULT_CONFIG, lastRound: { ...DEFAULT_CONFIG.lastRound, showDuration: false } }, 186)[1]!,
+			renderStatusline(
+				DARK_THEME,
+				snap,
+				{ ...DEFAULT_CONFIG, lastRound: { ...DEFAULT_CONFIG.lastRound, showDuration: false } },
+				186,
+			)[1]!,
 		);
 		assert.doesNotMatch(noDurLine2, /\$0\.287 24s/);
 
 		// Row 1 (different model): displays model icon + short model name
-		assert.match(row1, /scout \(review-auth\) \uF2DB  claude-sonnet-4-5/);
+		assert.match(row1, /scout \(review-auth\) \uF2DB {2}claude-sonnet-4-5/);
 		// Row 2 (same model as parent): management by exception hides redundant model badge
 		assert.doesNotMatch(row2, /\uF2DB/);
 		assert.doesNotMatch(row2, /gpt-6\.2-astra/);
@@ -807,7 +858,7 @@ describe("responsive multi-line statusline layout", () => {
 		};
 		const stallLines = renderStatusline(DARK_THEME, stallSnap, DEFAULT_CONFIG, 160);
 		const row2Plain = stripVTControlCharacters(stallLines[1]!);
-		assert.match(row2Plain, /\uF251  5\.2s ttft · \uF071  2x 3\.4s/);
+		assert.match(row2Plain, /\uF251 {2}5\.2s ttft · \uF071 {2}2x 3\.4s/);
 		assert.ok(stallLines[1]!.includes(paintTone(DARK_THEME, "amber", "5.2s")));
 		assert.ok(stallLines[1]!.includes(paintTone(DARK_THEME, "amber", "2x 3.4s")));
 
@@ -851,7 +902,7 @@ describe("responsive multi-line statusline layout", () => {
 		assert.equal(quotaBox.row, 0);
 		const row0Plain = stripVTControlCharacters(baseLayout.lines[0]!);
 		const quotaSlice = Array.from(row0Plain).slice(quotaBox.startCol, quotaBox.endCol).join("");
-		assert.match(quotaSlice, /^\uF0E4  codex/);
+		assert.match(quotaSlice, /^\uF0E4 {2}codex/);
 
 		const subBox = baseLayout.hitBoxes.find((b) => b.id === "subagent_row" && b.payloadId === "run-1")!;
 		assert.equal(subBox.row, 3);
@@ -906,7 +957,7 @@ describe("responsive multi-line statusline layout", () => {
 		const row1 = stripVTControlCharacters(execLayout.lines[1]!);
 		assert.match(row0, /\(94\.7%\) c2\b/, "Compaction count appears cleanly after context without autoCompact icon");
 		assert.doesNotMatch(row0, /\uF066/);
-		assert.match(row1, /\uF0AD  R4 · 4t bash x2 \(34s\) 48s \uF071  1 err \uF252 steer 1/);
+		assert.match(row1, /\uF0AD {2}R4 · 4t bash x2 \(34s\) 48s \uF071 {2}1 err \uF252 steer 1/);
 		assert.doesNotMatch(row1, /\$0\.287/, "In-flight execution replaces lastRound in-place to prevent jank");
 		assert.ok(execLayout.lines[1]!.includes(paintTone(DARK_THEME, "amber", "bash x2 (34s)")));
 		assert.ok(execLayout.hitBoxes.some((b) => b.id === "execution" && b.row === 1));
@@ -929,15 +980,67 @@ describe("responsive multi-line statusline layout", () => {
 			},
 		};
 		const retryLine = stripVTControlCharacters(renderStatusline(DARK_THEME, retrySnap, DEFAULT_CONFIG, 160)[1]!);
-		assert.match(retryLine, /\uF021  R4 · 2t 429 retry #2 \(12s\) 10s \uF252 queued 2/);
+		assert.match(retryLine, /\uF021 {2}R4 · 2t 429 retry #2 \(12s\) 10s \uF252 queued 2/);
 
 		// 3) Remaining phases (prefill, thinking, streaming, compacting, awaiting_input) across all widths with zero overflow & zero bold
 		const otherPhases: Array<NonNullable<StatusSnapshot["execution"]>> = [
-			{ phase: "prefill", turnNumber: 1, startedAtMs: NOW - 2_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, queuedSteerCount: 0, queuedFollowUpCount: 0 },
-			{ phase: "thinking", turnNumber: 2, startedAtMs: NOW - 5_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, queuedSteerCount: 0, queuedFollowUpCount: 0 },
-			{ phase: "streaming", turnNumber: 2, startedAtMs: NOW - 7_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, queuedSteerCount: 0, queuedFollowUpCount: 0 },
-			{ phase: "compacting", turnNumber: 0, startedAtMs: NOW - 3_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, compactionReason: "overflow", queuedSteerCount: 0, queuedFollowUpCount: 0 },
-			{ phase: "awaiting_input", turnNumber: 3, startedAtMs: NOW - 9_000, activeToolCount: 0, completedToolCalls: 0, toolErrorCount: 0, retryCount: 0, promptKind: "confirm", queuedSteerCount: 0, queuedFollowUpCount: 0 },
+			{
+				phase: "prefill",
+				turnNumber: 1,
+				startedAtMs: NOW - 2_000,
+				activeToolCount: 0,
+				completedToolCalls: 0,
+				toolErrorCount: 0,
+				retryCount: 0,
+				queuedSteerCount: 0,
+				queuedFollowUpCount: 0,
+			},
+			{
+				phase: "thinking",
+				turnNumber: 2,
+				startedAtMs: NOW - 5_000,
+				activeToolCount: 0,
+				completedToolCalls: 0,
+				toolErrorCount: 0,
+				retryCount: 0,
+				queuedSteerCount: 0,
+				queuedFollowUpCount: 0,
+			},
+			{
+				phase: "streaming",
+				turnNumber: 2,
+				startedAtMs: NOW - 7_000,
+				activeToolCount: 0,
+				completedToolCalls: 0,
+				toolErrorCount: 0,
+				retryCount: 0,
+				queuedSteerCount: 0,
+				queuedFollowUpCount: 0,
+			},
+			{
+				phase: "compacting",
+				turnNumber: 0,
+				startedAtMs: NOW - 3_000,
+				activeToolCount: 0,
+				completedToolCalls: 0,
+				toolErrorCount: 0,
+				retryCount: 0,
+				compactionReason: "overflow",
+				queuedSteerCount: 0,
+				queuedFollowUpCount: 0,
+			},
+			{
+				phase: "awaiting_input",
+				turnNumber: 3,
+				startedAtMs: NOW - 9_000,
+				activeToolCount: 0,
+				completedToolCalls: 0,
+				toolErrorCount: 0,
+				retryCount: 0,
+				promptKind: "confirm",
+				queuedSteerCount: 0,
+				queuedFollowUpCount: 0,
+			},
 		];
 		for (const exec of otherPhases) {
 			const snap: StatusSnapshot = { ...RICH_SNAPSHOT, execution: exec };
@@ -957,11 +1060,16 @@ describe("responsive multi-line statusline layout", () => {
 		};
 		const truncLine = renderStatusline(DARK_THEME, truncSnap, DEFAULT_CONFIG, 180)[1]!;
 		const truncPlain = stripVTControlCharacters(truncLine);
-		assert.match(truncPlain, /\$0\.287 22s 4t \uF071  2 err trunc/);
+		assert.match(truncPlain, /\$0\.287 22s 4t \uF071 {2}2 err trunc/);
 		assert.ok(truncLine.includes(DARK_THEME.fg("error", "trunc")));
 
 		const abortedPlain = stripVTControlCharacters(
-			renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, lastRound: { ...RICH_SNAPSHOT.lastRound!, outcome: "aborted" } }, DEFAULT_CONFIG, 180)[1]!,
+			renderStatusline(
+				DARK_THEME,
+				{ ...RICH_SNAPSHOT, lastRound: { ...RICH_SNAPSHOT.lastRound!, outcome: "aborted" } },
+				DEFAULT_CONFIG,
+				180,
+			)[1]!,
 		);
 		assert.match(abortedPlain, /aborted/);
 		// 4) Fast Mode OFF (supported) renders calm dim outline lightning icon (no text), while unsupported providers omit the segment completely
@@ -971,7 +1079,7 @@ describe("responsive multi-line statusline layout", () => {
 		};
 		const fastOffRow0 = renderStatusline(DARK_THEME, fastOffSnap, DEFAULT_CONFIG, 160)[0]!;
 		const fastOffPlain = stripVTControlCharacters(fastOffRow0);
-		assert.match(fastOffPlain, /· \u{F06D5}  /u);
+		assert.match(fastOffPlain, /· \u{F06D5} {2}/u);
 		assert.doesNotMatch(fastOffPlain, /\u{F0241}/u);
 		assert.doesNotMatch(fastOffPlain, /\b(?:fast|off)\b/i);
 		assert.equal(fastOffRow0.includes(DARK_THEME.fg("dim", "\u{F06D5}")), true);

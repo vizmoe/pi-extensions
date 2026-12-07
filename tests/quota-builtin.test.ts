@@ -136,7 +136,10 @@ describe("Pi 1.8.0 built-in provider quota parsers", () => {
 		const mmBal = parseMiniMaxQuota("minimax-cn", "account-balance", { available_amount: 42.5 }, NOW);
 		assert.equal(mmBal?.balance, "¥42.50");
 
-		const ds = parseDeepSeekBalance({ is_available: true, balance_infos: [{ currency: "CNY", total_balance: "174.96" }] }, NOW);
+		const ds = parseDeepSeekBalance(
+			{ is_available: true, balance_infos: [{ currency: "CNY", total_balance: "174.96" }] },
+			NOW,
+		);
 		assert.equal(ds?.balance, "¥174.96");
 
 		const or = parseOpenRouterKey({ data: { limit: 20, limit_remaining: 11.55, limit_reset: "monthly" } }, NOW);
@@ -146,7 +149,11 @@ describe("Pi 1.8.0 built-in provider quota parsers", () => {
 		const moon = parseMoonshotBalance("moonshotai", { code: 0, status: true, data: { available_balance: 9.25 } }, NOW);
 		assert.equal(moon?.balance, "$9.25");
 
-		const xai = parseXaiBilling({ config: { creditUsagePercent: 30, billingPeriodEnd: "2027-01-01T00:00:00Z" } }, "SuperGrok", NOW);
+		const xai = parseXaiBilling(
+			{ config: { creditUsagePercent: 30, billingPeriodEnd: "2027-01-01T00:00:00Z" } },
+			"SuperGrok",
+			NOW,
+		);
 		assert.equal(xai?.windows[0]?.remainingPercent, 70);
 	});
 });

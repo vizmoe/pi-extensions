@@ -174,10 +174,7 @@ function pinChildCacheRetention(session: AgentSession, retention: "short" | "inh
 	};
 }
 
-function buildSeedMessagesForThread(
-	ctx: ExtensionContext,
-	thread: BtwThreadRecord,
-): AgentMessage[] {
+function buildSeedMessagesForThread(ctx: ExtensionContext, thread: BtwThreadRecord): AgentMessage[] {
 	const entries = ctx.sessionManager.getEntries();
 	const anchorId = thread.anchor.anchorLeafId;
 	let parentMessages: AgentMessage[] = [];
@@ -248,11 +245,7 @@ export class BtwChildSessionRuntime {
 	private callbacks: BtwRuntimeCallbacks;
 	private disposed = false;
 
-	private constructor(
-		thread: BtwThreadRecord,
-		session: AgentSession,
-		callbacks: BtwRuntimeCallbacks,
-	) {
+	private constructor(thread: BtwThreadRecord, session: AgentSession, callbacks: BtwRuntimeCallbacks) {
 		this.thread = thread;
 		this.session = session;
 		this.callbacks = callbacks;
@@ -297,12 +290,7 @@ export class BtwChildSessionRuntime {
 
 			// 2. Session-Affinity header routing on same-model Anthropic-style endpoints
 			childPi.on("before_provider_headers", (event, childCtx) => {
-				applyBtwSessionAffinity(
-					event.headers,
-					childCtx.model ?? model,
-					thread.anchor.parentSessionId,
-					parentModel,
-				);
+				applyBtwSessionAffinity(event.headers, childCtx.model ?? model, thread.anchor.parentSessionId, parentModel);
 			});
 
 			// 3. OpenAI / Codex / Azure prompt_cache_key routing
@@ -473,16 +461,14 @@ export class BtwChildSessionRuntime {
 		if (ev.type === "tool_execution_end") {
 			const resultText =
 				ev.result && typeof ev.result === "object" && Array.isArray((ev.result as { content?: unknown }).content)
-					? ((ev.result as { content: Array<{ type?: string; text?: string }> }).content
+					? (ev.result as { content: Array<{ type?: string; text?: string }> }).content
 							.filter((c) => c.type === "text" && typeof c.text === "string")
 							.map((c) => c.text)
-							.join(" "))
+							.join(" ")
 					: "";
 			const isBlocked = /Blocked by BTW read-only capability gate/i.test(resultText);
 			this.currentTools = this.currentTools.map((t) =>
-				t.id === ev.toolCallId
-					? { ...t, status: isBlocked ? "blocked" : ev.isError ? "error" : "ok" }
-					: t,
+				t.id === ev.toolCallId ? { ...t, status: isBlocked ? "blocked" : ev.isError ? "error" : "ok" } : t,
 			);
 			this.callbacks.onToolActivity?.(this.currentTools);
 			return;

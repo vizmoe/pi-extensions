@@ -22,12 +22,9 @@ import {
 } from "../shared/btw-protocol.ts";
 import { FileOverlapTracker } from "./capability-gate.ts";
 import { loadBtwConfig } from "./config.ts";
-import {
-	buildDebateContextBrief,
-	captureParentPrefixSnapshot,
-	sameModelIdentity,
-} from "./prefix-fork.ts";
+import { buildDebateContextBrief, captureParentPrefixSnapshot, sameModelIdentity } from "./prefix-fork.ts";
 import { BtwChildSessionRuntime, ParentCacheWarmthTracker } from "./session-runtime.ts";
+import { BtwThreadStore, computeAnchorDrift, extractIncrementalParentUpdates } from "./store.ts";
 import {
 	buildMultiModelDebateScript,
 	type DirectDebateModel,
@@ -38,11 +35,6 @@ import {
 	runDirectMultiModelDebate,
 	SubagentRpcClient,
 } from "./subagent-bridge.ts";
-import {
-	BtwThreadStore,
-	computeAnchorDrift,
-	extractIncrementalParentUpdates,
-} from "./store.ts";
 import {
 	addBtwUsage,
 	type BtwConfig,
@@ -55,11 +47,7 @@ import {
 	cloneBtwUsage,
 	truncateAscii,
 } from "./types.ts";
-import {
-	applyOverlayLayoutOptions,
-	BtwWorkspacePane,
-	type BtwWorkspaceViewState,
-} from "./workspace-ui.ts";
+import { applyOverlayLayoutOptions, BtwWorkspacePane, type BtwWorkspaceViewState } from "./workspace-ui.ts";
 
 const VALID_THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const LAYOUT_ORDER: readonly BtwLayoutMode[] = ["center", "full"];
@@ -125,7 +113,6 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	let activeDebateAbort: AbortController | undefined;
 	let activePane: BtwWorkspacePane | undefined;
 	let activeTui: TUI | undefined;
-	let paneOverlayOptions: OverlayOptions | undefined;
 	let closeOverlayDone: (() => void) | undefined;
 	let savedDraft = "";
 	let layoutMode: BtwLayoutMode = config.defaultLayout;
@@ -217,12 +204,11 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const touchedSinceFork = overlapTracker.getTouchedFilesSince(thread.anchor.forkedAtMs);
 		const drift = computeAnchorDrift(thread, ctx.sessionManager, touchedSinceFork);
 		const model = resolveThreadModel(ctx, thread);
-		const sameModelCache =
-			!thread.modelOverride || sameModelIdentity(thread.anchor.parentModel, model);
+		const sameModelCache = !thread.modelOverride || sameModelIdentity(thread.anchor.parentModel, model);
 		const preview = activeRuntime?.thread.id === thread.id ? activeRuntime.getStreamingPreview() : undefined;
 		const streaming = isDebating || Boolean(activeRuntime?.isStreaming());
-		const streamingText = isDebating ? debateStreamingText : preview?.text ?? "";
-		const streamingTools: readonly BtwToolActivity[] = isDebating ? [] : preview?.tools ?? [];
+		const streamingText = isDebating ? debateStreamingText : (preview?.text ?? "");
+		const streamingTools: readonly BtwToolActivity[] = isDebating ? [] : (preview?.tools ?? []);
 
 		return {
 			thread,
@@ -235,7 +221,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			layoutMode,
 			modelProvider: model?.provider ?? "",
 			modelId: model?.id ?? "no model",
-			availableProviderCount: ctx.modelRegistry.getAvailable().length > 0 ? new Set(ctx.modelRegistry.getAvailable().map((m) => m.provider)).size : 1,
+			availableProviderCount:
+				ctx.modelRegistry.getAvailable().length > 0
+					? new Set(ctx.modelRegistry.getAvailable().map((m) => m.provider)).size
+					: 1,
 			sameModelCache,
 		};
 	};
@@ -268,7 +257,6 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			closeOverlayDone = undefined;
 			activePane = undefined;
 			activeTui = undefined;
-			paneOverlayOptions = undefined;
 			done();
 		}
 		emitLedgerChanged(activeCtx);
@@ -307,7 +295,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		return created;
 	};
 
-	const ensureChildRuntime = async (ctx: ExtensionContext, thread: BtwThreadRecord): Promise<BtwChildSessionRuntime> => {
+	const ensureChildRuntime = async (
+		ctx: ExtensionContext,
+		thread: BtwThreadRecord,
+	): Promise<BtwChildSessionRuntime> => {
 		if (activeRuntime && activeRuntime.thread.id === thread.id) {
 			return activeRuntime;
 		}
@@ -491,7 +482,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	const runDebate = async (ctx: ExtensionContext, rawArgs: string): Promise<void> => {
 		const thread = ensureThread(ctx);
 		const { flags, rest } = parseFlagTokens(rawArgs);
-		const topic = rest || thread.exchanges[thread.exchanges.length - 1]?.text || "Evaluate the current approach and risks.";
+		const topic =
+			rest || thread.exchanges[thread.exchanges.length - 1]?.text || "Evaluate the current approach and risks.";
 		const roundsRaw = flags.get("rounds");
 		const rounds =
 			typeof roundsRaw === "string" && Number.isFinite(Number(roundsRaw))
@@ -503,7 +495,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 		const modelsCsv = typeof flags.get("models") === "string" ? (flags.get("models") as string) : "";
 		const requestedSpecs = modelsCsv
-			? modelsCsv.split(",").map((s) => s.trim()).filter(Boolean)
+			? modelsCsv
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean)
 			: [...config.debateDefaultModels];
 
 		const resolvedModels: DirectDebateModel[] = [];
@@ -540,7 +535,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		};
 		store.persistThread(thread);
 
-		const parentMessages = buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages;
+		const parentMessages = buildSessionContext(
+			ctx.sessionManager.getEntries(),
+			ctx.sessionManager.getLeafId(),
+		).messages;
 		const brief = buildDebateContextBrief(topic, thread.exchanges, parentMessages);
 
 		store.appendExchange(thread.id, {
@@ -732,18 +730,12 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 		// Capturing centered modal sheet (no `nonCapturing`): owns keyboard exclusively while visible
 		const overlayOpts: OverlayOptions = {};
-		paneOverlayOptions = overlayOpts;
 
 		void ctx.ui.custom<void>(
 			(tui, theme, _keybindings, done) => {
 				activeTui = tui;
 				closeOverlayDone = done;
-				applyOverlayLayoutOptions(
-					overlayOpts,
-					layoutMode,
-					tui.terminal.columns || 120,
-					tui.terminal.rows || 32,
-				);
+				applyOverlayLayoutOptions(overlayOpts, layoutMode, tui.terminal.columns || 120, tui.terminal.rows || 32);
 
 				const pane = new BtwWorkspacePane({
 					tui,
@@ -995,7 +987,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				store.persistThread(thread);
 				const same = sameModelIdentity(thread.anchor.parentModel, model);
 				setTransientStatus(
-					same ? `BTW model -> ${model.provider}/${model.id} (cache warm)` : `BTW model -> ${model.provider}/${model.id} (cross-model cold cache)`,
+					same
+						? `BTW model -> ${model.provider}/${model.id} (cache warm)`
+						: `BTW model -> ${model.provider}/${model.id} (cross-model cold cache)`,
 					4_000,
 				);
 				refreshPane();
@@ -1120,7 +1114,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			}
 			const items = store.listThreads({ parentSessionId: ctx.sessionManager.getSessionId(), includeAllSessions: all });
 			const lines = items.map(
-				(s) => `${s.id} [${s.mode}/${s.lifecycle}] ${s.title ?? "(untitled)"} @${s.anchorLeafId?.slice(0, 6) ?? "root"} - ${s.preview}`,
+				(s) =>
+					`${s.id} [${s.mode}/${s.lifecycle}] ${s.title ?? "(untitled)"} @${s.anchorLeafId?.slice(0, 6) ?? "root"} - ${s.preview}`,
 			);
 			ctx.ui.notify(lines.length > 0 ? lines.join("\n") : "No BTW threads found.", "info");
 		},
@@ -1189,7 +1184,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw:promote", {
-		description: "Promote current read-only BTW thread to a write-capable pi-subagents run. Usage: /btw:promote [--worktree] [--agent=worker] [goal]",
+		description:
+			"Promote current read-only BTW thread to a write-capable pi-subagents run. Usage: /btw:promote [--worktree] [--agent=worker] [goal]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
 			await openOrFocusPane(ctx, { focus: true });
@@ -1198,7 +1194,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw:debate", {
-		description: "Run multi-model cross-examination debate. Usage: /btw:debate [--models=m1,m2] [--rounds=2] [--via=direct|subagents] <topic>",
+		description:
+			"Run multi-model cross-examination debate. Usage: /btw:debate [--models=m1,m2] [--rounds=2] [--via=direct|subagents] <topic>",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
 			await openOrFocusPane(ctx, { focus: true });
@@ -1225,7 +1222,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw:inject", {
-		description: "Selectively reintegrate BTW output into the main editor and minimize. Usage: /btw:inject [last|summary|all]",
+		description:
+			"Selectively reintegrate BTW output into the main editor and minimize. Usage: /btw:inject [last|summary|all]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
 			const scope = args.trim() === "all" || args.trim() === "summary" ? (args.trim() as "all" | "summary") : "last";
@@ -1243,7 +1241,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw:model", {
-		description: "Override the BTW-only model (cross-model crosses cache boundary). Usage: /btw:model [provider/id | reset]",
+		description:
+			"Override the BTW-only model (cross-model crosses cache boundary). Usage: /btw:model [provider/id | reset]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
 			const thread = ensureThread(ctx);
@@ -1266,7 +1265,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			store.persistThread(thread);
 			const same = sameModelIdentity(thread.anchor.parentModel, model);
 			setTransientStatus(
-				same ? `BTW model -> ${model.provider}/${model.id} (cache warm)` : `BTW model -> ${model.provider}/${model.id} (cross-model cold cache)`,
+				same
+					? `BTW model -> ${model.provider}/${model.id} (cache warm)`
+					: `BTW model -> ${model.provider}/${model.id} (cross-model cold cache)`,
 				4_500,
 			);
 			refreshPane();
@@ -1274,7 +1275,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw:thinking", {
-		description: "Override BTW-only thinking effort. Usage: /btw:thinking [off|minimal|low|medium|high|xhigh|max|reset]",
+		description:
+			"Override BTW-only thinking effort. Usage: /btw:thinking [off|minimal|low|medium|high|xhigh|max|reset]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
 			const thread = ensureThread(ctx);
@@ -1330,7 +1332,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	// --- Promoted Subagent Live Lifecycle Feed ---
 
 	const unsubRpcLifecycle = rpc.onLifecycle((ev) => {
-		if (!activeThread || !activeThread.promotedRunId) return;
+		if (!activeThread?.promotedRunId) return;
 		if (ev.runId && ev.runId !== activeThread.promotedRunId) return;
 
 		if (ev.asyncDir && !activeThread.promotedAsyncDir) {
@@ -1340,7 +1342,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 		if (ev.kind === "async-complete" || ev.kind === "process-terminal") {
 			const disk = readPromotedRunOutput(ev.asyncDir ?? activeThread.promotedAsyncDir);
-			const outputText = disk?.output || ev.text || `Promoted subagent ${activeThread.promotedRunId} finished (${ev.state ?? "done"}).`;
+			const outputText =
+				disk?.output || ev.text || `Promoted subagent ${activeThread.promotedRunId} finished (${ev.state ?? "done"}).`;
 			store.appendExchange(activeThread.id, {
 				id: `btw-subdone-${randomUUID().slice(0, 8)}`,
 				timestamp: Date.now(),
@@ -1370,7 +1373,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const sessionId =
 			typeof req.sessionId === "string" && req.sessionId.trim().length > 0
 				? req.sessionId.trim()
-				: activeCtx?.sessionManager.getSessionId() ?? "";
+				: (activeCtx?.sessionManager.getSessionId() ?? "");
 		const reply: BtwLedgerReply = {
 			version: 1,
 			requestId: req.requestId,

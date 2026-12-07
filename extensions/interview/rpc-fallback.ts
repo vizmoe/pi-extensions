@@ -353,12 +353,15 @@ export async function runRpcInterviewFallback(
 	const answers = buildAnswersFromDrafts(request, drafts);
 	const answerableQuestions = request.questions.filter((q) => q.type !== "info");
 	if (answerableQuestions.length > 1) {
-		const summary = answerableQuestions
-			.map((q) => `- ${q.label}: ${formatAnswerSummary(q, answers[q.id])}`)
-			.join("\n");
+		const summary = answerableQuestions.map((q) => `- ${q.label}: ${formatAnswerSummary(q, answers[q.id])}`).join("\n");
 		const confirmed = await ui.confirm(`Submit "${request.title}"?`, summary, dialogOpts);
 		if (!confirmed) {
-			return { action: "cancel", surface: "rpc", reason: "Submission cancelled at review step", elapsedMs: elapsedMs() };
+			return {
+				action: "cancel",
+				surface: "rpc",
+				reason: "Submission cancelled at review step",
+				elapsedMs: elapsedMs(),
+			};
 		}
 	}
 

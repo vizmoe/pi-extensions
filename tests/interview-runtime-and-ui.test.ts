@@ -13,12 +13,7 @@ import {
 	type ThemeBg,
 	type ThemeColor,
 } from "@earendil-works/pi-coding-agent";
-import {
-	type Component,
-	CURSOR_MARKER,
-	type TUI,
-	visibleWidth,
-} from "@earendil-works/pi-tui";
+import { type Component, CURSOR_MARKER, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	DEFAULT_INTERVIEW_CONFIG,
 	defaultGlimpseLoader,
@@ -119,11 +114,7 @@ function assertVisualInvariants(lines: readonly string[], maxWidth: number, labe
 			visibleWidth(line) <= maxWidth,
 			`${label} line ${i} overflowed width ${maxWidth}: visibleWidth=${visibleWidth(line)}`,
 		);
-		assert.equal(
-			/\x1b\[(?:1|0?;\s*1|1;\d+)m/.test(line),
-			false,
-			`${label} line ${i} contains forbidden bold SGR`,
-		);
+		assert.equal(/\x1b\[(?:1|0?;\s*1|1;\d+)m/.test(line), false, `${label} line ${i} contains forbidden bold SGR`);
 		const plain = stripVTControlCharacters(line);
 		assert.equal(plain.includes("\u2026"), false, `${label} line ${i} contains forbidden U+2026 ellipsis`);
 	}
@@ -233,7 +224,9 @@ describe("Capability Negotiation, RPC fallback, and Noninteractive anti-frontend
 			);
 			const candidates = resolveGlimpseCandidatePaths(agentDir, join(tmpRoot, "proj"));
 			assert.ok(candidates[0]!.endsWith(join("npm", "node_modules", "glimpseui", "src", "glimpse.mjs")));
-			assert.ok(candidates.some((p) => p.endsWith(join(".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"))));
+			assert.ok(
+				candidates.some((p) => p.endsWith(join(".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"))),
+			);
 			const loaded = await defaultGlimpseLoader(agentDir, join(tmpRoot, "proj"));
 			assert.ok(loaded && typeof loaded.open === "function");
 		} finally {
@@ -332,10 +325,7 @@ describe("Capability Negotiation, RPC fallback, and Noninteractive anti-frontend
 		assert.equal(outcome.surface, "rpc");
 		if (outcome.action === "accept") {
 			assert.equal(outcome.answers.strategy?.type === "single" && outcome.answers.strategy.customText, "Hybrid L1+L2");
-			assert.deepEqual(
-				outcome.answers.checks?.type === "multi" ? outcome.answers.checks.selected : [],
-				["unit"],
-			);
+			assert.deepEqual(outcome.answers.checks?.type === "multi" ? outcome.answers.checks.selected : [], ["unit"]);
 			assert.equal(outcome.answers.notes?.type === "text" && outcome.answers.notes.value, "Zero subprocesses");
 			assert.equal(outcome.answers.proceed?.type === "confirm" && outcome.answers.proceed.confirmed, true);
 		}
@@ -619,7 +609,10 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		model = reduceInterview(model, { type: "focus_tab", tabIndex: 2 });
 		comp.setModel(model);
 		const textLinesFocused = comp.render(96);
-		assert.ok(textLinesFocused.some((l) => l.includes(CURSOR_MARKER)), "Focused text input must emit CURSOR_MARKER");
+		assert.ok(
+			textLinesFocused.some((l) => l.includes(CURSOR_MARKER)),
+			"Focused text input must emit CURSOR_MARKER",
+		);
 
 		comp.focused = false;
 		const textLinesUnfocused = comp.render(96);
@@ -714,7 +707,11 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 
 		// 4. Two-step Esc guard when user has unsaved answers: first Esc warns, second Esc cancels!
 		comp.handleInput("\x1b[27;1:1u"); // 1st Kitty Esc
-		assert.equal(comp.getModel().settled, undefined, "First Esc with unsaved answers must arm confirmation instead of discarding drafts");
+		assert.equal(
+			comp.getModel().settled,
+			undefined,
+			"First Esc with unsaved answers must arm confirmation instead of discarding drafts",
+		);
 		assert.match(comp.getModel().statusNote ?? "", /Esc again/i);
 		// Pressing a non-Esc key disarms the Esc guard
 		comp.handleInput("\x1b[1;1:1B");
@@ -760,7 +757,10 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		assert.ok(tools[0]!.outputSchema);
 		assert.ok(typeof tools[0]!.promptSnippet === "string");
 		assert.ok(Array.isArray(tools[0]!.promptGuidelines));
-		assert.equal(commands.some((c) => c.name === "interview"), true);
+		assert.equal(
+			commands.some((c) => c.name === "interview"),
+			true,
+		);
 
 		// Dynamic Tool Gating via before_agent_start: untouched when interactive (Prompt Cache stable), hidden when headless unavailable
 		const beforeStartHandlers = hooks.get("before_agent_start") ?? [];
@@ -774,11 +774,11 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		assert.deepEqual(headlessOpts.selectedTools, ["read", "bash"]);
 
 		assert.equal(shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, enabled: false }, true), true);
-		assert.equal(shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, noninteractivePolicy: "defaults" }, false), false);
 		assert.equal(
-			shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, preseededAnswers: { q1: "a" } }, false),
+			shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, noninteractivePolicy: "defaults" }, false),
 			false,
 		);
+		assert.equal(shouldHideInterviewTool({ ...DEFAULT_INTERVIEW_CONFIG, preseededAnswers: { q1: "a" } }, false), false);
 
 		// Verify renderCall and renderResult visual invariants
 		const demoReq = buildDemoInterviewRequest();
@@ -786,11 +786,7 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		const callComp = renderCall(demoReq, DARK_THEME);
 		assertVisualInvariants(callComp.render(72), 72, "renderCall");
 
-		const renderResult = tools[0]!.renderResult as (
-			r: unknown,
-			o: { expanded: boolean },
-			t: Theme,
-		) => Component;
+		const renderResult = tools[0]!.renderResult as (r: unknown, o: { expanded: boolean }, t: Theme) => Component;
 		const sampleOutcome: InterviewOutcome = {
 			action: "accept",
 			surface: "tui",
@@ -813,7 +809,10 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		}
 
 		// Real Pi 1.8.0 extension loader verification!
-		const loaded = await discoverAndLoadExtensions([join(process.cwd(), "extensions/interview/index.ts")], process.cwd());
+		const loaded = await discoverAndLoadExtensions(
+			[join(process.cwd(), "extensions/interview/index.ts")],
+			process.cwd(),
+		);
 		assert.equal(loaded.errors.length, 0, `Pi extension loader errors: ${JSON.stringify(loaded.errors)}`);
 		const interviewExt = loaded.extensions.find((ext) => ext.tools.has("interview"));
 		assert.ok(interviewExt, "Expected real Pi 1.8.0 loader to register the interview tool");

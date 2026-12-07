@@ -1,4 +1,4 @@
-import type { Model } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { formatCompactNumber } from "../format.ts";
 import type { QuotaSnapshot, QuotaWindow } from "../types.ts";
@@ -142,10 +142,7 @@ function bearerHeaders(auth: BuiltinRequestAuth, extra?: Record<string, string>)
 	return headers;
 }
 
-async function resolveAuth(
-	registry: ModelRegistry,
-	model: Model<any>,
-): Promise<BuiltinRequestAuth | undefined> {
+async function resolveAuth(registry: ModelRegistry, model: Model<Api>): Promise<BuiltinRequestAuth | undefined> {
 	const result = await registry.getApiKeyAndHeaders(model);
 	if (result.ok) {
 		const cleanHeaders: Record<string, string> = {};
@@ -479,8 +476,20 @@ export function parseMiniMaxQuota(
 			windows.push(makeWindow(label, ((total - remCount) / total) * 100, resetsAtMs));
 		}
 	};
-	addSlot("current_interval_remaining_percent", "current_interval_usage_count", "current_interval_total_count", "end_time", "5h");
-	addSlot("current_weekly_remaining_percent", "current_weekly_usage_count", "current_weekly_total_count", "weekly_end_time", "7d");
+	addSlot(
+		"current_interval_remaining_percent",
+		"current_interval_usage_count",
+		"current_interval_total_count",
+		"end_time",
+		"5h",
+	);
+	addSlot(
+		"current_weekly_remaining_percent",
+		"current_weekly_usage_count",
+		"current_weekly_total_count",
+		"weekly_end_time",
+		"7d",
+	);
 
 	if (windows.length === 0) return undefined;
 	return {
@@ -634,7 +643,11 @@ export function parseCommandCodeCredits(payload: unknown, nowMs: number): QuotaS
 	};
 }
 
-export function parseMistralQuota(subPayload: unknown, budgetPayload: unknown, nowMs: number): QuotaSnapshot | undefined {
+export function parseMistralQuota(
+	subPayload: unknown,
+	budgetPayload: unknown,
+	nowMs: number,
+): QuotaSnapshot | undefined {
 	const budget = asObj(budgetPayload);
 	const sub = asObj(subPayload);
 	const windows: QuotaWindow[] = [];
@@ -679,7 +692,7 @@ export function parseBasetenUsage(payload: unknown, nowMs: number): QuotaSnapsho
 
 export async function fetchBuiltinProviderQuota(
 	registry: ModelRegistry,
-	model: Model<any>,
+	model: Model<Api>,
 	signal: AbortSignal,
 	nowMs = Date.now(),
 ): Promise<QuotaSnapshot | undefined> {

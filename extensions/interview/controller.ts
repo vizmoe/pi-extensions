@@ -8,6 +8,7 @@ import {
 import type { GlimpseGuestMessage } from "./glimpse-html.ts";
 import { GlimpseSurface } from "./glimpse-surface.ts";
 import { resolveRequestMedia } from "./media.ts";
+import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "./rpc-fallback.ts";
 import type { InterviewOutcome, InterviewRequest } from "./schema.ts";
 import {
 	createInitialModel,
@@ -20,7 +21,6 @@ import {
 	type SerializableDraftSnapshot,
 	serializeDraftSnapshot,
 } from "./state.ts";
-import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "./rpc-fallback.ts";
 import { InterviewTuiComponent } from "./tui-surface.ts";
 import { LoopbackWebSurface, type WebSurfaceStartInfo } from "./web-surface.ts";
 
@@ -182,7 +182,12 @@ export async function runInterview(
 		options.onCapabilitiesResolved?.(caps);
 
 		if (options.signal?.aborted) {
-			return { action: "cancel", surface: caps.rpcDialogSupported ? "rpc" : "tui", reason: "Aborted", elapsedMs: elapsedNow() };
+			return {
+				action: "cancel",
+				surface: caps.rpcDialogSupported ? "rpc" : "tui",
+				reason: "Aborted",
+				elapsedMs: elapsedNow(),
+			};
 		}
 
 		if (!caps.hasUI) {
@@ -467,11 +472,8 @@ async function runTuiWithOptionalSurfaces(
 				activeTui = comp;
 
 				const shouldAutoOpenGlimpse =
-					caps.glimpseAvailable &&
-					(options.config.glimpse === "auto" || request.surface === "glimpse");
-				const shouldAutoOpenWeb =
-					caps.webAvailable &&
-					(caps.shouldAutoStartWeb || request.surface === "web");
+					caps.glimpseAvailable && (options.config.glimpse === "auto" || request.surface === "glimpse");
+				const shouldAutoOpenWeb = caps.webAvailable && (caps.shouldAutoStartWeb || request.surface === "web");
 
 				if (shouldAutoOpenGlimpse || shouldAutoOpenWeb) {
 					queueMicrotask(() => {
