@@ -808,10 +808,10 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 			assertVisualInvariants(resComp.render(72), 72, `renderResult expanded=${expanded}`);
 		}
 
-		// Real Pi 1.8.0 extension loader verification (run in isolated child without NODE_V8_COVERAGE so jiti's
-		// transpiled duplicate module does not overwrite V8's in-process TypeScript line coverage map).
-		const childEnv = { ...process.env };
-		delete childEnv.NODE_V8_COVERAGE;
+		// Real Pi 1.8.0 extension loader verification (run in isolated child with NODE_V8_COVERAGE="" because Node's
+		// child_process re-injects NODE_V8_COVERAGE when undefined; this prevents jiti's transpiled copy from
+		// colliding with native TypeScript line offsets in V8 coverage).
+		const childEnv = { ...process.env, NODE_V8_COVERAGE: "" };
 		const loaderScript = [
 			'import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";',
 			"const loaded = await discoverAndLoadExtensions([process.argv[1]], process.cwd());",
