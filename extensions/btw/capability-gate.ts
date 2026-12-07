@@ -88,7 +88,7 @@ function addMutatedPath(raw: string | undefined, cwd: string, found: Set<string>
 export function extractShellMutatedPaths(command: string, cwd: string): string[] {
 	const found = new Set<string>();
 
-	for (const match of command.matchAll(/(?:^|[^0-9])>>?\s*/g)) {
+	for (const match of command.matchAll(/(?:^|\D)>>?\s*/g)) {
 		const tok = readShellToken(command, match.index + match[0].length);
 		addMutatedPath(tok?.token, cwd, found, true);
 	}

@@ -838,16 +838,15 @@ export class BtwWorkspacePane implements Component, Focusable {
 		contentLeftCol: number,
 	): string[] {
 		const t = this.theme;
-		const lines: string[] = [];
 		const scopeBadge = `[${this.drawerAllSessions ? "All" : "Session"}]`;
 		const hintRaw = "Tab:scope · ^R:name · ^D:del · Esc:back";
 		const headerLeft = `${styledIcon(t, ICONS.rounds, "accent")}${t.fg("text", "Threads")} ${t.fg("dim", scopeBadge)}`;
 		const remainingHint = Math.max(0, innerWidth - visibleWidth(headerLeft) - 1);
-		lines.push(
+		const lines: string[] = [
 			remainingHint >= 8 ? `${headerLeft} ${t.fg("muted", truncateAscii(hintRaw, remainingHint))}` : headerLeft,
-		);
-		lines.push(`${t.fg("muted", "Search: ")}${t.fg("text", this.drawerQuery)}${this.renderCursorSuffix()}`);
-		lines.push(t.fg("borderMuted", "─".repeat(Math.max(4, innerWidth))));
+			`${t.fg("muted", "Search: ")}${t.fg("text", this.drawerQuery)}${this.renderCursorSuffix()}`,
+			t.fg("borderMuted", "─".repeat(Math.max(4, innerWidth))),
+		];
 
 		if (this.drawerResults.length === 0) {
 			lines.push(t.fg("dim", "No matching BTW threads."));
@@ -1111,8 +1110,10 @@ export class BtwWorkspacePane implements Component, Focusable {
 				out.push(frameLine(drawerLines[r] ?? ""));
 			}
 		} else if (this.panelMode === "rename") {
-			out.push(frameLine(t.fg("accent", "Rename thread (Enter to save, Esc to cancel):")));
-			out.push(frameLine(`${t.fg("text", this.renameDraft)}${this.renderCursorSuffix()}`));
+			out.push(
+				frameLine(t.fg("accent", "Rename thread (Enter to save, Esc to cancel):")),
+				frameLine(`${t.fg("text", this.renameDraft)}${this.renderCursorSuffix()}`),
+			);
 			for (let r = 2; r < bodyRows; r++) out.push(frameLine(""));
 		} else {
 			const allTranscript = this.buildTranscriptLines(innerWidth);
