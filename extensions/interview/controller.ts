@@ -83,6 +83,7 @@ export class InterviewQueue {
 
 export interface RunInterviewOptions {
 	config: InterviewConfig;
+	cwd?: string;
 	signal?: AbortSignal;
 	queue?: InterviewQueue;
 	initialDraft?: SerializableDraftSnapshot;
@@ -167,6 +168,7 @@ export async function runInterview(
 			mode: ctx.mode,
 			hasUI: ctx.hasUI,
 			config: options.config,
+			cwd: options.cwd,
 			env: options.env,
 			platform: options.platform,
 			glimpseLoader: options.glimpseLoader,

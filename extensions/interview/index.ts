@@ -214,6 +214,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 			const matchingSaved = draftsByFingerprint.get(requestFingerprint(request));
 			const outcome = await runInterview(request, ctx, {
 				config,
+				cwd: ctx.sessionManager.getCwd() || ctx.cwd,
 				signal,
 				queue,
 				initialDraft: matchingSaved?.snapshot,
@@ -329,6 +330,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				}
 				const outcome = await runInterview(saved.request, ctx, {
 					config,
+					cwd: ctx.sessionManager.getCwd() || ctx.cwd,
 					queue,
 					initialDraft: saved.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, saved.origin),
@@ -360,6 +362,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				const matchingSaved = draftsByFingerprint.get(requestFingerprint(demoReq));
 				const outcome = await runInterview(demoReq, ctx, {
 					config,
+					cwd: ctx.sessionManager.getCwd() || ctx.cwd,
 					queue,
 					initialDraft: matchingSaved?.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "demo"),
@@ -381,6 +384,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				mode: ctx.mode,
 				hasUI: ctx.hasUI,
 				config,
+				cwd: ctx.sessionManager.getCwd() || ctx.cwd,
 			});
 			const summary = [
 				`pi-interview (${config.enabled ? "enabled" : "disabled"})`,

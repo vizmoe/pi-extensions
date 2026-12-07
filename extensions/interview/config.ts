@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type InterviewHostMode = ExtensionContext["mode"];
@@ -22,7 +23,7 @@ export interface InterviewConfig {
 
 export const DEFAULT_INTERVIEW_CONFIG: InterviewConfig = {
 	enabled: true,
-	glimpse: "on-demand",
+	glimpse: "auto",
 	glimpseWidth: 740,
 	glimpseHeight: 640,
 	glimpseFloating: false,
@@ -181,20 +182,47 @@ export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = process.env): b
 }
 
 /**
+ * Resolve candidate locations for optional `glimpseui`, including Pi's user/project
+ * npm package directories (`~/.pi/agent/npm/node_modules/glimpseui`, `.pi/npm/node_modules/glimpseui`).
+ */
+export function resolveGlimpseCandidatePaths(
+	agentDir = resolvePiAgentDir(),
+	cwd?: string,
+	execPath = process.execPath,
+): string[] {
+	const paths: string[] = [
+		join(agentDir, "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
+		join(agentDir, "node_modules", "glimpseui", "src", "glimpse.mjs"),
+	];
+	if (cwd) {
+		paths.push(
+			join(cwd, ".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
+			join(cwd, "node_modules", "glimpseui", "src", "glimpse.mjs"),
+		);
+	}
+	if (execPath) {
+		paths.push(join(dirname(dirname(execPath)), "lib", "node_modules", "glimpseui", "src", "glimpse.mjs"));
+	}
+	return [...new Set(paths)];
+}
+
+/**
  * Dynamically load optional `glimpseui` without introducing any static dependency or direct subprocess import.
- * Falls back to checking `~/.pi/agent/node_modules/glimpseui` when installed via `pi install npm:glimpseui`.
+ * Checks standard Node resolution first, then Pi's `~/.pi/agent/npm/node_modules/glimpseui` and project/global installs.
  */
 export async function defaultGlimpseLoader(
 	agentDir = resolvePiAgentDir(),
+	cwd?: string,
 ): Promise<GlimpseModuleLike | undefined> {
 	const moduleName = "glimpseui";
-	const candidates: string[] = [
-		moduleName,
-		join(agentDir, "node_modules", "glimpseui", "src", "glimpse.mjs"),
-	];
+	const specifiers: string[] = [moduleName];
+	for (const filePath of resolveGlimpseCandidatePaths(agentDir, cwd)) {
+		if (existsSync(filePath)) {
+			specifiers.push(pathToFileURL(filePath).href);
+		}
+	}
 
-	for (const specifier of candidates) {
-		if (specifier.startsWith("/") && !existsSync(specifier)) continue;
+	for (const specifier of specifiers) {
 		try {
 			const mod = (await import(specifier)) as Partial<GlimpseModuleLike>;
 			if (typeof mod?.open === "function") {
@@ -211,6 +239,7 @@ export interface CapabilityProbeOptions {
 	mode: InterviewHostMode;
 	hasUI: boolean;
 	config: InterviewConfig;
+	cwd?: string;
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
 	glimpseLoader?: GlimpseModuleLoader;
@@ -246,7 +275,7 @@ export async function probeInterviewCapabilities(
 	} else if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
 		glimpseReason = `Unsupported desktop platform for Glimpse (${platform}).`;
 	} else {
-		const loader = options.glimpseLoader ?? (() => defaultGlimpseLoader(resolvePiAgentDir(env)));
+		const loader = options.glimpseLoader ?? (() => defaultGlimpseLoader(resolvePiAgentDir(env), options.cwd));
 		const loaded = await loader();
 		if (!loaded) {
 			glimpseReason = "Optional package 'glimpseui' is not installed (install with: pi install npm:glimpseui).";

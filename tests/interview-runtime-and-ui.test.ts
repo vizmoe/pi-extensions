@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
@@ -20,9 +21,11 @@ import {
 } from "@earendil-works/pi-tui";
 import {
 	DEFAULT_INTERVIEW_CONFIG,
+	defaultGlimpseLoader,
 	type GlimpseModuleLike,
 	type GlimpseWindowLike,
 	probeInterviewCapabilities,
+	resolveGlimpseCandidatePaths,
 } from "../extensions/interview/config.ts";
 import { InterviewQueue, runInterview } from "../extensions/interview/controller.ts";
 import interviewExtension, { buildDemoInterviewRequest } from "../extensions/interview/index.ts";
@@ -214,6 +217,26 @@ describe("Capability Negotiation, RPC fallback, and Noninteractive anti-frontend
 			config: DEFAULT_INTERVIEW_CONFIG,
 		});
 		assert.equal(cPrint.recommendedTransport, "noninteractive");
+
+		// 8. defaultGlimpseLoader discovers Pi's `<agentDir>/npm/node_modules/glimpseui/src/glimpse.mjs`
+		const tmpRoot = mkdtempSync(join(tmpdir(), "pi-interview-glimpse-dir-"));
+		try {
+			const agentDir = join(tmpRoot, "agent");
+			const glimpseSrc = join(agentDir, "npm", "node_modules", "glimpseui", "src");
+			mkdirSync(glimpseSrc, { recursive: true });
+			writeFileSync(
+				join(glimpseSrc, "glimpse.mjs"),
+				`export function open() { return { on() {}, send() {}, close() {} }; }\nexport function getNativeHostInfo() { return { path: "/fake", platform: "darwin" }; }\n`,
+				"utf8",
+			);
+			const candidates = resolveGlimpseCandidatePaths(agentDir, join(tmpRoot, "proj"));
+			assert.ok(candidates[0]!.endsWith(join("npm", "node_modules", "glimpseui", "src", "glimpse.mjs")));
+			assert.ok(candidates.some((p) => p.endsWith(join(".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"))));
+			const loaded = await defaultGlimpseLoader(agentDir, join(tmpRoot, "proj"));
+			assert.ok(loaded && typeof loaded.open === "function");
+		} finally {
+			rmSync(tmpRoot, { recursive: true, force: true });
+		}
 	});
 
 	it("handles noninteractive preseeding, defaults policy, and unavailable refusal without blocking", () => {
@@ -830,6 +853,9 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 				},
 			},
 		} as unknown as ExtensionContext;
+
+		// Keep this TUI recovery test hermetic (do not spawn a real desktop Glimpse window)
+		await cmd.handler("glimpse off", fakeCtx);
 
 		// 1. Agent invokes interview tool; user answers Q1, then hits Esc twice to cancel
 		const pTool = tool.execute(
