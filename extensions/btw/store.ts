@@ -81,6 +81,7 @@ export class BtwThreadStore {
 	private readonly persistEphemeral: boolean;
 	private readonly memory = new Map<string, BtwThreadRecord>();
 	private indexCache: StoreIndexFile | undefined;
+	private lastCreatedAtMs = 0;
 
 	constructor(options: { rootDir?: string; persistEphemeral?: boolean } = {}) {
 		this.rootDir = options.rootDir?.trim() || join(resolvePiAgentDir(), "btw-threads");
@@ -125,7 +126,9 @@ export class BtwThreadStore {
 		modelOverride?: BtwModelRef;
 		nowMs?: number;
 	}): BtwThreadRecord {
-		const now = input.nowMs ?? Date.now();
+		const rawNow = input.nowMs ?? Date.now();
+		const now = input.nowMs !== undefined ? rawNow : Math.max(rawNow, this.lastCreatedAtMs + 1);
+		this.lastCreatedAtMs = Math.max(this.lastCreatedAtMs, now);
 		const id = input.id?.trim() || `btw-${randomUUID().slice(0, 8)}`;
 		const lifecycle: BtwThreadLifecycle = input.lifecycle ?? (input.title?.trim() ? "saved" : "ephemeral");
 		const record: BtwThreadRecord = {
@@ -282,6 +285,19 @@ export class BtwThreadStore {
 		}
 
 		return [...merged.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+	}
+
+	/**
+	 * List all BTW threads belonging to `parentSessionId` (including ephemeral) in chronological
+	 * creation order (`oldest -> newest`) for `<-` / `->` session history navigation.
+	 */
+	listSessionThreadsChronological(parentSessionId: string): BtwThreadSummary[] {
+		if (!parentSessionId) return [];
+		return this.listThreads({
+			parentSessionId,
+			includeAllSessions: false,
+			includeEphemeral: true,
+		}).sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
 	}
 
 	searchThreads(

@@ -3,6 +3,8 @@ import {
 	type Component,
 	CURSOR_MARKER,
 	type Focusable,
+	isKeyRelease,
+	matchesKey,
 	type OverlayHandle,
 	type OverlayOptions,
 	renderFakeCursor,
@@ -38,6 +40,7 @@ export interface BtwWorkspaceCallbacks {
 	onCopy: () => void;
 	onNewThread: () => void;
 	onSelectThread: (threadId: string) => void;
+	onCycleThread?: (delta: -1 | 1) => void;
 	onRenameThread: (threadId: string, newTitle: string) => void;
 	onDeleteThread: (threadId: string) => void;
 	onDraftChange?: (hasDraft: boolean) => void;
@@ -57,6 +60,10 @@ export interface BtwWorkspaceViewState {
 	modelId: string;
 	availableProviderCount: number;
 	sameModelCache: boolean;
+	/** 1-based chronological position of `thread` among the current session's BTW threads. */
+	sessionThreadIndex?: number;
+	/** Total BTW threads in the current session (including ephemeral). */
+	sessionThreadCount?: number;
 }
 
 interface HitRegion {
@@ -304,10 +311,11 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const prevExCount = this.state.thread.exchanges.length;
 		this.state = next;
 
-		if (prevThreadId !== next.thread.id || next.thread.exchanges.length > prevExCount) {
-			if (this.followEnd) {
-				this.scrollOffset = Number.MAX_SAFE_INTEGER;
-			}
+		if (prevThreadId !== next.thread.id) {
+			this.followEnd = true;
+			this.scrollOffset = Number.MAX_SAFE_INTEGER;
+		} else if (next.thread.exchanges.length > prevExCount && this.followEnd) {
+			this.scrollOffset = Number.MAX_SAFE_INTEGER;
 		}
 		if (prevLayout !== next.layoutMode) {
 			this.syncOverlayGeometry();
@@ -465,6 +473,12 @@ export class BtwWorkspacePane implements Component, Focusable {
 					this.callbacks.onSelectThread(hit.arg);
 				}
 				break;
+			case "prev_thread":
+				this.callbacks.onCycleThread?.(-1);
+				break;
+			case "next_thread":
+				this.callbacks.onCycleThread?.(1);
+				break;
 			case "jump_latest":
 				this.jumpToLatest();
 				break;
@@ -472,7 +486,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
-		if (!data) return;
+		if (!data || isKeyRelease(data)) return;
 
 		// Sole panel shortcut: Esc backs out of sub-views -> aborts active stream -> closes overlay cleanly
 		if (data === "\x1b" || data === "\x1b[27u") {
@@ -640,12 +654,20 @@ export class BtwWorkspacePane implements Component, Focusable {
 			return;
 		}
 
-		if (data === "\x1b[D") {
+		if (matchesKey(data, "left")) {
+			if (this.draft.length === 0) {
+				this.callbacks.onCycleThread?.(-1);
+				return;
+			}
 			if (this.cursor > 0) this.cursor -= 1;
 			this.tui.requestRender();
 			return;
 		}
-		if (data === "\x1b[C") {
+		if (matchesKey(data, "right")) {
+			if (this.draft.length === 0) {
+				this.callbacks.onCycleThread?.(1);
+				return;
+			}
 			if (this.cursor < this.draft.length) this.cursor += 1;
 			this.tui.requestRender();
 			return;
@@ -705,7 +727,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		if (this.state.thread.exchanges.length === 0 && !this.state.streaming) {
 			lines.push(t.fg("dim", "Read-only BTW sidechain anchored to parent session."));
 			lines.push(t.fg("dim", "Same-model follow-ups reuse the parent prompt cache prefix."));
-			lines.push(t.fg("dim", "Press Esc to close and return to main (draft & thread are preserved)."));
+			lines.push(t.fg("dim", "Press Esc to close (draft & thread kept); <-/-> on empty prompt cycles BTW history."));
 			lines.push("");
 			lines.push(t.fg("muted", "Slash Commands:"));
 			lines.push(t.fg("dim", "  /btw:inject [last|summary|all]  stage reply into main editor & close"));
@@ -1011,15 +1033,28 @@ export class BtwWorkspacePane implements Component, Focusable {
 					? paintTone(t, "amber", "[DEBATE]")
 					: t.fg("accent", "[RO]");
 
-		const rightPills1: Array<{ label: string; action: string; color: "muted" | "dim" }> = [
+		const leadIcon = styledIcon(t, ICONS.rounds, this.focused ? "accent" : "dim");
+		const leftPrefix1 = `${leadIcon}${t.fg(this.focused ? "text" : "muted", "BTW")} ${modePill} `;
+
+		const baseRightPills1: Array<{ label: string; action: string; color: "muted" | "dim"; pagerMid?: string }> = [
 			{ label: "[Threads]", action: "threads", color: "muted" },
 			{ label: isFull ? "[Center]" : "[Max]", action: "layout", color: "dim" },
 			{ label: "[x]", action: "close", color: "dim" },
 		];
+		const baseRightPlainLen = baseRightPills1.map((p) => p.label).join(" ").length;
+		const threadTotal = this.state.sessionThreadCount ?? 0;
+		const threadIdx = Math.min(Math.max(1, this.state.sessionThreadIndex ?? 1), Math.max(1, threadTotal));
+		const rightPills1 = [...baseRightPills1];
+		if (threadTotal > 1) {
+			const pagerMid = `${threadIdx}/${threadTotal}`;
+			const pagerLabel = `[< ${pagerMid} >]`;
+			if (innerWidth >= visibleWidth(leftPrefix1) + 8 + baseRightPlainLen + pagerLabel.length + 1) {
+				rightPills1.unshift({ label: pagerLabel, action: "pager", color: "muted", pagerMid });
+			}
+		}
+
 		const rightText1Plain = rightPills1.map((p) => p.label).join(" ");
 		const leftBudget1 = Math.max(8, innerWidth - rightText1Plain.length - 1);
-		const leadIcon = styledIcon(t, ICONS.rounds, this.focused ? "accent" : "dim");
-		const leftPrefix1 = `${leadIcon}${t.fg(this.focused ? "text" : "muted", "BTW")} ${modePill} `;
 		const titleBudget = Math.max(4, leftBudget1 - visibleWidth(leftPrefix1));
 		const leftHeader1 = `${leftPrefix1}${t.fg("text", truncateAscii(titleRaw, titleBudget))}`;
 
@@ -1027,7 +1062,17 @@ export class BtwWorkspacePane implements Component, Focusable {
 		let pillCol = rightStartCol1;
 		const rightHeader1Parts: string[] = [];
 		for (const pill of rightPills1) {
-			this.hitRegions.push({ row: row1Idx, x0: pillCol, x1: pillCol + pill.label.length, action: pill.action });
+			if (pill.action === "pager" && pill.pagerMid) {
+				const prevEnd = pillCol + 3;
+				const midEnd = prevEnd + pill.pagerMid.length;
+				this.hitRegions.push(
+					{ row: row1Idx, x0: pillCol, x1: prevEnd, action: "prev_thread" },
+					{ row: row1Idx, x0: prevEnd, x1: midEnd, action: "threads" },
+					{ row: row1Idx, x0: midEnd, x1: pillCol + pill.label.length, action: "next_thread" },
+				);
+			} else {
+				this.hitRegions.push({ row: row1Idx, x0: pillCol, x1: pillCol + pill.label.length, action: pill.action });
+			}
 			rightHeader1Parts.push(t.fg(pill.color, pill.label));
 			pillCol += pill.label.length + 1;
 		}
@@ -1171,10 +1216,15 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const composerFocused = this.focused && this.panelMode === "chat";
 		let renderedInput: string;
 		if (this.draft.length === 0) {
+			const hasSiblingThreads = (this.state.sessionThreadCount ?? 0) > 1;
 			const placeholder =
 				this.state.thread.mode === "promoted"
-					? "Steer promoted subagent..."
-					: "Ask a read-only follow-up (Esc close, /btw:* commands)...";
+					? hasSiblingThreads
+						? "Steer promoted subagent (<-/-> switch threads)..."
+						: "Steer promoted subagent..."
+					: hasSiblingThreads
+						? "Ask a read-only follow-up (<-/-> switch threads, Esc close, /btw:*)..."
+						: "Ask a read-only follow-up (Esc close, /btw:* commands)...";
 			renderedInput = composerFocused
 				? `${CURSOR_MARKER}${renderFakeCursor(" ")} ${t.fg("dim", truncateAscii(placeholder, Math.max(1, inputBudget - 2)))}`
 				: t.fg("dim", truncateAscii(placeholder, inputBudget));
