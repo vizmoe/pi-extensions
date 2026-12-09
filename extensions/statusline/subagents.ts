@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, type FSWatcher, readdirSync, readFileSync, watch } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import {
+	closeSync,
+	existsSync,
+	type FSWatcher,
+	fstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	watch,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { EventBus } from "@earendil-works/pi-coding-agent";
 import {
 	BTW_LEDGER_CHANGED_EVENT,
@@ -23,7 +33,9 @@ import type {
 } from "./types.ts";
 
 const SUBAGENT_TOOL_NAME_RE = /^(subagent|delegate|spawn_agent)$/i;
-const REDACTED_TEXT_RE = /^(\[redacted\]|prompt_redacted|\.{3})$/i;
+const REDACTED_TEXT_RE = /^(\[(?:prompt\s+)?redacted\](?:;.*)?|prompt_redacted|\.{3})$/i;
+const EVENTS_TAIL_MAX_BYTES = 16_384;
+const MAX_TOOL_ARGS_CHARS = 180;
 const RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 const RPC_READY_EVENT = "subagents:rpc:v1:ready";
 const RPC_REPLY_PREFIX = "subagents:rpc:v1:reply:";
@@ -287,25 +299,184 @@ function extractStatusUsage(raw: Record<string, unknown>): SubagentUsageLedger |
 function cleanSingleLine(value: unknown, maxLen = 140): string | undefined {
 	const raw = asNonEmptyString(value);
 	if (!raw) return undefined;
-	const firstLine = raw.split(/\r?\n/)[0]?.replace(/\s+/g, " ").trim() ?? "";
+	const firstLine = raw.split(/\r?\n/)[0]?.replaceAll("\u2026", "...").replace(/\s+/g, " ").trim() ?? "";
 	if (!firstLine || REDACTED_TEXT_RE.test(firstLine)) return undefined;
 	return firstLine.length > maxLen ? `${firstLine.slice(0, maxLen - 3)}...` : firstLine;
 }
 
-function compactToolArgs(toolName: string | undefined, rawArgs: unknown): string | undefined {
-	const cleaned = cleanSingleLine(rawArgs, 80);
-	if (!cleaned) return undefined;
-	const lowerTool = toolName?.toLowerCase() ?? "";
-	if (lowerTool === "read" || lowerTool === "write" || lowerTool === "edit") {
-		// Show concise trailing path segments (e.g. `src/auth.ts`)
-		const parts = cleaned
-			.replace(/^["']|["']$/g, "")
-			.split("/")
-			.filter(Boolean);
-		if (parts.length >= 2) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
-		return basename(cleaned) || cleaned;
+function stripRepeatedAgentPrefix(text: string | undefined, agent: string | undefined): string | undefined {
+	if (!text) return undefined;
+	const cleanAgent = agent?.trim();
+	if (!cleanAgent) return text;
+	const lowerText = text.toLowerCase();
+	const lowerAgent = cleanAgent.toLowerCase();
+	if (lowerText.startsWith(`${lowerAgent}:`)) {
+		const rest = text.slice(cleanAgent.length + 1).trim();
+		return rest.length > 0 && rest.toLowerCase() !== lowerAgent ? rest : undefined;
 	}
-	return cleaned.length > 42 ? `${cleaned.slice(0, 39)}...` : cleaned;
+	return lowerText !== lowerAgent ? text : undefined;
+}
+
+function shortenHomeInText(text: string): string {
+	const home = homedir()?.trim().replace(/\/+$/, "");
+	if (!home || home.length <= 1 || !text.includes(home)) return text;
+	const escaped = home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const re = new RegExp(`(^|[\\s="'(:])${escaped}(?=\\/|$)`, "g");
+	return text.replace(re, "$1~");
+}
+
+function previewScalarOrFirstItem(value: unknown): { text: string; extraCount: number } | undefined {
+	if (typeof value === "string" && value.trim().length > 0) {
+		return { text: value.trim(), extraCount: 0 };
+	}
+	if (typeof value === "number" || typeof value === "boolean") {
+		return { text: String(value), extraCount: 0 };
+	}
+	if (Array.isArray(value) && value.length > 0) {
+		const first = previewScalarOrFirstItem(value[0]);
+		if (first) return { text: first.text, extraCount: value.length - 1 };
+	}
+	return undefined;
+}
+
+function extractArgsRecordPreview(args: Record<string, unknown>): string | undefined {
+	if (typeof args.tool === "string" && args.tool.trim().length > 0) {
+		const server = typeof args.server === "string" && args.server.trim().length > 0 ? `${args.server.trim()}/` : "";
+		const nested = typeof args.args === "string" && args.args.trim().length > 0 ? ` ${args.args.trim()}` : "";
+		return `${server}${args.tool.trim()}${nested}`;
+	}
+	for (const listKey of ["queries", "urls"] as const) {
+		const arr = previewScalarOrFirstItem(args[listKey]);
+		if (arr) return arr.extraCount > 0 ? `${arr.text} (+${arr.extraCount} more)` : arr.text;
+	}
+	if (typeof args.workflow === "string" && args.workflow.trim().length > 0) {
+		return `workflow=${args.workflow.trim()}`;
+	}
+	const priorityKeys = [
+		"command",
+		"cmd",
+		"path",
+		"file_path",
+		"pattern",
+		"query",
+		"url",
+		"prompt",
+		"task",
+		"describe",
+		"search",
+	];
+	for (const key of priorityKeys) {
+		const val = asNonEmptyString(args[key]);
+		if (val) return val;
+	}
+	for (const [key, value] of Object.entries(args)) {
+		const item = previewScalarOrFirstItem(value);
+		if (item) {
+			const formatted = item.extraCount > 0 ? `${item.text} (+${item.extraCount} more)` : item.text;
+			return `${key}=${formatted}`;
+		}
+	}
+	return undefined;
+}
+
+const SINGLE_PATH_TOOLS = new Set(["read", "write", "edit", "ls", "find"]);
+
+function normalizeToolArgs(toolName: string | undefined, rawArgs: unknown, rawPath?: unknown): string | undefined {
+	const rec = asRecord(rawArgs);
+	let candidate = rec ? extractArgsRecordPreview(rec) : asNonEmptyString(rawArgs);
+	const pathStr = asNonEmptyString(rawPath);
+	if (pathStr) {
+		if (!candidate) {
+			candidate = pathStr;
+		} else if (candidate.endsWith("\u2026") || candidate.endsWith("...")) {
+			const stem = candidate.replace(/(?:\u2026|\.{3})+$/, "");
+			if (stem.length > 0 && pathStr.startsWith(stem)) {
+				candidate = pathStr;
+			}
+		}
+	}
+	if (!candidate) return undefined;
+	const lowerTool = toolName?.toLowerCase() ?? "";
+	let unquoted = candidate.trim();
+	if (
+		SINGLE_PATH_TOOLS.has(lowerTool) &&
+		unquoted.length >= 2 &&
+		((unquoted.startsWith('"') && unquoted.endsWith('"')) || (unquoted.startsWith("'") && unquoted.endsWith("'")))
+	) {
+		unquoted = unquoted.slice(1, -1);
+	}
+	return cleanSingleLine(shortenHomeInText(unquoted), MAX_TOOL_ARGS_CHARS);
+}
+
+function readLiveToolArgsFromEventsTail(asyncDir: string, toolName: string, stepIndex: number): string | undefined {
+	const eventsPath = join(asyncDir, "events.jsonl");
+	if (!existsSync(eventsPath)) return undefined;
+	let fd: number | undefined;
+	try {
+		fd = openSync(eventsPath, "r");
+		const size = fstatSync(fd).size;
+		if (size <= 0) return undefined;
+		const readLen = Math.min(size, EVENTS_TAIL_MAX_BYTES);
+		const offset = size - readLen;
+		const buf = Buffer.allocUnsafe(readLen);
+		const bytesRead = readSync(fd, buf, 0, readLen, offset);
+		if (bytesRead <= 0) return undefined;
+		const chunk = buf.toString("utf8", 0, bytesRead);
+		const lines = chunk.split("\n");
+		const startIdx = offset > 0 ? 1 : 0;
+		for (let idx = lines.length - 1; idx >= startIdx; idx--) {
+			const line = lines[idx]?.trim();
+			if (!line?.startsWith("{")) continue;
+			let rec: Record<string, unknown> | undefined;
+			try {
+				rec = asRecord(JSON.parse(line));
+			} catch {
+				continue;
+			}
+			if (!rec) continue;
+			const evStep = asFiniteNumber(rec.subagentStepIndex);
+			if (evStep !== undefined && evStep !== stepIndex) continue;
+			const evType = asNonEmptyString(rec.type);
+			const evTool = asNonEmptyString(rec.toolName);
+			if (evTool !== toolName) continue;
+			if (evType === "tool_execution_end") return undefined;
+			if (evType === "tool_execution_start") {
+				return normalizeToolArgs(toolName, rec.args);
+			}
+		}
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore
+			}
+		}
+	}
+	return undefined;
+}
+
+function extractLastRecentTool(rawList: unknown): { tool: string; args?: string } | undefined {
+	if (!Array.isArray(rawList) || rawList.length === 0) return undefined;
+	for (let i = rawList.length - 1; i >= 0; i--) {
+		const entry = asRecord(rawList[i]);
+		const tool = asNonEmptyString(entry?.tool);
+		if (!tool) continue;
+		const args = normalizeToolArgs(tool, entry?.args);
+		return args ? { tool, args } : { tool };
+	}
+	return undefined;
+}
+
+function extractRecentOutputTail(rawLines: unknown): string | undefined {
+	if (!Array.isArray(rawLines) || rawLines.length === 0) return undefined;
+	for (let i = rawLines.length - 1; i >= 0; i--) {
+		const cleaned = cleanSingleLine(rawLines[i], 120);
+		if (cleaned) return cleaned;
+	}
+	return undefined;
 }
 
 function extractRunId(data: Record<string, unknown>): string | undefined {
@@ -560,6 +731,9 @@ export class SubagentTracker {
 		string,
 		{ runId: string; usage: SubagentUsageLedger; completedAtMs?: number }
 	>();
+	private readonly stepKeyByRunAndIndex = new Map<string, string>();
+	private readonly workflowKeyToChildId = new Map<string, string>();
+	private readonly eventsToolArgsCache = new Map<string, string>();
 	private readonly unsubscribes: Array<() => void> = [];
 
 	private cwd: string | undefined;
@@ -748,9 +922,33 @@ export class SubagentTracker {
 
 			const isWorkflowCoordinator = data.mode === "workflow";
 			const startedAtMs = asFiniteNumber(data.startedAt) ?? now;
+			const eventAgent = asNonEmptyString(data.agent);
+			const rawEventDesc = cleanSingleLine(data.taskLabel ?? data.description, 120);
+			const eventDesc =
+				rawEventDesc && (!eventAgent || rawEventDesc.toLowerCase() !== eventAgent.toLowerCase())
+					? rawEventDesc
+					: undefined;
+			const eventLabel = cleanSingleLine(data.label, 40);
+			const eventModel = asNonEmptyString(data.model);
+			const seedSpecs: ToolPromptSpec[] | undefined =
+				inheritedSpecs && inheritedSpecs.length > 0
+					? inheritedSpecs.map((s, idx) =>
+							idx === 0
+								? {
+										...s,
+										agent: s.agent ?? eventAgent,
+										model: s.model ?? eventModel,
+										label: s.label ?? eventLabel,
+										task: s.task ?? eventDesc,
+									}
+								: s,
+						)
+					: eventAgent || eventDesc || eventLabel || eventModel
+						? [{ agent: eventAgent, model: eventModel, label: eventLabel, task: eventDesc }]
+						: undefined;
 
 			// Try reading <asyncDir>/status.json immediately for step labels, descriptions, and tools
-			const ingestedFromDisk = asyncDir ? this.ingestStatusFile(runId, asyncDir, inheritedSpecs, now) : false;
+			const ingestedFromDisk = asyncDir ? this.ingestStatusFile(runId, asyncDir, seedSpecs, now) : false;
 
 			if (!ingestedFromDisk) {
 				if (isWorkflowCoordinator) {
@@ -814,15 +1012,27 @@ export class SubagentTracker {
 			const data = asRecord(raw);
 			if (!data) return;
 			const runId = asNonEmptyString(data.runId);
-			const childId =
-				asNonEmptyString(data.childRunId) ?? asNonEmptyString(data.childId) ?? asNonEmptyString(data.workflowKey);
+			const childRunId = asNonEmptyString(data.childRunId);
+			const wfKey = asNonEmptyString(data.workflowKey);
+			const childId = childRunId ?? asNonEmptyString(data.childId) ?? wfKey;
 			const status = asNonEmptyString(data.status);
 			if (!childId || !status) return;
 
 			const now = Date.now();
 			const asyncDir = asNonEmptyString(data.asyncDir);
 			if (asyncDir && runId) this.registerAsyncDir(runId, asyncDir);
-			if (asyncDir) this.registerAsyncDir(childId, asyncDir);
+			if (runId && wfKey) {
+				this.workflowKeyToChildId.set(`${runId}:${wfKey}`, childId);
+				if (wfKey !== childId) this.migratePlaceholderTask(wfKey, childId);
+				this.migratePlaceholderTask(`${runId}:${wfKey}`, childId);
+			}
+			const childOwnDir =
+				childRunId && childRunId !== runId
+					? (this.asyncDirs.get(childRunId) ?? findAsyncDirOnDisk(childRunId))
+					: !runId
+						? asyncDir
+						: undefined;
+			if (childOwnDir) this.registerAsyncDir(childId, childOwnDir);
 
 			if (status === "started") {
 				const stepIndex = asFiniteNumber(data.stepIndex);
@@ -831,8 +1041,8 @@ export class SubagentTracker {
 				this.upsertTask(childId, {
 					...(existing ?? {}),
 					id: childId,
-					runId: runId ?? existing?.runId,
-					asyncDir: asyncDir ?? existing?.asyncDir,
+					runId: childRunId ?? runId ?? existing?.runId,
+					asyncDir: childOwnDir ?? existing?.asyncDir,
 					agent: asNonEmptyString(data.agent) ?? existing?.agent ?? "subagent",
 					...modelInfo,
 					label: cleanSingleLine(data.label, 40) ?? existing?.label,
@@ -840,9 +1050,10 @@ export class SubagentTracker {
 					stepIndex: stepIndex !== undefined ? stepIndex + 1 : existing?.stepIndex,
 					state: "running",
 					startedAtMs: existing?.startedAtMs ?? asFiniteNumber(data.ts) ?? now,
-					source: "events",
+					source: existing?.source === "status_file" ? "status_file" : "events",
 				});
-				if (asyncDir) this.ingestStatusFile(runId ?? childId, asyncDir, undefined, now);
+				if (asyncDir && runId) this.ingestStatusFile(runId, asyncDir, undefined, now);
+				if (childOwnDir) this.ingestStatusFile(childId, childOwnDir, undefined, now);
 				this.scheduleRpcSync(RPC_DEBOUNCE_MS);
 				this.onChange();
 			} else if (status === "stopped") {
@@ -1008,15 +1219,65 @@ export class SubagentTracker {
 			let changed = false;
 			const task = this.tasks.get(slashKey);
 			if (task) {
-				const tool = asNonEmptyString(data?.currentTool);
-				const progress = cleanSingleLine(data?.progressText, 96);
-				if (tool) {
-					task.currentTool = tool;
+				const now = Date.now();
+				const firstProgress = Array.isArray(data?.progress) ? asRecord(data.progress[0]) : undefined;
+				const hasAuthoritativeTool =
+					firstProgress !== undefined || (data !== undefined && Object.hasOwn(data, "currentTool"));
+				const tool = asNonEmptyString(firstProgress?.currentTool ?? data?.currentTool);
+				const toolArgs = tool
+					? normalizeToolArgs(
+							tool,
+							firstProgress?.currentToolArgs ?? data?.currentToolArgs,
+							firstProgress?.currentPath ?? data?.currentPath,
+						)
+					: undefined;
+				if (hasAuthoritativeTool) {
+					const nextStartedAt = resolveToolStartedAtMs(
+						tool,
+						asFiniteNumber(firstProgress?.currentToolStartedAt ?? data?.currentToolStartedAt),
+						task,
+						now,
+					);
+					const nextLong = tool
+						? asNonEmptyString(firstProgress?.activityState ?? data?.activityState) === "active_long_running"
+						: false;
+					if (
+						task.currentTool !== tool ||
+						task.currentToolArgs !== toolArgs ||
+						task.currentToolStartedAtMs !== nextStartedAt ||
+						Boolean(task.longRunningTool) !== nextLong
+					) {
+						task.currentTool = tool;
+						task.currentToolArgs = toolArgs;
+						task.currentToolStartedAtMs = nextStartedAt;
+						task.longRunningTool = nextLong;
+						changed = true;
+					}
+				}
+				const toolCount = asFiniteNumber(firstProgress?.toolCount ?? data?.toolCount);
+				if (toolCount !== undefined && task.toolCount !== toolCount) {
+					task.toolCount = toolCount;
 					changed = true;
 				}
-				if (progress) {
+				const turnCount = asFiniteNumber(firstProgress?.turnCount ?? data?.turnCount);
+				if (turnCount !== undefined && task.turnCount !== turnCount) {
+					task.turnCount = turnCount;
+					changed = true;
+				}
+				const lastTool = extractLastRecentTool(firstProgress?.recentTools);
+				if (lastTool) {
+					task.lastTool = lastTool;
+					changed = true;
+				}
+				const outTail = extractRecentOutputTail(firstProgress?.recentOutput);
+				if (outTail && task.recentOutputTail !== outTail) {
+					task.recentOutputTail = outTail;
+					changed = true;
+				}
+				const progress = cleanSingleLine(firstProgress?.progressText ?? data?.progressText, 96);
+				if (progress && task.progressText !== progress) {
 					task.progressText = progress;
-					task.progressUpdatedAtMs = Date.now();
+					task.progressUpdatedAtMs = now;
 					changed = true;
 				}
 			}
@@ -1158,13 +1419,20 @@ export class SubagentTracker {
 			}
 			const existing = this.tasks.get(itemId);
 			const state = normalizeTaskState(rawStatus);
+			const agent = asNonEmptyString(p.agent) ?? existing?.agent ?? "subagent";
 			const tool = asNonEmptyString(p.currentTool);
-			const toolArgs = compactToolArgs(tool, p.currentToolArgs ?? p.currentPath);
+			const toolArgs = tool ? normalizeToolArgs(tool, p.currentToolArgs, p.currentPath) : undefined;
 			const progressText = cleanSingleLine(p.progressText, 96);
-			const label = cleanSingleLine(p.sessionName ?? p.label, 40);
+			const rawSessionName = cleanSingleLine(p.sessionName, 140);
+			const strippedSession = stripRepeatedAgentPrefix(rawSessionName, agent);
+			const label = cleanSingleLine(p.label, 40) ?? cleanSingleLine(strippedSession, 40);
 			const task = cleanSingleLine(p.task, 120);
 			const modelInfo = mergeTaskModel(existing, asNonEmptyString(p.model));
 			const longRunningTool = asNonEmptyString(p.activityState) === "active_long_running";
+			const toolCount = asFiniteNumber(p.toolCount) ?? existing?.toolCount;
+			const turnCount = asFiniteNumber(p.turnCount) ?? existing?.turnCount;
+			const lastTool = extractLastRecentTool(p.recentTools) ?? existing?.lastTool;
+			const recentOutputTail = extractRecentOutputTail(p.recentOutput) ?? existing?.recentOutputTail;
 
 			if (!isActiveSubagentState(state)) {
 				if (existing && isActiveSubagentState(existing.state)) {
@@ -1179,7 +1447,7 @@ export class SubagentTracker {
 				id: itemId,
 				toolCallId,
 				runId: runId ?? existing?.runId,
-				agent: asNonEmptyString(p.agent) ?? existing?.agent ?? "subagent",
+				agent,
 				...modelInfo,
 				label: label ?? existing?.label,
 				task: task ?? existing?.task,
@@ -1191,6 +1459,10 @@ export class SubagentTracker {
 				currentToolArgs: tool ? toolArgs : undefined,
 				currentToolStartedAtMs: resolveToolStartedAtMs(tool, asFiniteNumber(p.currentToolStartedAt), existing, now),
 				longRunningTool: tool ? longRunningTool : false,
+				...(toolCount !== undefined ? { toolCount } : {}),
+				...(turnCount !== undefined ? { turnCount } : {}),
+				...(lastTool ? { lastTool } : {}),
+				...(recentOutputTail ? { recentOutputTail } : {}),
 				state: existing?.state === "attention" ? "attention" : state,
 				startedAtMs: existing?.startedAtMs ?? now,
 				source: "tool",
@@ -1375,6 +1647,9 @@ export class SubagentTracker {
 		this.schedules.clear();
 		this.liveToolUsage.clear();
 		this.liveAsyncUsage.clear();
+		this.stepKeyByRunAndIndex.clear();
+		this.workflowKeyToChildId.clear();
+		this.eventsToolArgsCache.clear();
 		this.rpcCost = undefined;
 		this.btwLedger = undefined;
 		this.activeSessionId = undefined;
@@ -1458,6 +1733,10 @@ export class SubagentTracker {
 				...(item.currentToolArgs ? { currentToolArgs: item.currentToolArgs } : {}),
 				...(item.currentToolStartedAtMs !== undefined ? { currentToolStartedAtMs: item.currentToolStartedAtMs } : {}),
 				...(item.longRunningTool ? { longRunningTool: true } : {}),
+				...(item.toolCount !== undefined ? { toolCount: item.toolCount } : {}),
+				...(item.turnCount !== undefined ? { turnCount: item.turnCount } : {}),
+				...(item.lastTool ? { lastTool: item.lastTool } : {}),
+				...(item.recentOutputTail ? { recentOutputTail: item.recentOutputTail } : {}),
 				...(item.scheduleOrigin ? { scheduleOrigin: item.scheduleOrigin } : {}),
 				...(item.deadlineAtMs !== undefined ? { deadlineAtMs: item.deadlineAtMs } : {}),
 				...(item.wrapUpRequested ? { wrapUpRequested: true } : {}),
@@ -1498,6 +1777,21 @@ export class SubagentTracker {
 
 	private upsertTask(id: string, task: TrackedTask): void {
 		this.tasks.set(id, task);
+	}
+
+	private migratePlaceholderTask(fromKey: string, toKey: string): void {
+		if (!fromKey || fromKey === toKey) return;
+		const old = this.tasks.get(fromKey);
+		if (!old) return;
+		const existingTarget = this.tasks.get(toKey);
+		if (existingTarget) {
+			if (!existingTarget.label && old.label) existingTarget.label = old.label;
+			if (!existingTarget.phase && old.phase) existingTarget.phase = old.phase;
+			if (!existingTarget.task && old.task) existingTarget.task = old.task;
+		} else {
+			this.tasks.set(toKey, { ...old, id: toKey });
+		}
+		this.tasks.delete(fromKey);
 	}
 
 	private removeToolPlaceholders(toolCallId: string): boolean {
@@ -1612,6 +1906,7 @@ export class SubagentTracker {
 			return changed;
 		}
 
+		const isWorkflow = raw.mode === "workflow";
 		const isChain = raw.mode === "chain";
 		const stepTotal = isChain && steps.length > 1 ? steps.length : asFiniteNumber(raw.chainStepCount);
 		const scheduleOriginRec = asRecord(raw.scheduleOrigin);
@@ -1630,15 +1925,54 @@ export class SubagentTracker {
 			const step = asRecord(steps[i]);
 			if (!step) continue;
 
+			const stepRunId = asNonEmptyString(step.runId);
+			const wfKey = asNonEmptyString(step.workflowKey);
+			if (wfKey && stepRunId && stepRunId !== runId) {
+				this.workflowKeyToChildId.set(`${runId}:${wfKey}`, stepRunId);
+				this.migratePlaceholderTask(wfKey, stepRunId);
+				this.migratePlaceholderTask(`${runId}:${wfKey}`, stepRunId);
+			}
+
+			const spec = inheritedSpecs?.[i] ?? inheritedSpecs?.[0];
+
+			// Materialized async workflow children maintain their own `<childRunId>/status.json` with live tool activity
+			if (isWorkflow && step.async === true && stepRunId && stepRunId !== runId) {
+				this.stepKeyByRunAndIndex.set(`${runId}:${i}`, stepRunId);
+				const wfLabel = cleanSingleLine(step.label, 40);
+				const wfPhase = cleanSingleLine(step.phase, 28);
+				const curChild = this.tasks.get(stepRunId);
+				if (curChild) {
+					if (!curChild.label && wfLabel) curChild.label = wfLabel;
+					if (!curChild.phase && wfPhase) curChild.phase = wfPhase;
+				}
+				const childDir = this.asyncDirs.get(stepRunId) ?? findAsyncDirOnDisk(stepRunId);
+				if (childDir) {
+					this.registerAsyncDir(stepRunId, childDir);
+					const childSeedSpec: ToolPromptSpec = {
+						agent: asNonEmptyString(step.agent) ?? spec?.agent,
+						model: asNonEmptyString(step.model) ?? spec?.model,
+						label: wfLabel ?? spec?.label,
+						task: spec?.task,
+					};
+					if (this.ingestStatusFile(stepRunId, childDir, [childSeedSpec], nowMs)) {
+						changed = true;
+					}
+					continue;
+				}
+			}
+
 			const childKey =
-				asNonEmptyString(step.runId) ??
+				(stepRunId && stepRunId !== runId ? stepRunId : undefined) ??
 				asNonEmptyString(step.childId) ??
-				asNonEmptyString(step.workflowKey) ??
+				wfKey ??
 				(steps.length === 1 ? runId : `${runId}:step:${i}`);
+			this.stepKeyByRunAndIndex.set(`${runId}:${i}`, childKey);
+			if (childKey !== runId && steps.length === 1 && this.tasks.get(runId)?.source === "events") {
+				this.migratePlaceholderTask(runId, childKey);
+			}
 
 			const state = normalizeTaskState(step.status);
 			const existing = this.tasks.get(childKey);
-			const spec = inheritedSpecs?.[i] ?? inheritedSpecs?.[0];
 
 			// Skip queued future chain steps that haven't started yet to keep the list focused on active work
 			if (isChain && state === "queued" && i > (asFiniteNumber(raw.currentStep) ?? 0)) {
@@ -1651,15 +1985,37 @@ export class SubagentTracker {
 				asNonEmptyString(step.model) ?? asNonEmptyString(raw.model),
 				spec?.model,
 			);
-			const label = cleanSingleLine(step.label ?? step.sessionName, 40) ?? existing?.label ?? spec?.label;
+			const rawSessionName = cleanSingleLine(step.sessionName, 140);
+			const strippedSession = stripRepeatedAgentPrefix(rawSessionName, agent);
+			const explicitLabel = cleanSingleLine(step.label, 40);
+			const label = explicitLabel ?? existing?.label ?? spec?.label ?? cleanSingleLine(strippedSession, 40);
 			const phase = cleanSingleLine(step.phase, 28) ?? existing?.phase;
 			const rawDesc = cleanSingleLine(step.description, 120);
+			const sessionTaskFallback =
+				strippedSession && (!label || strippedSession.toLowerCase() !== label.toLowerCase())
+					? cleanSingleLine(strippedSession, 120)
+					: undefined;
 			const task =
 				(rawDesc && rawDesc.toLowerCase() !== agent.toLowerCase() ? rawDesc : undefined) ??
 				existing?.task ??
-				spec?.task;
+				spec?.task ??
+				sessionTaskFallback;
 			const tool = asNonEmptyString(step.currentTool);
-			const toolArgs = compactToolArgs(tool, step.currentToolArgs ?? step.currentPath);
+			const toolStartedAtMs = resolveToolStartedAtMs(tool, asFiniteNumber(step.currentToolStartedAt), existing, nowMs);
+			let toolArgs = tool ? normalizeToolArgs(tool, step.currentToolArgs, step.currentPath) : undefined;
+			const rawPreviewStr = asNonEmptyString(step.currentToolArgs);
+			const previewTruncated = !rawPreviewStr || rawPreviewStr.endsWith("\u2026") || rawPreviewStr.endsWith("...");
+			if (tool && previewTruncated && !asNonEmptyString(step.currentPath)) {
+				const cacheKey = `${runId}:${i}:${tool}:${toolStartedAtMs ?? 0}`;
+				let enriched = this.eventsToolArgsCache.get(cacheKey);
+				if (enriched === undefined) {
+					enriched = readLiveToolArgsFromEventsTail(asyncDir, tool, i) ?? "";
+					this.eventsToolArgsCache.set(cacheKey, enriched);
+				}
+				if (enriched.length > (toolArgs?.length ?? 0)) {
+					toolArgs = enriched;
+				}
+			}
 			const progressText = cleanSingleLine(step.progressText, 96) ?? existing?.progressText;
 			const startedAtMs = asFiniteNumber(step.startedAt) ?? existing?.startedAtMs ?? runStartedAt ?? nowMs;
 			const stepActivityLong = asNonEmptyString(step.activityState) === "active_long_running" || runActivityLong;
@@ -1667,6 +2023,10 @@ export class SubagentTracker {
 			const budgetAlert = extractBudgetAlert(step, raw);
 			const resolvedScheduleOrigin = scheduleOrigin ?? existing?.scheduleOrigin;
 			const resolvedDeadline = deadlineAtMs ?? existing?.deadlineAtMs;
+			const toolCount = asFiniteNumber(step.toolCount ?? raw.toolCount) ?? existing?.toolCount;
+			const turnCount = asFiniteNumber(step.turnCount ?? raw.turnCount) ?? existing?.turnCount;
+			const lastTool = extractLastRecentTool(step.recentTools) ?? existing?.lastTool;
+			const recentOutputTail = extractRecentOutputTail(step.recentOutput) ?? existing?.recentOutputTail;
 
 			if (!isActiveSubagentState(state)) {
 				const endedAtMs = asFiniteNumber(step.endedAt) ?? existing?.endedAtMs ?? nowMs;
@@ -1685,6 +2045,14 @@ export class SubagentTracker {
 						stepTotal: stepTotal && stepTotal > 1 ? stepTotal : existing?.stepTotal,
 						task,
 						progressText,
+						currentTool: undefined,
+						currentToolArgs: undefined,
+						currentToolStartedAtMs: undefined,
+						longRunningTool: undefined,
+						...(toolCount !== undefined ? { toolCount } : {}),
+						...(turnCount !== undefined ? { turnCount } : {}),
+						...(lastTool ? { lastTool } : {}),
+						...(recentOutputTail ? { recentOutputTail } : {}),
 						scheduleOrigin: resolvedScheduleOrigin,
 						state,
 						startedAtMs,
@@ -1716,13 +2084,12 @@ export class SubagentTracker {
 				progressUpdatedAtMs: asFiniteNumber(step.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,
 				currentTool: tool,
 				currentToolArgs: tool ? toolArgs : undefined,
-				currentToolStartedAtMs: resolveToolStartedAtMs(
-					tool,
-					asFiniteNumber(step.currentToolStartedAt),
-					existing,
-					nowMs,
-				),
+				currentToolStartedAtMs: toolStartedAtMs,
 				longRunningTool: tool ? stepActivityLong : false,
+				...(toolCount !== undefined ? { toolCount } : {}),
+				...(turnCount !== undefined ? { turnCount } : {}),
+				...(lastTool ? { lastTool } : {}),
+				...(recentOutputTail ? { recentOutputTail } : {}),
 				scheduleOrigin: resolvedScheduleOrigin,
 				deadlineAtMs: resolvedDeadline,
 				wrapUpRequested: wrapUpRequested || undefined,
@@ -1736,7 +2103,7 @@ export class SubagentTracker {
 		}
 
 		// Drop placeholder parent coordinator if we now have concrete step children
-		if (steps.length > 1 && this.tasks.get(runId)?.coordinator) {
+		if ((isWorkflow || steps.length > 1) && this.tasks.get(runId)?.coordinator) {
 			this.tasks.delete(runId);
 		}
 		// Close watcher once the run itself reaches a terminal state
@@ -1762,7 +2129,7 @@ export class SubagentTracker {
 			const watcher = watch(asyncDir, { persistent: false }, (_event, filename) => {
 				const name = filename ? String(filename) : undefined;
 				if (name && (name.endsWith(".lock") || name.endsWith(".tmp"))) return;
-				if (name && name !== "status.json") return;
+				if (name && name !== "status.json" && name !== "events.jsonl") return;
 				const prev = this.asyncWatchTimers.get(asyncDir);
 				if (prev) clearTimeout(prev);
 				const timer = setTimeout(() => {
@@ -1786,6 +2153,9 @@ export class SubagentTracker {
 	private unregisterAsyncDir(runId: string): void {
 		const asyncDir = this.asyncDirs.get(runId);
 		this.asyncDirs.delete(runId);
+		for (const key of this.eventsToolArgsCache.keys()) {
+			if (key.startsWith(`${runId}:`)) this.eventsToolArgsCache.delete(key);
+		}
 		if (!asyncDir) return;
 		// Keep watcher only if another active runId still points to the same asyncDir
 		for (const dir of this.asyncDirs.values()) {
@@ -2208,31 +2578,72 @@ export class SubagentTracker {
 		const seenActiveRunIds = new Set<string>();
 		let changed = false;
 
-		const walkNode = (nodeRaw: unknown, parentRunId?: string): void => {
+		const resolveCanonicalRpcId = (
+			rawId: string,
+			parentCtx?: { runId: string; kind?: string; siblingCount: number },
+		): string => {
+			if (!parentCtx) return rawId;
+			const stepMatch = /^step:(\d+)$/.exec(rawId);
+			if (stepMatch) {
+				const stepIdx = Number(stepMatch[1]);
+				return (
+					this.stepKeyByRunAndIndex.get(`${parentCtx.runId}:${stepIdx}`) ??
+					(parentCtx.kind === "subagent" && parentCtx.siblingCount === 1 && stepIdx === 0
+						? parentCtx.runId
+						: `${parentCtx.runId}:step:${stepIdx}`)
+				);
+			}
+			if (parentCtx.kind === "workflow") {
+				const mapped = this.workflowKeyToChildId.get(`${parentCtx.runId}:${rawId}`);
+				if (mapped) return mapped;
+			}
+			return rawId;
+		};
+
+		const syncDiskForRun = (candidateRunId: string): void => {
+			const knownDir = this.asyncDirs.get(candidateRunId);
+			if (knownDir) {
+				if (this.ingestStatusFile(candidateRunId, knownDir, undefined, nowMs)) {
+					changed = true;
+				}
+				return;
+			}
+			const discoveredDir = findAsyncDirOnDisk(candidateRunId);
+			if (discoveredDir) {
+				this.registerAsyncDir(candidateRunId, discoveredDir);
+				if (this.ingestStatusFile(candidateRunId, discoveredDir, undefined, nowMs)) {
+					changed = true;
+				}
+			}
+		};
+
+		const walkNode = (nodeRaw: unknown, parentCtx?: { runId: string; kind?: string; siblingCount: number }): void => {
 			const node = asRecord(nodeRaw);
 			if (!node) return;
-			const id = asNonEmptyString(node.id);
-			if (!id) return;
+			const rawId = asNonEmptyString(node.id);
+			if (!rawId) return;
 
 			const kind = asNonEmptyString(node.kind);
 			const children = Array.isArray(node.children) ? node.children : [];
-			const runId = parentRunId ?? id;
-
-			// Reload recovery: if we don't know this active run's asyncDir yet, locate status.json on disk
-			if (!this.asyncDirs.has(runId)) {
-				const discoveredDir = findAsyncDirOnDisk(runId);
-				if (discoveredDir) {
-					this.registerAsyncDir(runId, discoveredDir);
-					if (this.ingestStatusFile(runId, discoveredDir, undefined, nowMs)) {
-						changed = true;
-					}
-				}
+			const parentRunId = parentCtx?.runId;
+			if (parentRunId && !this.asyncDirs.has(parentRunId)) {
+				syncDiskForRun(parentRunId);
 			}
 
-			// Recurse into child step/nested nodes; skip container workflow shells that have children
+			const id = resolveCanonicalRpcId(rawId, parentCtx);
+			const runId = parentRunId ?? id;
+
+			// Reload recovery & disk refresh: prefer authoritative `<asyncDir>/status.json` whenever available on disk
+			if (!rawId.startsWith("step:")) {
+				syncDiskForRun(id);
+			}
+
+			// Recurse into child step/nested nodes; skip container workflow/subagent shells that have children
 			if (children.length > 0 && (kind === "workflow" || kind === "subagent")) {
 				seenActiveRunIds.add(runId);
-				for (const child of children) walkNode(child, runId);
+				for (const child of children) {
+					walkNode(child, { runId, kind, siblingCount: children.length });
+				}
 				if (this.tasks.get(id)?.coordinator) this.tasks.delete(id);
 				return;
 			}
@@ -2243,9 +2654,12 @@ export class SubagentTracker {
 
 			const state = normalizeTaskState(node.state);
 			const existing = this.tasks.get(id);
+			const fromStatusFile = existing?.source === "status_file";
 			const activity = asRecord(node.activity);
 			const tool = asNonEmptyString(activity?.currentTool);
 			const longRunningTool = asNonEmptyString(activity?.state) === "active_long_running";
+			const toolCount = asFiniteNumber(activity?.toolCount) ?? existing?.toolCount;
+			const turnCount = asFiniteNumber(activity?.turnCount) ?? existing?.turnCount;
 			const progressText = cleanSingleLine(node.progressText, 96) ?? existing?.progressText;
 			const agent = asNonEmptyString(node.agent) ?? existing?.agent ?? cleanSingleLine(node.label, 40) ?? "subagent";
 			const modelInfo = mergeTaskModel(existing, asNonEmptyString(node.model));
@@ -2260,16 +2674,22 @@ export class SubagentTracker {
 					this.upsertTask(id, {
 						...(existing ?? {}),
 						id,
-						runId,
+						runId: existing?.runId ?? runId,
 						agent,
 						...modelInfo,
 						label,
 						progressText,
+						currentTool: undefined,
+						currentToolArgs: undefined,
+						currentToolStartedAtMs: undefined,
+						longRunningTool: undefined,
+						...(toolCount !== undefined ? { toolCount } : {}),
+						...(turnCount !== undefined ? { turnCount } : {}),
 						state,
 						startedAtMs,
 						endedAtMs,
 						expiresAtMs: endedAtMs + retainMs,
-						source: existing?.source === "status_file" ? "status_file" : "rpc",
+						source: fromStatusFile ? "status_file" : "rpc",
 					});
 					changed = true;
 				} else if (existing) {
@@ -2281,29 +2701,44 @@ export class SubagentTracker {
 
 			seenActiveIds.add(id);
 			seenActiveRunIds.add(runId);
+			if (existing?.runId) seenActiveRunIds.add(existing.runId);
+
+			// `asyncSnapshot` omits `currentToolArgs`; when `<asyncDir>/status.json` owns this item, keep its rich tool state.
+			const resolvedTool = fromStatusFile ? existing.currentTool : tool;
+			const resolvedToolArgs = fromStatusFile
+				? existing.currentToolArgs
+				: tool && tool === existing?.currentTool
+					? existing.currentToolArgs
+					: undefined;
+			const resolvedToolStartedAt = fromStatusFile
+				? existing.currentToolStartedAtMs
+				: resolveToolStartedAtMs(tool, asFiniteNumber(activity?.currentToolStartedAt), existing, nowMs);
+			const resolvedLongRunning = fromStatusFile ? Boolean(existing.longRunningTool) : tool ? longRunningTool : false;
 
 			this.upsertTask(id, {
 				...(existing ?? {}),
 				id,
-				runId,
+				runId: existing?.runId ?? runId,
 				agent,
 				...modelInfo,
 				label,
 				progressText,
 				progressUpdatedAtMs: asFiniteNumber(node.progressUpdatedAt) ?? existing?.progressUpdatedAtMs,
-				currentTool: tool ?? existing?.currentTool,
-				currentToolArgs: tool ? (tool === existing?.currentTool ? existing?.currentToolArgs : undefined) : undefined,
-				currentToolStartedAtMs: tool
-					? (asFiniteNumber(activity?.currentToolStartedAt) ?? existing?.currentToolStartedAtMs)
-					: undefined,
-				longRunningTool: tool ? longRunningTool || existing?.longRunningTool || false : false,
+				currentTool: resolvedTool,
+				currentToolArgs: resolvedTool ? resolvedToolArgs : undefined,
+				currentToolStartedAtMs: resolvedTool ? resolvedToolStartedAt : undefined,
+				longRunningTool: resolvedTool ? resolvedLongRunning : false,
+				...(toolCount !== undefined ? { toolCount } : {}),
+				...(turnCount !== undefined ? { turnCount } : {}),
 				state: existing?.state === "attention" ? "attention" : state,
 				startedAtMs,
-				source: existing?.source === "status_file" ? "status_file" : "rpc",
+				source: fromStatusFile ? "status_file" : "rpc",
 			});
 			changed = true;
 
-			for (const child of children) walkNode(child, runId);
+			for (const child of children) {
+				walkNode(child, { runId, kind, siblingCount: children.length });
+			}
 		};
 
 		for (const run of runs) walkNode(run);

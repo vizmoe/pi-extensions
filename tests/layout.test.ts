@@ -1095,4 +1095,83 @@ describe("responsive multi-line statusline layout", () => {
 			false,
 		);
 	});
+
+	it("expands subagent tool arguments across spare horizontal width, deduplicates redundant task===label, and progressively compacts paths when squeezed", () => {
+		const fullBashArgs = "codesign --force --deep --sign - ~/workspace/agentd/target/release/bundle/macos/Agentd.app";
+		const deepFilePath = "/repo/packages/core/src/auth/oauth/token-refresh.ts";
+		const snap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			subagents: {
+				activeCount: 2,
+				attentionCount: 0,
+				items: [
+					{
+						id: "arg-1",
+						agent: "worker",
+						label: "Probe Godot surfaces",
+						task: "Probe Godot surfaces",
+						currentTool: "bash",
+						currentToolArgs: fullBashArgs,
+						currentToolStartedAtMs: NOW - 2_000,
+						state: "running",
+						startedAtMs: NOW - 142_000,
+						source: "status_file",
+					},
+					{
+						id: "arg-2",
+						agent: "scout",
+						label: "auth",
+						task: "Audit OAuth refresh boundaries",
+						currentTool: "read",
+						currentToolArgs: deepFilePath,
+						currentToolStartedAtMs: NOW - 45_000,
+						longRunningTool: true,
+						state: "running",
+						startedAtMs: NOW - 60_000,
+						source: "status_file",
+					},
+				],
+			},
+		};
+
+		// Wide terminal (168 cols):
+		// - Row 1 suppresses duplicate `task === label` ("Probe Godot surfaces" appears once) and renders full 90-char bash args!
+		// - Row 2 shows both distinct task AND full file path + amber `(45s)` hang duration!
+		const wideLines = renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 168);
+		const wideRow1 = stripVTControlCharacters(wideLines[3]!);
+		const wideRow2 = stripVTControlCharacters(wideLines[4]!);
+
+		assert.equal(
+			wideRow1.split("Probe Godot surfaces").length - 1,
+			1,
+			`Redundant task === label should appear once, got: ${wideRow1}`,
+		);
+		assert.ok(
+			wideRow1.includes(`bash ${fullBashArgs}`),
+			`Wide row should display full bash args in spare width, got: ${wideRow1}`,
+		);
+		assert.match(
+			wideRow2,
+			/Audit OAuth refresh boundaries · \uF0AD {2}read \/repo\/packages\/core\/src\/auth\/oauth\/token-refresh\.ts \(45s\)/,
+		);
+
+		// Medium width (96 cols): Row 2 progressively compacts deep file path to trailing segments while keeping filename + `(45s)`!
+		const midLines = renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 96);
+		const midRow2 = stripVTControlCharacters(midLines[4]!);
+		assert.ok(visibleWidth(midLines[4]!) <= 96);
+		assert.match(
+			midRow2,
+			/token-refresh\.ts \(45s\)/,
+			`Expected filename + hang duration preserved at 96 cols, got: ${midRow2}`,
+		);
+
+		// Narrow width (56 cols): gracefully degrades without overflow or bold SGR while preserving tool name & `(45s)`
+		const narrowLines = renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 56);
+		for (const line of narrowLines) {
+			assert.ok(visibleWidth(line) <= 56);
+			assert.equal(/\x1b\[1m/.test(line), false);
+			assert.equal(/\u2026/.test(stripVTControlCharacters(line)), false);
+		}
+		assert.match(stripVTControlCharacters(narrowLines[3]!), /\uF0AD {2}bash/);
+	});
 });

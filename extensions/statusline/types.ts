@@ -296,6 +296,13 @@ export interface SubagentTaskItem {
 	currentToolArgs?: string;
 	currentToolStartedAtMs?: number;
 	longRunningTool?: boolean;
+	toolCount?: number;
+	turnCount?: number;
+	lastTool?: {
+		tool: string;
+		args?: string;
+	};
+	recentOutputTail?: string;
 	scheduleOrigin?: string;
 	deadlineAtMs?: number;
 	wrapUpRequested?: boolean;

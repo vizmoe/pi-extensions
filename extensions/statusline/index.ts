@@ -847,11 +847,27 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 							];
 							if (item.model) parts.push(`model=${item.model}`);
 							parts.push(item.phase ? `${item.state} [${item.phase}]` : item.state);
-							if (item.task) parts.push(item.task);
+							const counts = [
+								item.turnCount !== undefined ? `${item.turnCount}t` : "",
+								item.toolCount !== undefined ? `${item.toolCount} tool${item.toolCount === 1 ? "" : "s"}` : "",
+							]
+								.filter(Boolean)
+								.join(" ");
+							if (counts) parts.push(counts);
+							if (
+								item.task &&
+								item.task.toLowerCase() !== item.agent.toLowerCase() &&
+								item.task.toLowerCase() !== item.label?.toLowerCase()
+							) {
+								parts.push(item.task);
+							}
 							if (item.progressText) parts.push(item.progressText);
 							if (item.currentTool) {
 								parts.push(`tool: ${item.currentTool}${item.currentToolArgs ? ` ${item.currentToolArgs}` : ""}`);
+							} else if (item.lastTool) {
+								parts.push(`last: ${item.lastTool.tool}${item.lastTool.args ? ` ${item.lastTool.args}` : ""}`);
 							}
+							if (item.recentOutputTail) parts.push(`out: ${item.recentOutputTail}`);
 							if (item.scheduleOrigin) parts.push(`sched: ${item.scheduleOrigin}`);
 							if (item.budgetAlert) parts.push(item.budgetAlert.label);
 							if (item.statusNote) parts.push(item.statusNote);

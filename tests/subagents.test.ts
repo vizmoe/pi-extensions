@@ -84,7 +84,7 @@ describe("SubagentTracker", () => {
 		assert.equal(snap2.activeCount, 1);
 		assert.equal(snap2.items[0]!.label, "review-auth");
 		assert.equal(snap2.items[0]!.currentTool, "read");
-		assert.equal(snap2.items[0]!.currentToolArgs, "auth/token.ts");
+		assert.equal(snap2.items[0]!.currentToolArgs, "/repo/src/auth/token.ts");
 		assert.equal(snap2.items[0]!.progressText, "Found race in refresh lock");
 
 		// Complete -> retained for 30s with completed state and cleared currentTool
@@ -836,6 +836,299 @@ describe("SubagentTracker", () => {
 			tracker.detach();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("deduplicates RPC step:0 & workflowKey nodes against status.json, preserves untruncated events.jsonl tool args, filters [prompt redacted], and clears finished tools", async () => {
+		const tempRoot = mkdtempSync(join(tmpdir(), "pi-sl-dedup-"));
+		const prevEnv = process.env.PI_SUBAGENTS_TEMP_ROOT;
+		process.env.PI_SUBAGENTS_TEMP_ROOT = tempRoot;
+		try {
+			const singleId = "57c6c2e4-1111-4222-8333-444455556666";
+			const singleDir = join(tempRoot, "async-subagent-runs", singleId);
+			mkdirSync(singleDir, { recursive: true });
+
+			const wfId = "wf-parent-1";
+			const wfDir = join(tempRoot, "async-subagent-runs", wfId);
+			mkdirSync(wfDir, { recursive: true });
+
+			const wfChildId = "wf-child-run-2";
+			const wfChildDir = join(tempRoot, "async-subagent-runs", wfChildId);
+			mkdirSync(wfChildDir, { recursive: true });
+
+			const now = Date.now();
+			const fullCmd = "codesign --force --deep --sign - /opt/agentd/target/release/bundle/macos/Agentd.app";
+
+			// 1. Single-step async run matching real pi-subagents v0.90.0 status.json + events.jsonl:
+			//    - no `childId` in steps[0]
+			//    - `description: "[prompt redacted]"`
+			//    - `sessionName: "worker: Probe Godot surfaces…"` (with U+2026)
+			//    - `currentToolArgs` truncated at 60 chars with U+2026 in status.json, full args in events.jsonl
+			writeFileSync(
+				join(singleDir, "events.jsonl"),
+				`${JSON.stringify({
+					type: "tool_execution_start",
+					toolCallId: "call-cs-1",
+					toolName: "bash",
+					args: { command: fullCmd },
+					subagentSource: "child",
+					subagentRunId: singleId,
+					subagentStepIndex: 0,
+					subagentAgent: "worker",
+					observedAt: now - 1_200,
+				})}\n`,
+			);
+			writeFileSync(
+				join(singleDir, "status.json"),
+				JSON.stringify({
+					runId: singleId,
+					mode: "single",
+					state: "running",
+					startedAt: now - 142_000,
+					steps: [
+						{
+							agent: "worker",
+							sessionName: "worker: Probe Godot surfaces",
+							description: "[prompt redacted]",
+							status: "running",
+							toolCount: 11,
+							turnCount: 6,
+							currentTool: "bash",
+							currentToolArgs: `${fullCmd.slice(0, 59)}\u2026`,
+							currentToolStartedAt: now - 1_200,
+							recentTools: [{ tool: "read", args: "crates/agentd-pet/src/main.rs", endMs: now - 4_000 }],
+							recentOutput: ["", "Verified bundle signature structure"],
+						},
+					],
+				}),
+			);
+
+			// 2. Workflow parent status.json + materialized child status.json
+			writeFileSync(
+				join(wfDir, "status.json"),
+				JSON.stringify({
+					runId: wfId,
+					mode: "workflow",
+					state: "running",
+					startedAt: now - 30_000,
+					steps: [
+						{
+							agent: "reviewer",
+							sessionName: "reviewer: Audit staged window type heuristic\u2026",
+							label: "task-2",
+							workflowKey: "task-2",
+							parentWorkflowRunId: wfId,
+							status: "running",
+							async: true,
+							runId: wfChildId,
+						},
+					],
+				}),
+			);
+			writeFileSync(
+				join(wfChildDir, "status.json"),
+				JSON.stringify({
+					runId: wfChildId,
+					parentWorkflowRunId: wfId,
+					workflowKey: "task-2",
+					mode: "single",
+					state: "running",
+					startedAt: now - 28_000,
+					steps: [
+						{
+							agent: "reviewer",
+							sessionName: "reviewer: Audit staged window type heuristic\u2026",
+							description: "[prompt redacted]",
+							status: "running",
+							currentTool: "read",
+							currentToolArgs: "/repo/Sources/AppBundle/model/AxUiElementWindowT\u2026",
+							currentPath: "/repo/Sources/AppBundle/model/AxUiElementWindowType.swift",
+							currentToolStartedAt: now - 900,
+						},
+					],
+				}),
+			);
+
+			let singleRpcTool: string | undefined = "bash";
+			const tracker = new SubagentTracker(
+				() => {},
+				() => 30_000,
+			);
+			const { bus, emit } = createFakeBus();
+
+			// Real pi-subagents RPC `asyncSnapshot` projects single-step runs with child `id: "step:0"`
+			// (omitting `currentToolArgs`) and workflow children with `id: "task-2"`.
+			bus.on("subagents:rpc:v1:request", (raw) => {
+				const req = raw as { requestId: string; method: string };
+				if (req.method !== "status") return;
+				emit(`subagents:rpc:v1:reply:${req.requestId}`, {
+					version: 1,
+					requestId: req.requestId,
+					method: "status",
+					success: true,
+					data: {
+						asyncSnapshot: {
+							version: 1,
+							runs: [
+								{
+									id: singleId,
+									kind: "subagent",
+									label: "worker",
+									state: "running",
+									startedAt: now - 142_000,
+									children: [
+										{
+											id: "step:0",
+											kind: "step",
+											label: "Probe Godot surfaces",
+											agent: "worker",
+											state: "running",
+											startedAt: now - 142_000,
+											activity: singleRpcTool ? { currentTool: singleRpcTool } : { toolCount: 11 },
+										},
+									],
+								},
+								{
+									id: wfId,
+									kind: "workflow",
+									label: "workflow",
+									state: "running",
+									startedAt: now - 30_000,
+									children: [
+										{
+											id: "task-2",
+											kind: "step",
+											label: "task-2",
+											agent: "reviewer",
+											state: "running",
+											startedAt: now - 28_000,
+											activity: { currentTool: "read" },
+										},
+									],
+								},
+							],
+						},
+					},
+				});
+			});
+
+			tracker.attach(bus);
+			emit("subagent:async-started", {
+				id: singleId,
+				asyncDir: singleDir,
+				agent: "worker",
+				description: "Probe Godot surfaces",
+			});
+			emit("subagent:async-started", { id: wfId, asyncDir: wfDir, mode: "workflow", agent: "workflow" });
+			emit("subagent:child-status", {
+				runId: wfId,
+				childRunId: wfChildId,
+				workflowKey: "task-2",
+				asyncDir: wfDir,
+				status: "started",
+				agent: "reviewer",
+				label: "task-2",
+			});
+			emit("subagents:rpc:v1:ready", { version: 1 });
+			await new Promise((r) => setTimeout(r, 150));
+
+			const snap = tracker.getSnapshot();
+			assert.equal(
+				snap.items.length,
+				2,
+				`Expected exactly 2 canonical rows (no duplicate step:0 or task-2), got: ${JSON.stringify(snap.items.map((i) => i.id))}`,
+			);
+
+			const workerItem = snap.items.find((i) => i.agent === "worker")!;
+			assert.equal(workerItem.label, "Probe Godot surfaces");
+			assert.equal(workerItem.task, "Probe Godot surfaces", "[prompt redacted] must never overwrite clean task");
+			assert.equal(workerItem.currentTool, "bash");
+			assert.equal(
+				workerItem.currentToolArgs,
+				fullCmd,
+				"Full untruncated command from events.jsonl must survive RPC sync",
+			);
+			assert.equal(workerItem.toolCount, 11);
+			assert.equal(workerItem.turnCount, 6);
+			assert.equal(workerItem.recentOutputTail, "Verified bundle signature structure");
+
+			const wfChildItem = snap.items.find((i) => i.agent === "reviewer")!;
+			assert.equal(wfChildItem.label, "task-2");
+			assert.equal(wfChildItem.task, "Audit staged window type heuristic...");
+			assert.equal(wfChildItem.currentTool, "read");
+			assert.equal(
+				wfChildItem.currentToolArgs,
+				"/repo/Sources/AppBundle/model/AxUiElementWindowType.swift",
+				"Untruncated currentPath must be preferred over 60-char U+2026 preview",
+			);
+
+			// 3. Tool finishes (`currentTool` deleted from status.json & cleared in RPC) -> must NOT stick on `bash`!
+			singleRpcTool = undefined;
+			writeFileSync(
+				join(singleDir, "status.json"),
+				JSON.stringify({
+					runId: singleId,
+					mode: "single",
+					state: "running",
+					startedAt: now - 142_000,
+					steps: [
+						{
+							agent: "worker",
+							sessionName: "worker: Probe Godot surfaces",
+							description: "[prompt redacted]",
+							status: "running",
+							toolCount: 11,
+							turnCount: 6,
+							recentTools: [{ tool: "bash", args: fullCmd, endMs: now }],
+						},
+					],
+				}),
+			);
+			emit("subagent:jobs-changed", { version: 1 });
+			await new Promise((r) => setTimeout(r, 320));
+
+			const afterToolEnd = tracker.getSnapshot().items.find((i) => i.agent === "worker")!;
+			assert.equal(afterToolEnd.currentTool, undefined, "Finished tool must clear cleanly while subagent thinks");
+			assert.equal(afterToolEnd.currentToolArgs, undefined);
+			assert.deepEqual(afterToolEnd.lastTool, { tool: "bash", args: fullCmd });
+
+			// 4. Slash `/run` updates extract progress[0].currentToolArgs and clear between tools
+			emit("subagent:slash:started", { requestId: "sl-args", agent: "worker", task: "Run cargo checks" });
+			emit("subagent:slash:update", {
+				requestId: "sl-args",
+				currentTool: "bash",
+				toolCount: 3,
+				progress: [
+					{
+						index: 0,
+						agent: "worker",
+						status: "running",
+						currentTool: "bash",
+						currentToolArgs: "cargo test --workspace --all-targets",
+						toolCount: 3,
+					},
+				],
+			});
+			const slashRunning = tracker.getSnapshot().items.find((i) => i.id === "slash:sl-args")!;
+			assert.equal(slashRunning.currentTool, "bash");
+			assert.equal(slashRunning.currentToolArgs, "cargo test --workspace --all-targets");
+			assert.equal(slashRunning.toolCount, 3);
+
+			emit("subagent:slash:update", {
+				requestId: "sl-args",
+				currentTool: undefined,
+				toolCount: 3,
+				progress: [{ index: 0, agent: "worker", status: "running", toolCount: 3 }],
+			});
+			const slashThinking = tracker.getSnapshot().items.find((i) => i.id === "slash:sl-args")!;
+			assert.equal(slashThinking.currentTool, undefined);
+			assert.equal(slashThinking.currentToolArgs, undefined);
+
+			tracker.detach();
+		} finally {
+			if (prevEnv === undefined) delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+			else process.env.PI_SUBAGENTS_TEMP_ROOT = prevEnv;
+			rmSync(tempRoot, { recursive: true, force: true });
 		}
 	});
 });
