@@ -867,15 +867,54 @@ function buildGitSegment(
 	};
 }
 
+const PATH_ORIENTED_TOOLS = new Set(["read", "write", "edit", "ls", "find"]);
+
+function fitToolArgsToBudget(toolName: string, rawArgs: string, maxCols: number): string | undefined {
+	if (maxCols < 4 || !rawArgs) return undefined;
+	if (visibleWidth(rawArgs) <= maxCols) return rawArgs;
+
+	if (PATH_ORIENTED_TOOLS.has(toolName.toLowerCase())) {
+		const segments = rawArgs.split("/").filter(Boolean);
+		if (segments.length >= 2) {
+			const candidates: string[] = [];
+			if (segments.length >= 4) candidates.push(`.../${segments.slice(-3).join("/")}`);
+			if (segments.length >= 3) candidates.push(`.../${segments.slice(-2).join("/")}`);
+			candidates.push(segments.slice(-2).join("/"));
+			candidates.push(segments[segments.length - 1]!);
+			for (const cand of candidates) {
+				if (visibleWidth(cand) <= maxCols) return cand;
+			}
+		}
+	}
+
+	return truncateToWidth(rawArgs, maxCols, "...");
+}
+
+function resolveDistinctSubagentTask(item: SubagentTaskItem): string | undefined {
+	if (!item.task) return undefined;
+	const normTask = item.task.trim().toLowerCase();
+	if (!normTask) return undefined;
+	const normAgent = item.agent.trim().toLowerCase();
+	if (normTask === normAgent) return undefined;
+	const normLabel = item.label?.trim().toLowerCase();
+	if (normLabel && (normTask === normLabel || normLabel.includes(normTask))) return undefined;
+	return item.task;
+}
+
 function formatCompactSubagentAction(item: SubagentTaskItem): string | undefined {
 	if (item.state === "attention" && item.statusNote) return item.statusNote;
 	if (item.progressText)
 		return item.progressText.length > 26 ? `${item.progressText.slice(0, 23)}...` : item.progressText;
 	if (item.currentTool) {
-		const raw = item.currentToolArgs ? `${item.currentTool} ${item.currentToolArgs}` : item.currentTool;
+		const argsBudget = Math.max(0, 24 - item.currentTool.length - 1);
+		const fittedArgs = item.currentToolArgs
+			? fitToolArgsToBudget(item.currentTool, item.currentToolArgs, argsBudget)
+			: undefined;
+		const raw = fittedArgs ? `${item.currentTool} ${fittedArgs}` : item.currentTool;
 		return raw.length > 24 ? `${raw.slice(0, 21)}...` : raw;
 	}
-	if (item.task) return item.task.length > 24 ? `${item.task.slice(0, 21)}...` : item.task;
+	const distinctTask = resolveDistinctSubagentTask(item);
+	if (distinctTask) return distinctTask.length > 24 ? `${distinctTask.slice(0, 21)}...` : distinctTask;
 	return undefined;
 }
 
@@ -1101,6 +1140,104 @@ function formatOverflowRollup(
 	return `${base} ${theme.fg("dim", "(")}${buckets.join(joiner)}${theme.fg("dim", ")")}`;
 }
 
+function isSubagentToolLongRunning(item: SubagentTaskItem, nowMs: number): boolean {
+	if (!item.currentTool) return false;
+	if (item.longRunningTool) return true;
+	const elapsedSec =
+		item.currentToolStartedAtMs !== undefined ? Math.floor(Math.max(0, nowMs - item.currentToolStartedAtMs) / 1000) : 0;
+	return elapsedSec >= 30;
+}
+
+function renderSubagentToolPart(theme: Theme, item: SubagentTaskItem, nowMs: number, maxCols: number): string {
+	if (!item.currentTool || maxCols <= 0) return "";
+	const isLongTool = isSubagentToolLongRunning(item, nowMs);
+	const toolTone = isLongTool ? "amber" : "mdLink";
+	const prefixStr = `${paintTone(theme, toolTone, ICONS.tool)}${iconGap(ICONS.tool)}${paintTone(theme, toolTone, item.currentTool)}`;
+	const durStr =
+		isLongTool && item.currentToolStartedAtMs !== undefined
+			? ` ${paintTone(theme, "amber", `(${formatElapsed(item.currentToolStartedAtMs, nowMs)})`)}`
+			: "";
+	const baseNoArgs = `${prefixStr}${durStr}`;
+	const baseW = visibleWidth(baseNoArgs);
+	if (maxCols <= baseW) {
+		return baseW <= maxCols ? baseNoArgs : truncateToWidth(baseNoArgs, maxCols, "...");
+	}
+	if (!item.currentToolArgs) return baseNoArgs;
+	const fittedArgs = fitToolArgsToBudget(item.currentTool, item.currentToolArgs, maxCols - baseW - 1);
+	return fittedArgs ? `${prefixStr} ${theme.fg("muted", fittedArgs)}${durStr}` : baseNoArgs;
+}
+
+function renderSubagentProgressPart(theme: Theme, progressText: string, maxCols: number): string {
+	if (maxCols <= 0) return "";
+	const raw = `${theme.fg("syntaxVariable", ICONS.progress)}${iconGap(ICONS.progress)}${theme.fg("syntaxVariable", truncatePlainAscii(progressText, 56))}`;
+	return visibleWidth(raw) <= maxCols ? raw : truncateToWidth(raw, maxCols, "...");
+}
+
+function buildSubagentActionForBudget(
+	theme: Theme,
+	item: SubagentTaskItem,
+	nowMs: number,
+	innerWidth: number,
+	sep: string,
+	sepW: number,
+	budgetCols: number,
+): string {
+	if (budgetCols <= 0) return "";
+	if ((item.state === "attention" || item.state === "failed") && item.statusNote) {
+		const note = theme.fg("error", item.statusNote);
+		return visibleWidth(note) <= budgetCols ? note : truncateToWidth(note, budgetCols, "...");
+	}
+	if (!isActiveSubagentState(item.state)) return "";
+
+	const hasProgress = Boolean(item.progressText);
+	const hasTool = Boolean(item.currentTool);
+	const isLongTool = isSubagentToolLongRunning(item, nowMs);
+
+	if (hasProgress && hasTool) {
+		if (innerWidth >= 120) {
+			const progStr = renderSubagentProgressPart(theme, item.progressText!, Math.min(budgetCols, 48));
+			const remForTool = budgetCols - visibleWidth(progStr) - sepW;
+			const bareToolW = visibleWidth(
+				renderSubagentToolPart(theme, { ...item, currentToolArgs: undefined }, nowMs, 200),
+			);
+			if (remForTool >= bareToolW) {
+				const toolStr = renderSubagentToolPart(theme, item, nowMs, remForTool);
+				return `${progStr}${sep}${toolStr}`;
+			}
+		}
+		return isLongTool
+			? renderSubagentToolPart(theme, item, nowMs, budgetCols)
+			: renderSubagentProgressPart(theme, item.progressText!, budgetCols);
+	}
+	if (hasTool) return renderSubagentToolPart(theme, item, nowMs, budgetCols);
+	if (hasProgress) return renderSubagentProgressPart(theme, item.progressText!, budgetCols);
+	if (item.state === "queued") return truncateToWidth(theme.fg("dim", "queued"), budgetCols, "...");
+	if (item.state === "paused") return truncateToWidth(paintTone(theme, "amber", "paused"), budgetCols, "...");
+	return "";
+}
+
+function minViableSubagentActionWidth(
+	theme: Theme,
+	item: SubagentTaskItem,
+	nowMs: number,
+	innerWidth: number,
+	sepW: number,
+	fullActW: number,
+): number {
+	if (fullActW <= 0) return 0;
+	if (!((item.state === "attention" || item.state === "failed") && item.statusNote) && item.currentTool) {
+		const bareToolW = visibleWidth(renderSubagentToolPart(theme, { ...item, currentToolArgs: undefined }, nowMs, 200));
+		const minArgsW = item.currentToolArgs ? 1 + Math.min(14, visibleWidth(item.currentToolArgs)) : 0;
+		const minToolW = Math.min(fullActW, bareToolW + minArgsW);
+		if (item.progressText && innerWidth >= 120) {
+			const progW = visibleWidth(renderSubagentProgressPart(theme, item.progressText, 32));
+			return Math.min(fullActW, progW + sepW + minToolW);
+		}
+		return minToolW;
+	}
+	return Math.min(fullActW, 24);
+}
+
 function renderSubagentTaskRow(
 	theme: Theme,
 	item: SubagentTaskItem,
@@ -1223,78 +1360,45 @@ function renderSubagentTaskRow(
 	const headSep = (endsWithWideIcon(rawHeadStr) ? " " : "") + sep;
 	const headSepW = visibleWidth(headSep);
 
-	// 3. Live action / progress / alert text
-	let actionStr = "";
-	if ((item.state === "attention" || item.state === "failed") && item.statusNote) {
-		actionStr = theme.fg("error", item.statusNote);
-	} else if (active) {
-		const parts: string[] = [];
-		let isLongTool = false;
-		if (item.progressText) {
-			parts.push(
-				`${theme.fg("syntaxVariable", ICONS.progress)}${iconGap(ICONS.progress)}${theme.fg("syntaxVariable", truncatePlainAscii(item.progressText, 56))}`,
-			);
-		}
-		if (item.currentTool) {
-			const toolElapsedSec =
-				item.currentToolStartedAtMs !== undefined
-					? Math.floor(Math.max(0, nowMs - item.currentToolStartedAtMs) / 1000)
-					: 0;
-			isLongTool = Boolean(item.longRunningTool) || toolElapsedSec >= 30;
-			const toolTone = isLongTool ? "amber" : "mdLink";
-			const argsPart = item.currentToolArgs ? ` ${theme.fg("muted", item.currentToolArgs)}` : "";
-			const durPart =
-				isLongTool && item.currentToolStartedAtMs !== undefined
-					? ` ${paintTone(theme, "amber", `(${formatElapsed(item.currentToolStartedAtMs, nowMs)})`)}`
-					: "";
-			parts.push(
-				`${paintTone(theme, toolTone, ICONS.tool)}${iconGap(ICONS.tool)}${paintTone(theme, toolTone, item.currentTool)}${argsPart}${durPart}`,
-			);
-		}
-		if (parts.length === 2) {
-			// Show both progress + active tool when wide enough; otherwise prefer hung tool or human progress
-			const combined = `${parts[0]!}${sep}${parts[1]!}`;
-			actionStr = innerWidth >= 120 ? combined : isLongTool ? parts[1]! : parts[0]!;
-		} else if (parts.length === 1) {
-			actionStr = parts[0]!;
-		} else if (item.state === "queued") {
-			actionStr = theme.fg("dim", "queued");
-		} else if (item.state === "paused") {
-			actionStr = paintTone(theme, "amber", "paused");
-		}
-	}
-
-	// 4. Allocate remaining horizontal budget between task description and live action
+	// 3. Allocate remaining horizontal budget between distinct task description and live tool/progress action
 	const leftMaxW = Math.max(0, innerWidth - rightW - MIN_ZONE_GAP);
+	const availW = leftMaxW - headW - headSepW;
 	let leftStr = headStr;
 
-	if (leftMaxW > headW) {
-		const actionW = actionStr ? visibleWidth(actionStr) : 0;
-		const hasTask = Boolean(item.task);
+	if (availW >= 6) {
+		const distinctTask = resolveDistinctSubagentTask(item);
 		const taskTone = active ? "text" : "muted";
+		const fullActStr = buildSubagentActionForBudget(theme, item, nowMs, innerWidth, sep, sepW, 400);
+		const fullActW = visibleWidth(fullActStr);
+		const hasAction = fullActW > 0;
 
-		if (hasTask && actionStr) {
-			const roomForTask = leftMaxW - headW - headSepW - actionW - sepW;
-			if (roomForTask >= 14) {
-				const taskFit = truncateToWidth(theme.fg(taskTone, item.task!), roomForTask, "...");
-				leftStr = `${headStr}${headSep}${taskFit}${sep}${actionStr}`;
-			} else if (leftMaxW - headW - headSepW >= 10) {
+		if (distinctTask && hasAction) {
+			const taskFullW = visibleWidth(distinctTask);
+			const minActW = minViableSubagentActionWidth(theme, item, nowMs, innerWidth, sepW, fullActW);
+			if (taskFullW + sepW + fullActW <= availW) {
+				leftStr = `${headStr}${headSep}${theme.fg(taskTone, distinctTask)}${sep}${fullActStr}`;
+			} else if (14 + sepW + minActW <= availW) {
+				const usable = availW - sepW;
+				const keepFullTask = taskFullW <= Math.max(48, Math.floor(usable * 0.62)) && usable - taskFullW >= minActW;
+				let taskBudget = keepFullTask
+					? taskFullW
+					: Math.min(taskFullW, Math.max(14, Math.min(usable - minActW, Math.floor(usable * 0.42))));
+				const actBudget = Math.max(minActW, usable - taskBudget);
+				const actFit = buildSubagentActionForBudget(theme, item, nowMs, innerWidth, sep, sepW, actBudget);
+				taskBudget = Math.min(taskFullW, Math.max(14, usable - visibleWidth(actFit)));
+				const taskFit = truncateToWidth(theme.fg(taskTone, distinctTask), taskBudget, "...");
+				leftStr = `${headStr}${headSep}${taskFit}${sep}${actFit}`;
+			} else if (availW >= 8) {
 				// Prioritize live progress/tool action when squeezed
-				const actFit = truncateToWidth(actionStr, leftMaxW - headW - headSepW, "...");
-				leftStr = `${headStr}${headSep}${actFit}`;
+				const actFit = buildSubagentActionForBudget(theme, item, nowMs, innerWidth, sep, sepW, availW);
+				if (actFit) leftStr = `${headStr}${headSep}${actFit}`;
 			}
-		} else if (hasTask) {
-			const roomForTask = leftMaxW - headW - headSepW;
-			if (roomForTask >= 8) {
-				const taskFit = truncateToWidth(theme.fg(taskTone, item.task!), roomForTask, "...");
-				leftStr = `${headStr}${headSep}${taskFit}`;
-			}
-		} else if (actionStr) {
-			const roomForAct = leftMaxW - headW - headSepW;
-			if (roomForAct >= 8) {
-				const actFit = truncateToWidth(actionStr, roomForAct, "...");
-				leftStr = `${headStr}${headSep}${actFit}`;
-			}
+		} else if (distinctTask && availW >= 8) {
+			const taskFit = truncateToWidth(theme.fg(taskTone, distinctTask), availW, "...");
+			leftStr = `${headStr}${headSep}${taskFit}`;
+		} else if (hasAction) {
+			const actFit = buildSubagentActionForBudget(theme, item, nowMs, innerWidth, sep, sepW, availW);
+			if (actFit) leftStr = `${headStr}${headSep}${actFit}`;
 		}
 	}
 

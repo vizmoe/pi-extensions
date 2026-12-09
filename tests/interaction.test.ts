@@ -517,6 +517,59 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			});
 			const settledRow1 = stripVTControlCharacters(footer.render(160)[1] ?? "");
 			assert.match(settledRow1, /\uF51E {2}80k {2}\$0\.600$/);
+
+			// Clicking a subagent_row in fullscreen mode discloses live detail (active tool + args, tool/turn counts, output tail)
+			const asyncDir = mkdtempSync(join(tmpdir(), "pi-sl-int-sub-"));
+			try {
+				writeFileSync(
+					join(asyncDir, "status.json"),
+					JSON.stringify({
+						runId: "run-detail-1",
+						mode: "single",
+						state: "running",
+						startedAt: Date.now() - 25_000,
+						steps: [
+							{
+								agent: "worker",
+								sessionName: "worker: Probe Godot surfaces",
+								description: "[prompt redacted]",
+								status: "running",
+								toolCount: 11,
+								turnCount: 5,
+								currentTool: "bash",
+								currentToolArgs: "codesign --force --deep --sign - /opt/Agentd.app",
+								recentOutput: ["Signed Mach-O binary cleanly"],
+							},
+						],
+					}),
+				);
+				fs.events.emit("subagent:async-started", {
+					id: "run-detail-1",
+					asyncDir,
+					agent: "worker",
+					description: "Probe Godot surfaces",
+				});
+				const withSubLines = footer.render(160);
+				const workerRowIdx = withSubLines.findIndex((l) =>
+					stripVTControlCharacters(l).includes("worker (Probe Godot surfaces)"),
+				);
+				assert.ok(workerRowIdx >= 3, "Expected dedicated subagent row for worker");
+				const subPlain = stripVTControlCharacters(withSubLines[workerRowIdx]!);
+				assert.match(
+					subPlain,
+					/worker \(Probe Godot surfaces\) · \uF0AD {2}bash codesign --force --deep --sign - \/opt\/Agentd\.app/,
+				);
+
+				const subCol = subPlain.indexOf("worker");
+				assert.ok(subCol > 0);
+				footer.handleMouse?.(mouseEv("click", subCol, workerRowIdx, { button: "left" }));
+				const detailNote = fs.notifications.at(-1)?.msg ?? "";
+				assert.match(detailNote, /tool: bash codesign --force --deep --sign - \/opt\/Agentd\.app/);
+				assert.match(detailNote, /11 tools/);
+				assert.match(detailNote, /Signed Mach-O binary cleanly/);
+			} finally {
+				rmSync(asyncDir, { recursive: true, force: true });
+			}
 		} finally {
 			fs.cleanup();
 		}
