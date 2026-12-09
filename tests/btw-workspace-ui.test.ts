@@ -407,6 +407,214 @@ describe("BtwWorkspacePane centered modal sheet rendering & Esc-only shortcuts",
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("cycles history on Left/Right only when composer is empty, renders progressive [< idx/total >] pager, and resets scroll on thread switch", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-cycle-ui-"));
+		try {
+			const store = new BtwThreadStore({ rootDir: dir });
+			const t1 = store.createThread({
+				id: "btw-t1",
+				title: "First side question",
+				cwd: "/repo",
+				nowMs: 1_000,
+				anchor: {
+					parentSessionId: "sess-cycle",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-1",
+					forkedAtMs: 1_000,
+					parentMessageCount: 2,
+				},
+			});
+			const t2 = store.createThread({
+				id: "btw-t2",
+				title: "Second side question",
+				cwd: "/repo",
+				nowMs: 2_000,
+				anchor: {
+					parentSessionId: "sess-cycle",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-1",
+					forkedAtMs: 2_000,
+					parentMessageCount: 2,
+				},
+			});
+			for (let i = 0; i < 18; i++) {
+				store.appendExchange(t1.id, {
+					id: `t1-a${i}`,
+					timestamp: 1_100 + i,
+					role: "assistant",
+					text: `T1 line ${i + 1}`,
+				});
+				store.appendExchange(t2.id, {
+					id: `t2-a${i}`,
+					timestamp: 2_100 + i,
+					role: "assistant",
+					text: `T2 line ${i + 1}`,
+				});
+			}
+
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 120, rows: 24, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const cycled: number[] = [];
+			const pane = new BtwWorkspacePane({
+				tui: fakeTui,
+				theme: DARK_THEME,
+				config: DEFAULT_BTW_CONFIG,
+				overlayOptions: {},
+				initialState: {
+					thread: t1,
+					drift: {
+						state: "aligned",
+						driftTurns: 0,
+						currentLeafId: "leaf-1",
+						compactedAfterAnchor: false,
+						parentTouchedFiles: [],
+					},
+					parentCache: { state: "warm", remainingMs: 240_000, label: "main 4m" },
+					streaming: false,
+					streamingText: "",
+					streamingTools: [],
+					layoutMode: "center",
+					modelProvider: "anthropic",
+					modelId: "claude-sonnet-4-6",
+					availableProviderCount: 1,
+					sameModelCache: true,
+					sessionThreadIndex: 1,
+					sessionThreadCount: 1,
+				},
+				callbacks: {
+					onSubmit: () => {},
+					onAbort: () => {},
+					onClose: () => {},
+					onLayoutCycle: () => {},
+					onPromote: () => {},
+					onDebatePrompt: () => {},
+					onSyncDrift: () => {},
+					onInject: () => {},
+					onCopy: () => {},
+					onNewThread: () => {},
+					onSelectThread: () => {},
+					onCycleThread: (delta: -1 | 1) => cycled.push(delta),
+					onRenameThread: () => {},
+					onDeleteThread: () => {},
+					searchThreads: (q, all) => store.searchThreads(q, { parentSessionId: "sess-cycle", includeAllSessions: all }),
+				},
+			});
+
+			pane.focused = true;
+			// Single thread: progressive disclosure hides `[< 1/1 >]`
+			const singleHeader = stripVTControlCharacters(pane.render(96)[1] ?? "");
+			assert.equal(singleHeader.includes("[<"), false, "Must hide pager pill when sessionThreadCount <= 1");
+
+			// Multi-thread: renders `[< 2/3 >]` cleanly across widths and exposes `<`, `2/3`, `>` click regions
+			pane.setState({
+				...pane.getState(),
+				sessionThreadIndex: 2,
+				sessionThreadCount: 3,
+			});
+			for (const w of [56, 84, 116]) {
+				const lines = pane.render(w);
+				for (const line of lines) {
+					const clean = line.replaceAll(CURSOR_MARKER, "");
+					assert.ok(visibleWidth(clean) <= w, `Overflow at width=${w}`);
+					assert.equal(/\x1b\[1m/.test(line), false);
+					assert.equal(line.includes("\u2026"), false);
+				}
+			}
+			const multiLines = pane.render(96);
+			const headerRowPlain = stripVTControlCharacters(multiLines[1] ?? "");
+			assert.ok(headerRowPlain.includes("[< 2/3 >]"), `Expected [< 2/3 >] in header: ${headerRowPlain}`);
+			const pagerCol = headerRowPlain.indexOf("[< 2/3 >]");
+			assert.ok(pagerCol > 0);
+
+			// Empty composer: Left/Right (CSI, SS3, Kitty CSI-u) fire onCycleThread; release & modified arrows do not
+			pane.handleInput("\x1b[D");
+			pane.handleInput("\x1bOD");
+			pane.handleInput("\x1b[57417u");
+			pane.handleInput("\x1b[C");
+			pane.handleInput("\x1bOC");
+			pane.handleInput("\x1b[57418u");
+			pane.handleInput("\x1b[57417;1:3u"); // Kitty key release -> ignored
+			pane.handleInput("\x1bb"); // Alt+Left -> ignored
+			pane.handleInput("\x1b[1;5C"); // Ctrl+Right -> ignored
+			assert.deepEqual(cycled, [-1, -1, -1, 1, 1, 1]);
+
+			// Non-empty composer: Left/Right move cursor within draft without firing onCycleThread (even at boundaries!)
+			cycled.length = 0;
+			pane.handleInput("hi");
+			for (let i = 0; i < 5; i++) pane.handleInput("\x1b[D");
+			for (let i = 0; i < 5; i++) pane.handleInput("\x1b[C");
+			assert.deepEqual(cycled, [], "Left/Right must never switch threads while composer has draft text");
+
+			// Clicking `[<`, `2/3`, and `>]` on Header Row 1 works even when draft text is present
+			pane.handleMouse({
+				type: "click",
+				button: "left",
+				x: pagerCol + 1,
+				y: 1,
+				screenX: pagerCol + 1,
+				screenY: 1,
+				width: 96,
+				height: 20,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			pane.handleMouse({
+				type: "click",
+				button: "left",
+				x: pagerCol + 7,
+				y: 1,
+				screenX: pagerCol + 7,
+				screenY: 1,
+				width: 96,
+				height: 20,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.deepEqual(cycled, [-1, 1]);
+
+			pane.handleMouse({
+				type: "click",
+				button: "left",
+				x: pagerCol + 4,
+				y: 1,
+				screenX: pagerCol + 4,
+				screenY: 1,
+				width: 96,
+				height: 20,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.equal(pane.getPanelMode(), "threads", "Clicking idx/total counter opens Threads drawer");
+			pane.closeSubMode();
+
+			// Scroll up in t1, then switch state to t2 -> viewport resets to followEnd (no [v Jump to latest])
+			pane.render(96);
+			pane.scrollTranscriptBy(-8);
+			const scrolledT1 = pane
+				.render(96)
+				.map((l) => stripVTControlCharacters(l))
+				.join("\n");
+			assert.ok(scrolledT1.includes("[v Jump to latest]"));
+
+			pane.setState({ ...pane.getState(), thread: t2 });
+			const freshT2 = pane
+				.render(96)
+				.map((l) => stripVTControlCharacters(l))
+				.join("\n");
+			assert.equal(freshT2.includes("[v Jump to latest]"), false, "Switching threads must reset scroll to latest");
+			assert.ok(freshT2.includes("T2 line 18"));
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("btwExtension centered modal Esc-close, slash-command workflow, and statusline re-entry", () => {
@@ -655,5 +863,284 @@ describe("btwExtension centered modal Esc-close, slash-command workflow, and sta
 
 		await commands.get("btw:delete")!.handler("investigate-bug", fakeCtx);
 		for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, fakeCtx);
+	});
+
+	it("cycles chronological session BTW history via Left/Right arrows and preserves per-thread unsent drafts", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-ext-cycle-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		try {
+			const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
+			const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+			const busMap = new Map<string, Set<(data: unknown) => void>>();
+			const events = {
+				on(ch: string, fn: (data: unknown) => void) {
+					let s = busMap.get(ch);
+					if (!s) {
+						s = new Set();
+						busMap.set(ch, s);
+					}
+					s.add(fn);
+					return () => s?.delete(fn);
+				},
+				emit(ch: string, data: unknown) {
+					for (const fn of [...(busMap.get(ch) ?? [])]) fn(data);
+				},
+			};
+
+			const fakePi = {
+				events,
+				on(ev: string, fn: (...args: unknown[]) => unknown) {
+					const arr = hooks.get(ev) ?? [];
+					arr.push(fn);
+					hooks.set(ev, arr);
+					return () => {};
+				},
+				registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+					commands.set(name, def);
+				},
+				getThinkingLevel: () => "high",
+				setThinkingLevel: () => {},
+				sendMessage: () => {},
+			};
+
+			statuslineExtension(fakePi as never);
+			btwExtension(fakePi as never);
+
+			let overlayOpen = false;
+			let mountedPane: BtwWorkspacePane | undefined;
+			let mountedFooter: { render(w: number): string[]; dispose?(): void } | undefined;
+			let currentSessionId = "other-session";
+
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 120, rows: 26, write() {} },
+				addInputListener: () => () => {},
+				requestRender() {},
+			} as unknown as TUI;
+
+			let releaseDebateStream: (() => void) | undefined;
+			const debateGate = new Promise<void>((resolve) => {
+				releaseDebateStream = resolve;
+			});
+			const demoModelA = {
+				provider: "anthropic",
+				id: "claude-sonnet-4-6",
+				api: "anthropic-messages",
+				reasoning: true,
+				contextWindow: 272_000,
+			};
+			const demoModelB = {
+				provider: "openai",
+				id: "gpt-5",
+				api: "openai-responses",
+				reasoning: true,
+				contextWindow: 272_000,
+			};
+
+			const fakeCtx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: dir,
+				isProjectTrusted: () => false,
+				isIdle: () => true,
+				thinkingLevel: "high",
+				getContextUsage: () => ({ tokens: 0, contextWindow: 272_000, percent: 0 }),
+				model: demoModelA,
+				modelRegistry: {
+					getAvailable: () => [demoModelA, demoModelB],
+					find: (p: string, id: string) => [demoModelA, demoModelB].find((m) => m.provider === p && m.id === id),
+					streamSimple(model: { provider: string; id: string; api: string }) {
+						return (async function* () {
+							yield { type: "text_delta", contentIndex: 0, delta: `Streaming from ${model.id}...` };
+							await debateGate;
+							yield { type: "text_delta", contentIndex: 0, delta: " settled." };
+							const finalMsg = {
+								role: "assistant",
+								content: [{ type: "text", text: `Streaming from ${model.id}... settled.` }],
+								api: model.api,
+								provider: model.provider,
+								model: model.id,
+								stopReason: "stop",
+								timestamp: Date.now(),
+								usage: {
+									input: 100,
+									output: 40,
+									cacheRead: 0,
+									cacheWrite: 0,
+									totalTokens: 140,
+									cost: { input: 0.001, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.002 },
+								},
+							};
+							yield { type: "done", reason: "stop", message: finalMsg };
+							return finalMsg;
+						})();
+					},
+				},
+				sessionManager: {
+					getSessionId: () => currentSessionId,
+					getSessionFile: () => null,
+					getSessionName: () => undefined,
+					getCwd: () => dir,
+					getLeafId: () => "leaf-1",
+					getBranch: () => [{ id: "leaf-1" }],
+					getEntries: () => [],
+					getEntry: () => undefined,
+				},
+				ui: {
+					notify: () => {},
+					onTerminalInput: () => () => {},
+					getEditorText: () => "",
+					setEditorText: () => {},
+					setFooter: (factory: ((tui: TUI, theme: Theme, fd: unknown) => typeof mountedFooter) | undefined) => {
+						mountedFooter = factory?.(fakeTui, DARK_THEME, {
+							getGitBranch: () => "main",
+							getExtensionStatuses: () => new Map(),
+							getAvailableProviderCount: () => 1,
+							onBranchChange: () => () => {},
+						});
+					},
+					custom: (
+						factory: (tui: TUI, theme: Theme, kb: unknown, done: () => void) => BtwWorkspacePane,
+						opts?: { overlayOptions?: OverlayOptions; onHandle?: (h: OverlayHandle) => void },
+					) => {
+						overlayOpen = true;
+						const done = () => {
+							overlayOpen = false;
+						};
+						mountedPane = factory(fakeTui, DARK_THEME, {}, done);
+						const handle: OverlayHandle = {
+							hide: done,
+							setHidden: (h) => {
+								overlayOpen = !h;
+							},
+							isHidden: () => !overlayOpen,
+							focus: () => {},
+							unfocus: () => {},
+							isFocused: () => overlayOpen,
+							getBounds: () => ({ row: 2, col: 10, width: 100, height: 18 }),
+						};
+						opts?.onHandle?.(handle);
+						return new Promise<void>(() => {});
+					},
+				},
+			};
+
+			// Seed one saved thread in another session so we verify session scoping
+			for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+			await commands.get("btw")!.handler("", fakeCtx);
+			await commands.get("btw:name")!.handler("other-session-thread", fakeCtx);
+			mountedPane?.handleInput("\x1b");
+
+			// Switch to target session and create 3 chronological threads
+			currentSessionId = "sess-arrow-1";
+			for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+
+			await commands.get("btw")!.handler("", fakeCtx);
+			await commands.get("btw:name")!.handler("alpha-thread", fakeCtx);
+
+			await commands.get("btw:new")!.handler("", fakeCtx);
+			await commands.get("btw:name")!.handler("beta-thread", fakeCtx);
+
+			await commands.get("btw:new")!.handler("", fakeCtx);
+			await commands.get("btw:name")!.handler("gamma-thread", fakeCtx);
+
+			assert.ok(mountedPane);
+			mountedPane.focused = true;
+			assert.equal(mountedPane.getState().thread.title, "gamma-thread");
+			assert.ok(stripVTControlCharacters(mountedPane.render(100)[1] ?? "").includes("[< 3/3 >]"));
+
+			// Left cycles backward chronologically: gamma (3/3) -> beta (2/3) -> alpha (1/3) -> wraps to gamma (3/3)
+			mountedPane.handleInput("\x1b[D");
+			assert.equal(mountedPane.getState().thread.title, "beta-thread");
+			assert.ok(stripVTControlCharacters(mountedPane.render(100)[1] ?? "").includes("[< 2/3 >]"));
+
+			mountedPane.handleInput("\x1bOD");
+			assert.equal(mountedPane.getState().thread.title, "alpha-thread");
+			assert.ok(stripVTControlCharacters(mountedPane.render(100)[1] ?? "").includes("[< 1/3 >]"));
+
+			mountedPane.handleInput("\x1b[D");
+			assert.equal(mountedPane.getState().thread.title, "gamma-thread");
+
+			// Right wraps forward: gamma (3/3) -> alpha (1/3)
+			mountedPane.handleInput("\x1b[C");
+			assert.equal(mountedPane.getState().thread.title, "alpha-thread");
+
+			// Type a draft in alpha-thread: Left/Right moves cursor inside draft without switching threads
+			mountedPane.handleInput("alpha draft");
+			for (let i = 0; i < 20; i++) mountedPane.handleInput("\x1b[D");
+			assert.equal(mountedPane.getState().thread.title, "alpha-thread");
+			assert.equal(mountedPane.getDraft(), "alpha draft");
+
+			// Click `>]` pager button to switch to beta-thread while alpha-thread keeps its draft!
+			const alphaHeader = stripVTControlCharacters(mountedPane.render(100)[1] ?? "");
+			const pagerX = alphaHeader.indexOf("[< 1/3 >]");
+			assert.ok(pagerX > 0);
+			mountedPane.handleMouse({
+				type: "click",
+				button: "left",
+				x: pagerX + 7,
+				y: 1,
+				screenX: pagerX + 7,
+				screenY: 1,
+				width: 100,
+				height: 18,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.equal(mountedPane.getState().thread.title, "beta-thread");
+			assert.equal(mountedPane.getDraft(), "", "beta-thread must start with its own empty draft");
+
+			// Close modal while beta-thread has empty draft -> statusline still surfaces `btw draft` for alpha-thread!
+			mountedPane.handleInput("\x1b");
+			assert.equal(overlayOpen, false);
+			const footerText = (mountedFooter?.render(120) ?? []).map((l) => stripVTControlCharacters(l)).join("\n");
+			assert.match(footerText, /btw draft/, "Statusline must reflect unsent draft saved on inactive alpha-thread");
+
+			// Reopen via /btw, press Left from beta-thread -> returns to alpha-thread with `"alpha draft"` restored!
+			await commands.get("btw")!.handler("", fakeCtx);
+			assert.equal(mountedPane.getState().thread.title, "beta-thread");
+			mountedPane.handleInput("\x1b[D");
+			assert.equal(mountedPane.getState().thread.title, "alpha-thread");
+			assert.equal(mountedPane.getDraft(), "alpha draft");
+
+			// Clear alpha-thread draft, cycle Right -> Right to gamma-thread, launch an in-flight stream, and cycle Left mid-stream!
+			mountedPane.handleInput("\x15");
+			mountedPane.handleInput("\x1b[C");
+			mountedPane.handleInput("\x1b[C");
+			assert.equal(mountedPane.getState().thread.title, "gamma-thread");
+
+			const debateDone = commands
+				.get("btw:debate")!
+				.handler("--via=direct --rounds=1 Evaluate thread isolation", fakeCtx);
+			await new Promise((r) => setTimeout(r, 15));
+			assert.equal(mountedPane.getState().streaming, true, "gamma-thread must report active streaming");
+
+			// Cycle Left to beta-thread while gamma-thread is still streaming: beta-thread must NOT show gamma's stream!
+			mountedPane.handleInput("\x1b[D");
+			assert.equal(mountedPane.getState().thread.title, "beta-thread");
+			assert.equal(mountedPane.getState().streaming, false, "beta-thread must not bleed gamma-thread streaming state");
+
+			// Release background stream on gamma-thread -> settles onto gamma-thread cleanly, then cycle Right back to inspect it
+			releaseDebateStream?.();
+			await debateDone;
+			await new Promise((r) => setTimeout(r, 25));
+			mountedPane.handleInput("\x1b[C");
+			assert.equal(mountedPane.getState().thread.title, "gamma-thread");
+			assert.equal(mountedPane.getState().streaming, false);
+			assert.ok(
+				mountedPane
+					.getState()
+					.thread.exchanges.some((e) => e.text.includes("Streaming from claude-sonnet-4-6... settled.")),
+				"Background stream must settle onto gamma-thread while viewing beta-thread",
+			);
+
+			for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, fakeCtx);
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

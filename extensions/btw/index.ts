@@ -24,7 +24,7 @@ import { FileOverlapTracker } from "./capability-gate.ts";
 import { loadBtwConfig } from "./config.ts";
 import { buildDebateContextBrief, captureParentPrefixSnapshot, sameModelIdentity } from "./prefix-fork.ts";
 import { BtwChildSessionRuntime, ParentCacheWarmthTracker } from "./session-runtime.ts";
-import { BtwThreadStore, computeAnchorDrift, extractIncrementalParentUpdates } from "./store.ts";
+import { BtwThreadStore, computeAnchorDrift, extractIncrementalParentUpdates, summarizeThread } from "./store.ts";
 import {
 	buildMultiModelDebateScript,
 	type DirectDebateModel,
@@ -43,6 +43,7 @@ import {
 	type BtwLayoutMode,
 	type BtwParentPrefixSnapshot,
 	type BtwThreadRecord,
+	type BtwThreadSummary,
 	type BtwToolActivity,
 	cloneBtwUsage,
 	truncateAscii,
@@ -109,18 +110,41 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	let parentPrefixSnapshot: BtwParentPrefixSnapshot | undefined;
 	let activeThread: BtwThreadRecord | undefined;
-	let activeRuntime: BtwChildSessionRuntime | undefined;
-	let activeDebateAbort: AbortController | undefined;
+	const runtimesByThreadId = new Map<string, BtwChildSessionRuntime>();
+	const draftsByThreadId = new Map<string, string>();
+	let activeDebate:
+		| {
+				threadId: string;
+				controller: AbortController;
+				streamingText: string;
+		  }
+		| undefined;
 	let activePane: BtwWorkspacePane | undefined;
 	let activeTui: TUI | undefined;
 	let closeOverlayDone: (() => void) | undefined;
-	let savedDraft = "";
 	let layoutMode: BtwLayoutMode = config.defaultLayout;
 	let statusMessage: string | undefined;
 	let statusTimer: ReturnType<typeof setTimeout> | undefined;
-	let isDebating = false;
-	let debateStreamingText = "";
 	const unreadThreadIds = new Set<string>();
+
+	const getThreadDraft = (threadId: string | undefined): string => {
+		return threadId ? (draftsByThreadId.get(threadId) ?? "") : "";
+	};
+
+	const setThreadDraft = (threadId: string | undefined, draft: string): void => {
+		if (!threadId) return;
+		if (draft.length > 0) {
+			draftsByThreadId.set(threadId, draft);
+		} else {
+			draftsByThreadId.delete(threadId);
+		}
+	};
+
+	const captureActivePaneDraft = (): void => {
+		if (activePane && activeThread) {
+			setThreadDraft(activeThread.id, activePane.getDraft());
+		}
+	};
 
 	const isPaneVisible = (): boolean => {
 		const handle = activePane?.getHandle();
@@ -131,21 +155,25 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const visible = isPaneVisible();
 		const summaries = store.listThreads({ parentSessionId: sessionId, includeEphemeral: true });
 		const threads: BtwLedgerThreadEntry[] = [];
+		let anyMinimizedDraft = false;
 		for (const summary of summaries) {
 			const rec = store.getThread(summary.id);
 			if (!rec) continue;
-			const isActiveStreaming =
-				(activeRuntime?.thread.id === rec.id && activeRuntime.isStreaming()) ||
-				(isDebating && activeThread?.id === rec.id);
-			const isUnread = !visible && unreadThreadIds.has(rec.id);
-			const hasDraft = !visible && activeThread?.id === rec.id && savedDraft.trim().length > 0;
+			const threadRuntime = runtimesByThreadId.get(rec.id);
+			const isThreadDebating = activeDebate?.threadId === rec.id;
+			const isActiveStreaming = Boolean(threadRuntime?.isStreaming()) || isThreadDebating;
+			const isUnread = (!visible || activeThread?.id !== rec.id) && unreadThreadIds.has(rec.id);
+			const draftText =
+				visible && activeThread?.id === rec.id && activePane ? activePane.getDraft() : getThreadDraft(rec.id);
+			const hasDraft = !visible && draftText.trim().length > 0;
+			if (hasDraft) anyMinimizedDraft = true;
 			threads.push({
 				threadId: rec.id,
 				...(rec.title ? { title: rec.title } : {}),
 				anchorLeafId: rec.anchor.anchorLeafId,
 				mode: rec.mode,
 				streaming: isActiveStreaming,
-				...(isActiveStreaming ? { streamingLabel: isDebating ? "debate" : "streaming" } : {}),
+				...(isActiveStreaming ? { streamingLabel: isThreadDebating ? "debate" : "streaming" } : {}),
 				...(isUnread ? { unread: true } : {}),
 				...(hasDraft ? { hasDraft: true } : {}),
 				...(rec.promotedRunId ? { promotedRunId: rec.promotedRunId } : {}),
@@ -156,7 +184,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		return {
 			version: 1,
 			sessionId,
-			...(!visible && (savedDraft.trim().length > 0 || unreadThreadIds.size > 0) ? { minimized: true } : {}),
+			...(!visible && (anyMinimizedDraft || unreadThreadIds.size > 0) ? { minimized: true } : {}),
 			threads,
 		};
 	};
@@ -200,15 +228,29 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		return thread.thinkingOverride ?? ctx.thinkingLevel ?? pi.getThinkingLevel();
 	};
 
+	const resolveSessionThreadOrdering = (ctx: ExtensionContext, currentThread?: BtwThreadRecord): BtwThreadSummary[] => {
+		const ordered = store.listSessionThreadsChronological(ctx.sessionManager.getSessionId());
+		if (currentThread && !ordered.some((s) => s.id === currentThread.id)) {
+			ordered.push(summarizeThread(currentThread));
+		}
+		return ordered;
+	};
+
 	const buildViewState = (ctx: ExtensionContext, thread: BtwThreadRecord): BtwWorkspaceViewState => {
 		const touchedSinceFork = overlapTracker.getTouchedFilesSince(thread.anchor.forkedAtMs);
 		const drift = computeAnchorDrift(thread, ctx.sessionManager, touchedSinceFork);
 		const model = resolveThreadModel(ctx, thread);
 		const sameModelCache = !thread.modelOverride || sameModelIdentity(thread.anchor.parentModel, model);
-		const preview = activeRuntime?.thread.id === thread.id ? activeRuntime.getStreamingPreview() : undefined;
-		const streaming = isDebating || Boolean(activeRuntime?.isStreaming());
-		const streamingText = isDebating ? debateStreamingText : (preview?.text ?? "");
-		const streamingTools: readonly BtwToolActivity[] = isDebating ? [] : (preview?.tools ?? []);
+		const threadRuntime = runtimesByThreadId.get(thread.id);
+		const threadDebate = activeDebate?.threadId === thread.id ? activeDebate : undefined;
+		const preview = threadRuntime?.getStreamingPreview();
+		const streaming = Boolean(threadDebate) || Boolean(threadRuntime?.isStreaming());
+		const streamingText = threadDebate ? threadDebate.streamingText : (preview?.text ?? "");
+		const streamingTools: readonly BtwToolActivity[] = threadDebate ? [] : (preview?.tools ?? []);
+		const orderedThreads = resolveSessionThreadOrdering(ctx, thread);
+		const idx0 = orderedThreads.findIndex((s) => s.id === thread.id);
+		const sessionThreadCount = orderedThreads.length;
+		const sessionThreadIndex = idx0 >= 0 ? idx0 + 1 : Math.max(1, sessionThreadCount);
 
 		return {
 			thread,
@@ -226,6 +268,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 					? new Set(ctx.modelRegistry.getAvailable().map((m) => m.provider)).size
 					: 1,
 			sameModelCache,
+			sessionThreadIndex,
+			sessionThreadCount,
 		};
 	};
 
@@ -234,23 +278,83 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		activePane.setState(buildViewState(activeCtx, activeThread));
 	};
 
-	const disposeRuntime = (): void => {
-		if (activeRuntime) {
-			activeRuntime.dispose();
-			activeRuntime = undefined;
+	const disposeThreadRuntime = (threadId: string | undefined): void => {
+		if (!threadId) return;
+		const rt = runtimesByThreadId.get(threadId);
+		if (rt) {
+			runtimesByThreadId.delete(threadId);
+			rt.dispose();
 		}
+	};
+
+	const pruneIdleRuntimes = (keepThreadId?: string): void => {
+		for (const [id, rt] of [...runtimesByThreadId.entries()]) {
+			if (id !== keepThreadId && !rt.isStreaming()) {
+				runtimesByThreadId.delete(id);
+				rt.dispose();
+			}
+		}
+	};
+
+	const disposeAllRuntimes = (): void => {
+		for (const rt of runtimesByThreadId.values()) {
+			rt.dispose();
+		}
+		runtimesByThreadId.clear();
+	};
+
+	const activateThread = (
+		ctx: ExtensionContext | undefined,
+		nextThread: BtwThreadRecord,
+		options: { status?: string; statusMs?: number } = {},
+	): void => {
+		captureActivePaneDraft();
+		if (activeThread && activeThread.id !== nextThread.id) {
+			pruneIdleRuntimes(nextThread.id);
+		}
+		activeThread = nextThread;
+		unreadThreadIds.delete(nextThread.id);
+		if (activePane) {
+			activePane.setDraft(getThreadDraft(nextThread.id));
+		}
+		if (options.status !== undefined) {
+			setTransientStatus(options.status, options.statusMs ?? 3_000);
+		} else {
+			refreshPane();
+		}
+		emitLedgerChanged(ctx);
+	};
+
+	const cycleSessionThread = (delta: -1 | 1): void => {
+		if (!activeCtx) return;
+		const ordered = resolveSessionThreadOrdering(activeCtx, activeThread);
+		if (ordered.length <= 1) return;
+		const currentId = activeThread?.id;
+		const currIdx = currentId ? ordered.findIndex((s) => s.id === currentId) : -1;
+		const nextIdx =
+			currIdx === -1 ? (delta < 0 ? ordered.length - 1 : 0) : (currIdx + delta + ordered.length) % ordered.length;
+		const targetSummary = ordered[nextIdx];
+		if (!targetSummary || targetSummary.id === activeThread?.id) return;
+		const loaded = store.getThread(targetSummary.id);
+		if (!loaded) return;
+		if (statusTimer) {
+			clearTimeout(statusTimer);
+			statusTimer = undefined;
+		}
+		statusMessage = undefined;
+		activateThread(activeCtx, loaded);
 	};
 
 	/**
 	 * Truly close the centered overlay (`done()` -> `overlayHandle.hide()`), removing it from
 	 * Pi's `overlayStack` so keyboard focus, mouse scrollbars, text selection, and `switchTuiMode`
-	 * return 100% natively to the main session while preserving the active thread & unsent draft.
+	 * return 100% natively to the main session while preserving per-thread unsent drafts.
 	 */
 	const closePane = (clearDraft = false): void => {
 		if (clearDraft) {
-			savedDraft = "";
-		} else if (activePane) {
-			savedDraft = activePane.getDraft();
+			if (activeThread) draftsByThreadId.delete(activeThread.id);
+		} else {
+			captureActivePaneDraft();
 		}
 		if (closeOverlayDone) {
 			const done = closeOverlayDone;
@@ -267,7 +371,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		if (!forceNew && activeThread && activeThread.anchor.parentSessionId === sessionId) {
 			return activeThread;
 		}
-		disposeRuntime();
+		captureActivePaneDraft();
 		const now = Date.now();
 		const leafId = ctx.sessionManager.getLeafId();
 		const branchEntries = ctx.sessionManager.getBranch();
@@ -288,9 +392,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				parentMessageCount: branchEntries.length,
 				parentModel,
 			},
-			nowMs: now,
 		});
+		pruneIdleRuntimes(created.id);
 		activeThread = created;
+		if (activePane) {
+			activePane.setDraft(getThreadDraft(created.id));
+		}
+		emitLedgerChanged(ctx);
 		refreshPane();
 		return created;
 	};
@@ -299,10 +407,11 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		ctx: ExtensionContext,
 		thread: BtwThreadRecord,
 	): Promise<BtwChildSessionRuntime> => {
-		if (activeRuntime && activeRuntime.thread.id === thread.id) {
-			return activeRuntime;
+		const existing = runtimesByThreadId.get(thread.id);
+		if (existing) {
+			return existing;
 		}
-		disposeRuntime();
+		pruneIdleRuntimes(thread.id);
 		const model = resolveThreadModel(ctx, thread);
 		if (!model) {
 			throw new Error("No active model available for BTW. Configure a model first.");
@@ -326,15 +435,24 @@ export default function btwExtension(pi: ExtensionAPI): void {
 					refreshPane();
 				},
 				onStreamEnd: () => {
+					if (activeThread?.id !== thread.id) {
+						disposeThreadRuntime(thread.id);
+					}
 					emitLedgerChanged(ctx);
 					refreshPane();
 				},
-				onTextDelta: () => refreshPane(),
-				onThinkingDelta: () => refreshPane(),
-				onToolActivity: () => refreshPane(),
+				onTextDelta: () => {
+					if (activeThread?.id === thread.id) refreshPane();
+				},
+				onThinkingDelta: () => {
+					if (activeThread?.id === thread.id) refreshPane();
+				},
+				onToolActivity: () => {
+					if (activeThread?.id === thread.id) refreshPane();
+				},
 				onTurnComplete: (exchange) => {
 					store.appendExchange(thread.id, exchange);
-					if (!isPaneVisible()) {
+					if (!isPaneVisible() || activeThread?.id !== thread.id) {
 						unreadThreadIds.add(thread.id);
 					}
 					emitSessionUsage(ctx, thread);
@@ -353,7 +471,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				},
 			},
 		});
-		activeRuntime = runtime;
+		runtimesByThreadId.set(thread.id, runtime);
 		return runtime;
 	};
 
@@ -457,7 +575,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
-		disposeRuntime();
+		disposeThreadRuntime(thread.id);
 		const runId = res.runId ?? `sub-${randomUUID().slice(0, 8)}`;
 		store.markPromoted(thread.id, {
 			runId,
@@ -580,11 +698,14 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		}
 
 		// Direct in-process streaming Multi-Model Debate
-		activeDebateAbort?.abort();
+		activeDebate?.controller.abort();
 		const controller = new AbortController();
-		activeDebateAbort = controller;
-		isDebating = true;
-		debateStreamingText = "";
+		const debateState = {
+			threadId: thread.id,
+			controller,
+			streamingText: "",
+		};
+		activeDebate = debateState;
 		emitLedgerChanged(ctx);
 		setTransientStatus(`Debating across ${resolvedModels.length} models (${rounds} rounds)...`, 0);
 
@@ -598,12 +719,12 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				signal: controller.signal,
 				callbacks: {
 					onSpeakerStart: (round, speaker) => {
-						debateStreamingText = `[R${round} ${speaker}] thinking...`;
-						refreshPane();
+						debateState.streamingText = `[R${round} ${speaker}] thinking...`;
+						if (activeThread?.id === thread.id) refreshPane();
 					},
 					onSpeakerDelta: (round, speaker, text) => {
-						debateStreamingText = `[R${round} ${speaker}]\n${text}`;
-						refreshPane();
+						debateState.streamingText = `[R${round} ${speaker}]\n${text}`;
+						if (activeThread?.id === thread.id) refreshPane();
 					},
 					onSpeakerDone: (entry) => {
 						store.appendExchange(thread.id, entry);
@@ -613,15 +734,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			});
 			addBtwUsage(thread.localUsage, result.usage);
 			store.persistThread(thread);
-			if (!isPaneVisible()) {
+			if (!isPaneVisible() || activeThread?.id !== thread.id) {
 				unreadThreadIds.add(thread.id);
 			}
 			emitSessionUsage(ctx, thread);
 			setTransientStatus(`Debate settled (${result.entries.length} turns).`, 4_000);
 		} finally {
-			isDebating = false;
-			debateStreamingText = "";
-			if (activeDebateAbort === controller) activeDebateAbort = undefined;
+			if (activeDebate === debateState) activeDebate = undefined;
 			emitLedgerChanged(ctx);
 			refreshPane();
 		}
@@ -641,9 +760,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			role: "system_note",
 			text: delta.text,
 		});
-		if (activeRuntime && activeRuntime.thread.id === thread.id) {
+		if (runtimesByThreadId.has(thread.id)) {
 			// Dispose so next turn seeds cleanly with the tail-appended update
-			disposeRuntime();
+			disposeThreadRuntime(thread.id);
 		}
 		setTransientStatus(`Imported ${delta.count} main update(s) at tail (BTW prefix kept).`, 4_000);
 		refreshPane();
@@ -748,13 +867,14 @@ export default function btwExtension(pi: ExtensionAPI): void {
 							void sendFollowUp(activeCtx, text);
 						},
 						onAbort: () => {
-							if (activeDebateAbort) {
-								activeDebateAbort.abort();
+							if (activeDebate && activeDebate.threadId === activeThread?.id) {
+								activeDebate.controller.abort();
 								setTransientStatus("Debate aborted.", 3_000);
 								return;
 							}
-							if (activeRuntime?.isStreaming()) {
-								void activeRuntime.abort();
+							const rt = activeThread ? runtimesByThreadId.get(activeThread.id) : undefined;
+							if (rt?.isStreaming()) {
+								void rt.abort();
 								setTransientStatus("BTW stream aborted.", 3_000);
 							}
 						},
@@ -785,20 +905,16 @@ export default function btwExtension(pi: ExtensionAPI): void {
 						},
 						onNewThread: () => {
 							if (!activeCtx) return;
-							savedDraft = "";
 							ensureThread(activeCtx, true);
 							setTransientStatus("Started new BTW fork.", 2_500);
 						},
 						onSelectThread: (threadId) => {
 							const loaded = store.getThread(threadId);
 							if (!loaded) return;
-							disposeRuntime();
-							activeThread = loaded;
-							savedDraft = "";
-							unreadThreadIds.delete(loaded.id);
-							setTransientStatus(`Resumed ${loaded.title ?? loaded.id}`, 3_000);
-							emitLedgerChanged(activeCtx);
-							refreshPane();
+							activateThread(activeCtx, loaded, { status: `Resumed ${loaded.title ?? loaded.id}`, statusMs: 3_000 });
+						},
+						onCycleThread: (delta) => {
+							cycleSessionThread(delta);
 						},
 						onRenameThread: (threadId, newTitle) => {
 							const renamed = store.renameThread(threadId, newTitle);
@@ -811,12 +927,19 @@ export default function btwExtension(pi: ExtensionAPI): void {
 						onDeleteThread: (threadId) => {
 							const deletingActive = activeThread?.id === threadId;
 							unreadThreadIds.delete(threadId);
+							draftsByThreadId.delete(threadId);
+							disposeThreadRuntime(threadId);
 							if (store.deleteThread(threadId)) {
 								if (deletingActive && activeCtx) {
-									disposeRuntime();
 									activeThread = undefined;
-									savedDraft = "";
-									ensureThread(activeCtx, true);
+									const remaining = store.listSessionThreadsChronological(activeCtx.sessionManager.getSessionId());
+									const fallback =
+										remaining.length > 0 ? store.getThread(remaining[remaining.length - 1]!.id) : undefined;
+									if (fallback) {
+										activateThread(activeCtx, fallback);
+									} else {
+										ensureThread(activeCtx, true);
+									}
 								}
 								emitLedgerChanged(activeCtx);
 								setTransientStatus(`Deleted thread ${threadId}`, 3_000);
@@ -824,7 +947,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 							}
 						},
 						onDraftChange: () => {
-							savedDraft = activePane?.getDraft() ?? "";
+							captureActivePaneDraft();
 							emitLedgerChanged(activeCtx);
 						},
 						searchThreads: (query, allSessions) =>
@@ -836,8 +959,9 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				});
 
 				activePane = pane;
-				if (savedDraft) {
-					pane.setDraft(savedDraft);
+				const restoredDraft = getThreadDraft(thread.id);
+				if (restoredDraft) {
+					pane.setDraft(restoredDraft);
 				}
 				if (options.openDrawer) {
 					pane.openThreadsDrawer(options.drawerQuery ?? "", Boolean(options.drawerAll));
@@ -937,13 +1061,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 					setTransientStatus(`BTW thread not found: ${args}`, 3_500);
 					return;
 				}
-				disposeRuntime();
-				activeThread = found;
-				savedDraft = "";
-				unreadThreadIds.delete(found.id);
-				setTransientStatus(`Resumed ${found.title ?? found.id}`, 3_000);
-				emitLedgerChanged(ctx);
-				refreshPane();
+				activateThread(ctx, found, { status: `Resumed ${found.title ?? found.id}`, statusMs: 3_000 });
 				return;
 			}
 			case "/btw:delete": {
@@ -954,9 +1072,10 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				}
 				const wasActive = activeThread?.id === target.id;
 				unreadThreadIds.delete(target.id);
+				draftsByThreadId.delete(target.id);
+				disposeThreadRuntime(target.id);
 				store.deleteThread(target.id);
 				if (wasActive) {
-					disposeRuntime();
 					activeThread = undefined;
 					closePane(true);
 				} else {
@@ -970,7 +1089,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				const thread = ensureThread(ctx);
 				if (!args || args === "reset") {
 					thread.modelOverride = undefined;
-					disposeRuntime();
+					disposeThreadRuntime(thread.id);
 					store.persistThread(thread);
 					setTransientStatus("BTW model reset to parent model.", 3_500);
 					refreshPane();
@@ -982,7 +1101,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				thread.modelOverride = { provider: model.provider, id: model.id, api: model.api };
-				disposeRuntime();
+				disposeThreadRuntime(thread.id);
 				store.persistThread(thread);
 				const same = sameModelIdentity(thread.anchor.parentModel, model);
 				setTransientStatus(
@@ -999,7 +1118,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				const val = args.toLowerCase();
 				if (!val || val === "reset") {
 					thread.thinkingOverride = undefined;
-					disposeRuntime();
+					disposeThreadRuntime(thread.id);
 					store.persistThread(thread);
 					setTransientStatus("BTW thinking reset to parent setting.", 3_000);
 					refreshPane();
@@ -1010,7 +1129,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				thread.thinkingOverride = val as ThinkingLevel;
-				activeRuntime?.setThinkingLevel(thread.thinkingOverride);
+				runtimesByThreadId.get(thread.id)?.setThinkingLevel(thread.thinkingOverride);
 				store.persistThread(thread);
 				setTransientStatus(`BTW thinking -> ${val}`, 3_000);
 				refreshPane();
@@ -1153,8 +1272,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(`BTW thread not found: ${query}`, "warning");
 				return;
 			}
-			disposeRuntime();
-			activeThread = found;
+			activateThread(ctx, found);
 			await openOrFocusPane(ctx, { focus: true });
 			setTransientStatus(`Resumed ${found.title ?? found.id}`, 3_500);
 		},
@@ -1171,9 +1289,11 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			const wasActive = activeThread?.id === target.id;
+			unreadThreadIds.delete(target.id);
+			draftsByThreadId.delete(target.id);
+			disposeThreadRuntime(target.id);
 			store.deleteThread(target.id);
 			if (wasActive) {
-				disposeRuntime();
 				activeThread = undefined;
 				closePane(true);
 			}
@@ -1248,7 +1368,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			const spec = args.trim();
 			if (!spec || spec === "reset") {
 				thread.modelOverride = undefined;
-				disposeRuntime();
+				disposeThreadRuntime(thread.id);
 				store.persistThread(thread);
 				setTransientStatus("BTW model reset to parent model (prefix cache eligible).", 4_000);
 				refreshPane();
@@ -1260,7 +1380,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			thread.modelOverride = { provider: model.provider, id: model.id, api: model.api };
-			disposeRuntime();
+			disposeThreadRuntime(thread.id);
 			store.persistThread(thread);
 			const same = sameModelIdentity(thread.anchor.parentModel, model);
 			setTransientStatus(
@@ -1282,7 +1402,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			const val = args.trim().toLowerCase();
 			if (!val || val === "reset") {
 				thread.thinkingOverride = undefined;
-				disposeRuntime();
+				disposeThreadRuntime(thread.id);
 				store.persistThread(thread);
 				setTransientStatus("BTW thinking reset to parent setting.", 3_000);
 				refreshPane();
@@ -1293,7 +1413,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			thread.thinkingOverride = val as ThinkingLevel;
-			activeRuntime?.setThinkingLevel(thread.thinkingOverride);
+			runtimesByThreadId.get(thread.id)?.setThinkingLevel(thread.thinkingOverride);
 			store.persistThread(thread);
 			setTransientStatus(`BTW thinking -> ${val}`, 3_000);
 			refreshPane();
@@ -1331,34 +1451,48 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	// --- Promoted Subagent Live Lifecycle Feed ---
 
 	const unsubRpcLifecycle = rpc.onLifecycle((ev) => {
-		if (!activeThread?.promotedRunId) return;
-		if (ev.runId && ev.runId !== activeThread.promotedRunId) return;
+		let targetThread: BtwThreadRecord | undefined;
+		if (ev.runId) {
+			if (activeThread?.promotedRunId === ev.runId) {
+				targetThread = activeThread;
+			} else {
+				const match = store
+					.listThreads({ includeAllSessions: true, includeEphemeral: true })
+					.find((s) => s.promotedRunId === ev.runId);
+				if (match) targetThread = store.getThread(match.id);
+			}
+		} else if (activeThread?.promotedRunId) {
+			targetThread = activeThread;
+		}
+		if (!targetThread?.promotedRunId) return;
 
-		if (ev.asyncDir && !activeThread.promotedAsyncDir) {
-			activeThread.promotedAsyncDir = ev.asyncDir;
-			store.persistThread(activeThread);
+		if (ev.asyncDir && !targetThread.promotedAsyncDir) {
+			targetThread.promotedAsyncDir = ev.asyncDir;
+			store.persistThread(targetThread);
 		}
 
 		if (ev.kind === "async-complete" || ev.kind === "process-terminal") {
-			const disk = readPromotedRunOutput(ev.asyncDir ?? activeThread.promotedAsyncDir);
+			const disk = readPromotedRunOutput(ev.asyncDir ?? targetThread.promotedAsyncDir);
 			const outputText =
-				disk?.output || ev.text || `Promoted subagent ${activeThread.promotedRunId} finished (${ev.state ?? "done"}).`;
-			store.appendExchange(activeThread.id, {
+				disk?.output || ev.text || `Promoted subagent ${targetThread.promotedRunId} finished (${ev.state ?? "done"}).`;
+			store.appendExchange(targetThread.id, {
 				id: `btw-subdone-${randomUUID().slice(0, 8)}`,
 				timestamp: Date.now(),
 				role: "assistant",
 				text: truncateAscii(outputText, 8_000),
-				viaSubagentRunId: activeThread.promotedRunId,
+				viaSubagentRunId: targetThread.promotedRunId,
 			});
-			if (!isPaneVisible()) {
-				unreadThreadIds.add(activeThread.id);
+			if (!isPaneVisible() || activeThread?.id !== targetThread.id) {
+				unreadThreadIds.add(targetThread.id);
 				emitLedgerChanged(activeCtx);
 			}
-			setTransientStatus(`Promoted run ${activeThread.promotedRunId.slice(0, 8)} settled.`, 4_000);
+			if (activeThread?.id === targetThread.id) {
+				setTransientStatus(`Promoted run ${targetThread.promotedRunId.slice(0, 8)} settled.`, 4_000);
+			}
 			refreshPane();
 		} else if (ev.kind === "jobs-changed" || ev.kind === "child-status") {
-			if (ev.state) {
-				setTransientStatus(`Subagent ${activeThread.promotedRunId.slice(0, 8)}: ${ev.state}`, 3_000);
+			if (ev.state && activeThread?.id === targetThread.id) {
+				setTransientStatus(`Subagent ${targetThread.promotedRunId.slice(0, 8)}: ${ev.state}`, 3_000);
 			}
 			refreshPane();
 		}
@@ -1387,8 +1521,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		if (req?.threadId) {
 			const loaded = store.getThread(req.threadId);
 			if (loaded) {
-				if (activeThread?.id !== loaded.id) disposeRuntime();
-				activeThread = loaded;
+				activateThread(activeCtx, loaded);
 			}
 		}
 		void openOrFocusPane(activeCtx, { focus: true });
@@ -1407,8 +1540,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		overlapTracker.reset();
 		parentPrefixSnapshot = undefined;
 		unreadThreadIds.clear();
-		savedDraft = "";
-		disposeRuntime();
+		draftsByThreadId.clear();
+		disposeAllRuntimes();
 		activeThread = undefined;
 		pi.events.emit(BTW_LEDGER_READY_EVENT, { version: 1, sessionId: ctx.sessionManager.getSessionId() });
 		emitLedgerChanged(ctx);
@@ -1464,7 +1597,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	pi.on("cache_warming_decision", (event) => {
 		// Keep the parent prompt cache warm while the operator is active in BTW or a BTW stream runs in background
-		const btwBusy = isPaneVisible() || Boolean(activeRuntime?.isStreaming()) || isDebating;
+		const anyStreaming = [...runtimesByThreadId.values()].some((rt) => rt.isStreaming()) || Boolean(activeDebate);
+		const btwBusy = isPaneVisible() || anyStreaming;
 		if (config.keepParentCacheWarm && btwBusy && event.action === "stop") {
 			return { action: "warm" };
 		}
@@ -1472,10 +1606,11 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		activeDebateAbort?.abort();
-		activeDebateAbort = undefined;
-		disposeRuntime();
+		activeDebate?.controller.abort();
+		activeDebate = undefined;
+		disposeAllRuntimes();
 		closePane(true);
+		draftsByThreadId.clear();
 		unreadThreadIds.clear();
 		unsubRpcLifecycle();
 		unsubLedgerReq();
