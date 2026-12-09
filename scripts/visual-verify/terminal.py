@@ -1161,10 +1161,49 @@ def make_temp_agent_dir(
         encoding="utf-8",
     )
     real_agent = Path.home() / ".pi" / "agent"
-    for fname in ("models.json", "auth.json", "models-store.json"):
-        src = real_agent / fname
-        if src.exists():
-            os.symlink(src, agent_dir / fname)
+    auth_src = real_agent / "auth.json"
+    if auth_src.exists():
+        os.symlink(auth_src, agent_dir / "auth.json")
+    (agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "magpie": {
+                        "api": "openai-responses",
+                        "apiKey": "mock-key",
+                        "baseUrl": f"{magpie_url}/v1",
+                        "models": [
+                            {
+                                "id": "codex/gpt-6.2-astra",
+                                "name": "GPT-6.2 Astra",
+                                "reasoning": True,
+                                "thinkingLevelMap": {
+                                    "off": "none",
+                                    "minimal": "minimal",
+                                    "low": "low",
+                                    "medium": "medium",
+                                    "high": "high",
+                                    "xhigh": "xhigh",
+                                    "max": "max",
+                                },
+                                "contextWindow": 272000,
+                                "maxTokens": 32768,
+                                "input": ["text", "image"],
+                                "cost": {
+                                    "input": 2.0,
+                                    "output": 8.0,
+                                    "cacheRead": 0.2,
+                                    "cacheWrite": 0,
+                                },
+                            }
+                        ],
+                    }
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     sl_cfg: dict[str, Any] = {
         "quota": {"magpieUrl": magpie_url, "magpieRefreshSec": 60},
     }
