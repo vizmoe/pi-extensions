@@ -1212,4 +1212,76 @@ describe("responsive multi-line statusline layout", () => {
 		assert.equal(balanceTone({ amount: 4.5, limit: 50, currency: "USD", kind: "spend" }), "success");
 		assert.equal(balanceTone({ amount: 46, limit: 50, currency: "USD", kind: "spend" }), "error");
 	});
+
+	it("prefixes API-equivalent subscription estimates with ~ and hides $0 on empty aborted rounds across widths", () => {
+		const snap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			model: {
+				provider: "google-ai-ultra",
+				id: "gemini-4-neon",
+				reasoning: true,
+				thinkingLevel: "xhigh",
+				availableProviderCount: 2,
+			},
+			quota: undefined,
+			ttft: undefined,
+			lastRound: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: 0,
+				responses: 1,
+				outcome: "aborted",
+				durationMs: 1_100,
+			},
+			sessionTotal: {
+				input: 1_000_000,
+				output: 200_000,
+				cacheRead: 12_800_000,
+				cacheWrite: 0,
+				totalTokens: 14_000_000,
+				cost: 18.4,
+				costEstimated: true,
+				subagentRuns: 0,
+				subagentTokens: 0,
+				subagentCost: 0,
+				userRounds: 6,
+			},
+		};
+
+		const wideLines = renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, 140);
+		const wideRow2 = stripVTControlCharacters(wideLines[1]!);
+		assert.match(wideRow2, /R6 · \uF062 0 \uF063 0 1\.1s aborted/);
+		assert.doesNotMatch(wideRow2, /\$0\b/, "Empty aborted round must hide $0");
+		assert.match(wideRow2, /14M {2}~\$18\.40/, "Estimated session spend must carry ~ prefix");
+
+		// Narrow width (compact/minimal variants) must also omit $0 and keep zero overflow / zero bold SGR
+		for (const width of [80, 56]) {
+			const narrow = renderStatusline(DARK_THEME, snap, DEFAULT_CONFIG, width);
+			for (const line of narrow) {
+				assert.ok(visibleWidth(line) <= width);
+				assert.equal(/\x1b\[1m/.test(line), false);
+			}
+			assert.doesNotMatch(stripVTControlCharacters(narrow[1]!), /\$0\b/);
+		}
+
+		// Non-empty completed round with estimated cost renders ~$... on Row 2 Left
+		const estimatedRoundSnap: StatusSnapshot = {
+			...snap,
+			lastRound: {
+				input: 100_000,
+				output: 20_000,
+				cacheRead: 1_000_000,
+				cacheWrite: 0,
+				cost: 0.75,
+				costEstimated: true,
+				responses: 1,
+				outcome: "completed",
+				durationMs: 6_200,
+			},
+		};
+		const estRow2 = stripVTControlCharacters(renderStatusline(DARK_THEME, estimatedRoundSnap, DEFAULT_CONFIG, 140)[1]!);
+		assert.match(estRow2, /~\$0\.750 6\.2s/);
+	});
 });

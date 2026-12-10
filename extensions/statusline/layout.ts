@@ -4,7 +4,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	formatCompactNumber,
 	formatContextPercent,
-	formatCost,
+	formatCostDisplay,
 	formatCwd,
 	formatDurationCompact,
 	formatElapsed,
@@ -588,7 +588,12 @@ function buildLastRoundSegment(
 	const icon = theme.fg("mdLink", ICONS.lastRound);
 	const gap = iconGap(ICONS.lastRound);
 	const roundPrefix = formatRoundPrefix(theme, showRounds ? snap.sessionTotal.userRounds : undefined);
-	const costStr = paintTone(theme, costTone(r.cost, "round"), formatCost(r.cost));
+	const hideZeroCost =
+		r.outcome === "aborted" && r.cost <= 0 && r.input <= 0 && r.output <= 0 && r.cacheRead <= 0 && r.cacheWrite <= 0;
+	const costStr = hideZeroCost
+		? ""
+		: paintTone(theme, costTone(r.cost, "round"), formatCostDisplay(r.cost, r.costEstimated));
+	const costPart = costStr ? ` ${costStr}` : "";
 	const durStr = cfg.showDuration && r.durationMs ? formatDurationCompact(r.durationMs) : "";
 	const durPart = durStr ? ` ${theme.fg("dim", durStr)}` : "";
 	const turnsLabel = r.responses > 1 ? `${r.responses}t` : "";
@@ -625,15 +630,17 @@ function buildLastRoundSegment(
 		);
 	}
 
+	const minimalBody = hideZeroCost ? `${durPart}${outcomeMark}`.trimStart() : `${costStr}${durPart}${outcomeMark}`;
+
 	return {
 		id: "last_round",
 		priority: 4,
 		zone,
 		droppable: true,
 		variants: {
-			full: `${icon}${gap}${roundPrefix}${tokenParts.join(" ")} ${costStr}${durPart}${turnsPart}${toolErrFull}${outcomeMark}`,
-			compact: `${icon}${gap}${roundPrefix}${inPart} ${outPart} ${costStr}${durPart}${turnsPart}${toolErrCompact}${outcomeMark}`,
-			minimal: `${icon}${gap}${roundPrefix}${costStr}${durPart}${outcomeMark}`,
+			full: `${icon}${gap}${roundPrefix}${tokenParts.join(" ")}${costPart}${durPart}${turnsPart}${toolErrFull}${outcomeMark}`,
+			compact: `${icon}${gap}${roundPrefix}${inPart} ${outPart}${costPart}${durPart}${turnsPart}${toolErrCompact}${outcomeMark}`,
+			minimal: `${icon}${gap}${roundPrefix}${minimalBody}`,
 		},
 	};
 }
@@ -707,7 +714,7 @@ function buildSessionTotalSegment(
 	const spendTone = costTone(s.cost, "session");
 	const icon = paintTone(theme, spendTone === "text" ? "syntaxString" : spendTone, ICONS.sessionTotal);
 	const gap = iconGap(ICONS.sessionTotal);
-	const costStr = paintTone(theme, spendTone, formatCost(s.cost));
+	const costStr = paintTone(theme, spendTone, formatCostDisplay(s.cost, s.costEstimated));
 
 	const fullText = cfg.showTokens
 		? `${icon}${gap}${theme.fg("dim", formatCompactNumber(s.totalTokens))}  ${costStr}`

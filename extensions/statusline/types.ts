@@ -132,6 +132,8 @@ export interface RoundUsageSnapshot {
 	cacheRead: number;
 	cacheWrite: number;
 	cost: number;
+	/** True when `cost` includes API-equivalent estimates derived from Pi's built-in reference catalog. */
+	costEstimated?: boolean;
 	responses: number;
 	outcome: RoundOutcome;
 	/** End-to-end wall-clock execution duration of the round (ms), excluding detached background subagents. */
@@ -157,6 +159,8 @@ export interface SessionUsageSnapshot {
 	cacheWrite: number;
 	totalTokens: number;
 	cost: number;
+	/** True when `cost` includes API-equivalent estimates derived from Pi's built-in reference catalog. */
+	costEstimated?: boolean;
 	subagentRuns: number;
 	subagentTokens: number;
 	subagentCost: number;

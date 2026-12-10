@@ -38,6 +38,12 @@ export function formatCost(cost: number): string {
 	return `$${cost.toFixed(1)}`;
 }
 
+/** Prefix API-equivalent estimated spend with `~` (e.g. `~$18.40`) to distinguish from billed cost. */
+export function formatCostDisplay(cost: number, estimated?: boolean): string {
+	const formatted = formatCost(cost);
+	return estimated && Number.isFinite(cost) && cost > 0 ? `~${formatted}` : formatted;
+}
+
 /** Compact percentage with 0 decimals unless near boundaries where precision matters. */
 export function formatPercent(value: number): string {
 	if (!Number.isFinite(value)) return "?%";
