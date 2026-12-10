@@ -1,5 +1,8 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { BtwLedgerSnapshot } from "../shared/btw-protocol.ts";
+import type { QuotaAmount, QuotaCurrency } from "../shared/format.ts";
+
+export type { QuotaAmount, QuotaCurrency };
 
 export type LayoutMode = "auto" | "compact" | "balanced" | "detailed";
 export type QuotaDisplayMode = "remaining" | "used";
@@ -24,6 +27,8 @@ export interface StatuslineConfig {
 		showBar: boolean;
 		barWidth: number;
 		showResetTime: boolean;
+		allowPrivateEndpoints: boolean;
+		showRateLimits: boolean;
 		magpieUrl: string | null;
 		magpieRefreshSec: number;
 		builtinRefreshSec: number;
@@ -209,8 +214,47 @@ export interface TtftSnapshot {
 	modelId?: string;
 }
 
+export type QuotaWindowDiscipline = "fixed" | "rolling" | "token_bucket";
+
+export type QuotaKind = "window_allowance" | "rate_limit" | "prepaid_balance" | "spend_accrual" | "hybrid";
+
+export type QuotaAcquisitionSource = "magpie" | "active_poll" | "passive_headers" | "passive_error";
+
+export type QuotaEndpointStability =
+	| "public_api"
+	| "private_undocumented"
+	| "passive_headers"
+	| "passive_error"
+	| "none";
+
+export type QuotaAuthMode = "oauth" | "api_key" | "ambient";
+
+export type QuotaFailureKind =
+	| "auth_error"
+	| "forbidden"
+	| "not_found"
+	| "rate_limited"
+	| "schema_drift"
+	| "transient"
+	| "network";
+
+export interface QuotaDiagnostic {
+	providerId: string;
+	authMode: QuotaAuthMode;
+	partitionKey?: string;
+	capabilityAcquisition: "hybrid" | "active_poll" | "passive_headers" | "passive_error" | "unsupported";
+	stability: QuotaEndpointStability;
+	note?: string;
+	circuitState?: "closed" | "open" | "half_open";
+	circuitReopensAtMs?: number;
+	negativeKind?: QuotaFailureKind;
+	negativeUntilMs?: number;
+	lastSchemaDriftAtMs?: number;
+	activeAcquisition?: QuotaAcquisitionSource;
+}
+
 export interface QuotaWindow {
-	/** Short normalized label such as "5h", "7d", "1d", "1M". */
+	/** Short normalized label such as "5h", "7d", "1d", "1M", "req", "tok". */
 	label: string;
 	/** Used percentage in [0, 100]. */
 	usedPercent: number;
@@ -218,6 +262,14 @@ export interface QuotaWindow {
 	remainingPercent: number;
 	/** Epoch milliseconds when this window resets, if known. */
 	resetsAtMs?: number;
+	/** Window replenishment algorithm: fixed calendar reset, rolling window, or continuous token bucket. */
+	discipline?: QuotaWindowDiscipline;
+	/** Optional absolute remaining count for rate-limit windows (e.g. remaining requests/tokens). */
+	remaining?: number;
+	/** Optional absolute limit count for rate-limit windows. */
+	limit?: number;
+	/** Unit of `remaining`/`limit` when reported. */
+	unit?: "requests" | "tokens" | "credits";
 	/** True when this window is currently consuming paid/extra credits. */
 	usingCredits?: boolean;
 	/** Optional display override such as "46.6/70 cr". */
@@ -229,13 +281,25 @@ export interface QuotaSnapshot {
 	providerId: string;
 	providerLabel: string;
 	plan?: string;
+	/** Canonical economic/operational category of this quota reading. */
+	kind?: QuotaKind;
+	/** Channel through which this reading was obtained. */
+	acquisition?: QuotaAcquisitionSource;
+	/** Stability tier of the upstream signal that produced this reading. */
+	stability?: QuotaEndpointStability;
 	windows: QuotaWindow[];
-	/** Formatted balance string such as "$11.55", "¥174.96", or "39.3k cr". */
+	/** Formatted balance/spend display string such as "$11.55", "¥174.96", or "39k". */
 	balance?: string;
+	/** Authoritative structured monetary/credit quantity produced by the provider ACL. */
+	balanceAmount?: QuotaAmount;
 	/** Available rate-limit reset cards (e.g. Codex). */
 	resetCards?: number;
 	/** Soonest expiration epoch ms among banked reset cards, if known. */
 	resetCardExpiresAtMs?: number;
+	/** True when an authoritative 429 confirmed allowance/spend-cap exhaustion. */
+	exhausted?: boolean;
+	/** Compact status tag for exhaustion without a timed reset (e.g. "cap"). */
+	resetNote?: string;
 	/** Epoch ms when the reading was fetched or last refreshed by the provider. */
 	updatedAtMs: number;
 	/** True when displaying cached data after a failed refresh. */

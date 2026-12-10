@@ -1,7 +1,7 @@
 {
   "name": "pi-extensions",
   "version": "0.1.0",
-  "description": "Zero-subprocess extensions for Pi coding agent (v1.8+): minimalist statusline with Magpie & built-in quotas, prefix-sharing pi-btw modal workspace, and terminal-first pi-interview structured elicitation.",
+  "description": "Zero-subprocess extensions for Pi coding agent (v1.9+): minimalist statusline with Magpie & hybrid built-in quotas, prefix-sharing pi-btw modal workspace, and terminal-first pi-interview structured elicitation.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -37,6 +37,7 @@
     "format": "biome format --write && ruff format scripts/visual-verify",
     "format:check": "biome format && ruff format --check scripts/visual-verify",
     "test": "node --test tests/*.test.ts",
+    "quota:contract": "node scripts/quota-contract-check.ts --fixtures",
     "test:coverage": "node -e \"import('node:fs').then(f=>f.mkdirSync('coverage',{recursive:true}))\" && node --experimental-test-coverage --test-coverage-include='extensions/**' --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info --test tests/*.test.ts",
     "secrets:scan": "gitleaks dir . --config .gitleaks.toml --redact=100 --no-banner && gitleaks git . --config .gitleaks.toml --redact=100 --no-banner --log-opts=--all",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm test",
@@ -53,9 +54,9 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-tui": "1.9.0",
     "@types/node": "^22.19.0",
     "typescript": "^5.9.3"
   },

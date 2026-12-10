@@ -2,7 +2,7 @@
 
 ## Core Invariants
 
-- Target `@earendil-works/pi-coding-agent` v1.8.0 directly.
+- Target `@earendil-works/pi-coding-agent` v1.9.0 directly.
 - Keep `extensions/` 100% zero-subprocess (pure Node/TypeScript APIs only; enforced by `tests/git.test.ts`).
 - Keep UI typography (`pi-statusline` and `pi-btw`) uniform regular weight (zero bold SGR codes) and calibrate Nerd Font spacing via `WIDE_ICONS` / `iconGap` in `extensions/shared/icons.ts`.
 - Use pure ASCII `...` for text truncation (`U+2026` overlaps adjacent characters in `Sarasa Mono SC Nerd Font`).

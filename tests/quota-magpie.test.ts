@@ -394,6 +394,15 @@ describe("Magpie native quota provider", () => {
 				),
 				{ supported: true, enabled: false, source: "default" },
 			);
+			// Direct openai Responses API -> supported
+			assert.deepEqual(
+				resolveModelFastModeCapability(
+					{ provider: "openai", id: "gpt-6.2-sol", api: "openai-responses" },
+					undefined,
+					new Set(),
+				),
+				{ supported: true, enabled: false, source: "default" },
+			);
 			// Direct anthropic provider -> unsupported (hidden)
 			assert.deepEqual(
 				resolveModelFastModeCapability(

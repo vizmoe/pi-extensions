@@ -301,8 +301,11 @@ export function resolveModelFastModeCapability(
 		};
 	}
 
-	const isCodexDirect = model.provider === "openai-codex" || model.api === "openai-codex-responses";
-	const supported = isCodexDirect || modelHasFastParam;
+	const isDirectPriorityTier =
+		model.provider === "openai-codex" ||
+		model.api === "openai-codex-responses" ||
+		(model.provider === "openai" && model.api === "openai-responses");
+	const supported = isDirectPriorityTier || modelHasFastParam;
 	return {
 		supported,
 		enabled: modelHasFastParam,
@@ -649,6 +652,7 @@ function entryToSnapshot(
 			label,
 			usedPercent,
 			remainingPercent,
+			discipline: label === "1M" || label === "1d" ? "fixed" : "rolling",
 			...(resetsAtMs !== undefined ? { resetsAtMs } : {}),
 			...(raw.credits === true ? { usingCredits: true } : {}),
 			...(typeof raw.display === "string" && raw.display.trim() ? { detail: raw.display.trim() } : {}),
@@ -662,14 +666,18 @@ function entryToSnapshot(
 	const updatedAtMs = parseIsoMs(entry.readAt) ?? nowMs;
 	const resetCards = typeof entry.resets?.count === "number" && entry.resets.count > 0 ? entry.resets.count : undefined;
 	const resetCardExpiresAtMs = resetCards ? parseSoonestResetCardMs(entry.resets) : undefined;
+	const formattedBalance = formatMagpieBalance(entry.balance);
 
 	return {
 		source: "magpie",
 		providerId,
 		providerLabel,
+		kind:
+			windows.length > 0 && formattedBalance ? "hybrid" : windows.length > 0 ? "window_allowance" : "prepaid_balance",
+		acquisition: "magpie",
 		...(entry.plan ? { plan: entry.plan } : {}),
 		windows,
-		...(entry.balance ? { balance: formatMagpieBalance(entry.balance) } : {}),
+		...(formattedBalance ? { balance: formattedBalance } : {}),
 		...(resetCards !== undefined ? { resetCards } : {}),
 		...(resetCardExpiresAtMs !== undefined ? { resetCardExpiresAtMs } : {}),
 		updatedAtMs,

@@ -216,6 +216,13 @@ function pickMostConstrainedWindow(windows: readonly QuotaWindow[]): QuotaWindow
 	return windows.reduce((best, win) => (win.remainingPercent < best.remainingPercent ? win : best));
 }
 
+function formatWindowReset(win: QuotaWindow, cfg: StatuslineConfig["quota"], nowMs: number): string | undefined {
+	if (!cfg.showResetTime || win.resetsAtMs === undefined) return undefined;
+	// Continuous token buckets refill automatically; omit stale "now" countdown once elapsed.
+	if (win.discipline === "token_bucket" && win.resetsAtMs <= nowMs) return undefined;
+	return formatResetCountdown(win.resetsAtMs, nowMs);
+}
+
 function formatQuotaWindowFull(
 	theme: Theme,
 	win: QuotaWindow,
@@ -228,7 +235,7 @@ function formatQuotaWindowFull(
 	const bar = includeBar && cfg.showBar ? `${renderBar(theme, pctValue, cfg.barWidth, tone)} ` : "";
 	const pctStr = paintTone(theme, tone, formatPercent(pctValue));
 	const label = theme.fg("muted", win.label);
-	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
+	const reset = formatWindowReset(win, cfg, nowMs);
 	const resetTone = quotaResetTone(win.remainingPercent, win.resetsAtMs, nowMs);
 	const resetStr = reset ? ` ${paintTone(theme, resetTone, iconLabel(ICONS.reset, reset))}` : "";
 	return `${label} ${bar}${pctStr}${resetStr}`;
@@ -243,7 +250,7 @@ function formatQuotaWindowCompact(
 	const tone = quotaSeverityColor(win.remainingPercent);
 	const pctValue = cfg.display === "remaining" ? win.remainingPercent : win.usedPercent;
 	const pctStr = paintTone(theme, tone, formatPercent(pctValue));
-	const reset = cfg.showResetTime ? formatResetCountdown(win.resetsAtMs, nowMs) : undefined;
+	const reset = formatWindowReset(win, cfg, nowMs);
 	const resetTone = quotaResetTone(win.remainingPercent, win.resetsAtMs, nowMs);
 	const resetStr = reset ? ` ${paintTone(theme, resetTone, iconLabel(ICONS.reset, reset))}` : "";
 	return `${theme.fg("muted", win.label)} ${pctStr}${resetStr}`;
@@ -257,14 +264,14 @@ function formatGroupPeerCompact(
 ): string | undefined {
 	const primary = pickMostConstrainedWindow(peer.windows);
 	if (!primary && peer.balance) {
-		const bTone = balanceTone(peer.balance);
+		const bTone = balanceTone(peer.balanceAmount ?? peer.balance);
 		const balIcon = paintTone(theme, bTone === "text" ? "success" : bTone, ICONS.balance);
 		return `${balIcon}${iconGap(ICONS.balance)}${theme.fg("muted", peer.providerLabel)} ${paintTone(theme, bTone, peer.balance)}`;
 	}
 	if (!primary) return undefined;
 	const tone = quotaSeverityColor(primary.remainingPercent);
 	const pctValue = cfg.display === "remaining" ? primary.remainingPercent : primary.usedPercent;
-	const reset = cfg.showResetTime ? formatResetCountdown(primary.resetsAtMs, nowMs) : undefined;
+	const reset = formatWindowReset(primary, cfg, nowMs);
 	const resetTone = quotaResetTone(primary.remainingPercent, primary.resetsAtMs, nowMs);
 	const resetStr = reset ? ` ${paintTone(theme, resetTone, iconLabel(ICONS.reset, reset))}` : "";
 	return `${paintTone(theme, tone, ICONS.quota)}${iconGap(ICONS.quota)}${theme.fg("muted", peer.providerLabel)} ${theme.fg("muted", primary.label)} ${paintTone(theme, tone, formatPercent(pctValue))}${resetStr}`;
@@ -278,6 +285,7 @@ function buildQuotaSegment(
 ): RenderedSegment | undefined {
 	if (!cfg.enabled || !snap.quota) return undefined;
 	const q: QuotaSnapshot = snap.quota;
+	if (!cfg.showRateLimits && q.kind === "rate_limit") return undefined;
 	const primary = pickMostConstrainedWindow(q.windows);
 
 	const iconTone = primary ? quotaSeverityColor(primary.remainingPercent) : "success";
@@ -294,9 +302,9 @@ function buildQuotaSegment(
 		.filter((s): s is string => s !== undefined);
 	const peersSuffix = peerParts.length > 0 ? `${renderSep(theme)}${peerParts.join(renderSep(theme))}` : "";
 
-	// Balance-only provider (e.g. DeepSeek ¥174.96, OpenRouter $11.55)
+	// Balance-only or spend-accrual-only provider (e.g. DeepSeek ¥174.96, OpenRouter $11.55, Baseten 1.2k/30d)
 	if (!primary && q.balance) {
-		const bTone = q.stale ? "dim" : balanceTone(q.balance);
+		const bTone = q.stale ? "dim" : balanceTone(q.balanceAmount ?? q.balance);
 		const balIcon = paintTone(theme, bTone === "text" ? "success" : bTone, ICONS.balance);
 		const balGap = iconGap(ICONS.balance);
 		const bal = paintTone(theme, bTone, q.balance);
@@ -322,7 +330,7 @@ function buildQuotaSegment(
 	);
 	const extras: string[] = [];
 	if (q.balance && visibleWindows.length === 1) {
-		const bTone = balanceTone(q.balance);
+		const bTone = balanceTone(q.balanceAmount ?? q.balance);
 		const balIconTone = bTone === "text" ? "syntaxString" : bTone;
 		const balTextTone = bTone === "text" ? "muted" : bTone;
 		extras.push(
@@ -344,7 +352,7 @@ function buildQuotaSegment(
 	const pctValue = cfg.display === "remaining" ? primary.remainingPercent : primary.usedPercent;
 	const minTone = quotaSeverityColor(primary.remainingPercent);
 	const minPct = paintTone(theme, minTone, formatPercent(pctValue));
-	const minReset = cfg.showResetTime ? formatResetCountdown(primary.resetsAtMs, snap.nowMs) : undefined;
+	const minReset = formatWindowReset(primary, cfg, snap.nowMs);
 	const minResetTone = quotaResetTone(primary.remainingPercent, primary.resetsAtMs, snap.nowMs);
 	const minimal = minReset
 		? `${icon}${quotaGap}${minPct} ${paintTone(theme, minResetTone, iconLabel(ICONS.reset, minReset))}`

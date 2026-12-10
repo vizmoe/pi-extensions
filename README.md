@@ -1,6 +1,6 @@
 # pi-extensions
 
-Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-works/pi-coding-agent` v1.8+):
+Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-works/pi-coding-agent` v1.9+):
 
 1. **`statusline`** (`extensions/statusline/index.ts`): Minimalist responsive multi-line statusline with native Magpie + built-in provider quotas, TTFT/execution supervision, pure-TS `.git` reader, and `pi-subagents` + `pi-btw` unified cost attribution.
 2. **`pi-btw`** (`extensions/btw/index.ts`): Prefix-sharing session fork & promotable dual-workspace sidechain (`/btw`, `/side`) with execution-boundary read-only gating, mid-execution fork surgery, tree-anchored persistence & search, `pi-subagents` promotion with worktree conflict protection, multi-model debate, and Pi fullscreen split-pane interaction.
@@ -28,7 +28,7 @@ Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-wor
 - **Context Window**: Dynamic severity color (`<60%` / `60–79%` / `≥80%`), micro progress bar, percentage, `used/window` token readout, branch compaction cycle count (`c2`, shown only when `≥1`), and live streaming context updates during active assistant generation.
 - **Native Quota & Reset Countdown**:
   - **Magpie native support**: Reads live quotas over Magpie's local gateway `GET /v1/magpie/quotas` with automatic `~/.config/magpie/quotas.json` + `served.json` fallback, `fs.watch` instant updates, multi-pool filtering (`agy-cli` / `antigravity`), and `group/*` last-served routing attribution.
-  - **Pi built-in providers**: Direct in-process HTTP fetch using Pi's `ModelRegistry` auth for `openai-codex`, `anthropic` (OAuth), `github-copilot`, `opencode-go`, `kimi-coding`, `zai`, `zai-coding-cn`, `minimax`, `minimax-cn`, `xai` (OAuth), `deepseek`, `openrouter`, `moonshotai`, `moonshotai-cn`, `mistral`, `vercel-ai-gateway`, `command-code`, and `baseten`, backed by a cross-process shared cache + singleflight fetch lease and focus-in revalidation (`stale-while-revalidate`).
+  - **Pi 1.9.0 built-in providers (Hybrid Quota Telemetry)**: Exhaustive Capability Matrix across all 44 built-in hosted providers (plus `llama.cpp`), combining direct in-process Active Polling (with GitHub Copilot Enterprise & regional OpenRouter URL support) and zero-overhead Passive in-band observation (`after_provider_response` IETF `RateLimit`/`RateLimit-Policy`, `anthropic-ratelimit-*`, `x-codex-*`, `x-ratelimit-*`, plus `google-ai-ultra` & spend-cap 429 capture), backed by Partition-Key per-file atomic caching with monotonic reset-epoch guards, singleflight fetch leases, status-aware Negative Caching, per-partition Circuit Breakers, and focus-in `stale-while-revalidate`.
   - Live auto-ticking reset countdown (`4d13h`, `3h15m`, `42m`) that triggers an automatic refresh when a window expires.
 - **Dedicated Telemetry, Execution Supervision & Spend Row (Auto-Collapsing)**:
   - **In-Flight Supervisory Execution (`execution`)**: While a run is active, replaces the stale `lastRound` slot in-place (zero horizontal jank) with a mutually exclusive high-level phase (`prefill`, `thinking`, `streaming`, `tool_exec`, `compacting`, `retrying`, `awaiting_input`), live 1-based agent-loop turn (`T1`, `T2`…), 1s live elapsed clock, parallel tool fan-out (`bash x2`) & `≥30s` amber hang timers, HTTP `429/5xx` retry backoff with `Retry-After` countdown, pending `steer`/`followUp` input mailbox counts, and in-flight tool error tallies.
@@ -81,6 +81,8 @@ Optional settings in `~/.pi/agent/settings.json` (or trusted project `.pi/settin
       "showBar": true,
       "barWidth": 6,
       "showResetTime": true,
+      "allowPrivateEndpoints": true,
+      "showRateLimits": true,
       "magpieUrl": null,
       "magpieRefreshSec": 60,
       "builtinRefreshSec": 180

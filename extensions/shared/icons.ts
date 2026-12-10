@@ -1,6 +1,7 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { type Color, mixColors } from "@earendil-works/pi-tui";
+import type { QuotaAmount } from "./format.ts";
 
 /**
  * Curated BMP Nerd Font icons (every glyph verified visibleWidth === 1 in pi-tui).
@@ -285,9 +286,38 @@ export function cacheHitRatioTone(ratio: number | undefined): SemanticTone {
 	return "muted";
 }
 
-/** Balance / credits text semantics when a numeric balance can be interpreted. */
-export function balanceTone(rawBalance: string | undefined): SemanticTone {
+/** Balance / credits text semantics: prefers structured `QuotaAmount`, falls back to legacy string parsing. */
+export function balanceTone(rawBalance: QuotaAmount | string | undefined): SemanticTone {
 	if (!rawBalance) return "text";
+
+	if (typeof rawBalance === "object") {
+		if (!Number.isFinite(rawBalance.amount)) return "text";
+		if (rawBalance.kind === "spend") {
+			if (rawBalance.limit !== undefined && Number.isFinite(rawBalance.limit) && rawBalance.limit > 0) {
+				const remainingPct = Math.max(
+					0,
+					Math.min(100, ((rawBalance.limit - rawBalance.amount) / rawBalance.limit) * 100),
+				);
+				return quotaSeverityColor(remainingPct);
+			}
+			return "text";
+		}
+		if (rawBalance.limit !== undefined && Number.isFinite(rawBalance.limit) && rawBalance.limit > 0) {
+			const remainingPct = Math.max(
+				0,
+				Math.min(100, ((rawBalance.limit - rawBalance.amount) / rawBalance.limit) * 100),
+			);
+			return quotaSeverityColor(remainingPct);
+		}
+		if (rawBalance.currency === "CNY") {
+			return rawBalance.amount <= 15 ? "error" : rawBalance.amount <= 50 ? "amber" : "success";
+		}
+		if (rawBalance.currency === "CREDITS") {
+			return rawBalance.amount <= 100 ? "error" : rawBalance.amount <= 1_000 ? "amber" : "text";
+		}
+		return rawBalance.amount <= 2 ? "error" : rawBalance.amount <= 10 ? "amber" : "success";
+	}
+
 	const trimmed = rawBalance.trim();
 
 	const cny = /^¥([\d,]+(?:\.\d+)?)/.exec(trimmed);

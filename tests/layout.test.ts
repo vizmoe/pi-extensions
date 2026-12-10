@@ -1174,4 +1174,42 @@ describe("responsive multi-line statusline layout", () => {
 		}
 		assert.match(stripVTControlCharacters(narrowLines[3]!), /\uF0AD {2}bash/);
 	});
+
+	it("renders passive rate-limit windows, respects showRateLimits=false, omits elapsed token_bucket countdowns, and colors structured balanceAmount", () => {
+		const rateSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			quota: {
+				source: "builtin",
+				providerId: "anthropic",
+				providerLabel: "claude",
+				kind: "rate_limit",
+				acquisition: "passive_headers",
+				windows: [
+					{
+						label: "tok",
+						usedPercent: 30,
+						remainingPercent: 70,
+						discipline: "token_bucket",
+						resetsAtMs: NOW - 5_000,
+					},
+				],
+				updatedAtMs: NOW - 10_000,
+			},
+		};
+
+		// Elapsed token_bucket omits misleading "now" reset tag
+		const shown = stripVTControlCharacters(renderStatusline(DARK_THEME, rateSnap, DEFAULT_CONFIG, 140)[0]!);
+		assert.match(shown, /claude tok/);
+		assert.doesNotMatch(shown, /\bnow\b/);
+
+		// showRateLimits: false suppresses passive rate_limit segments cleanly
+		const hiddenCfg = { ...DEFAULT_CONFIG, quota: { ...DEFAULT_CONFIG.quota, showRateLimits: false } };
+		const hidden = stripVTControlCharacters(renderStatusline(DARK_THEME, rateSnap, hiddenCfg, 140)[0]!);
+		assert.doesNotMatch(hidden, /claude tok/);
+
+		// Structured spend counter without cap stays neutral ("text"), never false error
+		assert.equal(balanceTone({ amount: 0.5, currency: "USD", period: "d", kind: "spend" }), "text");
+		assert.equal(balanceTone({ amount: 4.5, limit: 50, currency: "USD", kind: "spend" }), "success");
+		assert.equal(balanceTone({ amount: 46, limit: 50, currency: "USD", kind: "spend" }), "error");
+	});
 });

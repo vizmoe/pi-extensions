@@ -1,13 +1,48 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { formatCompactNumber } from "../format.ts";
-import type { QuotaSnapshot, QuotaWindow } from "../types.ts";
+import { formatQuotaAmount } from "../format.ts";
+import type {
+	QuotaAmount,
+	QuotaAuthMode,
+	QuotaCurrency,
+	QuotaFailureKind,
+	QuotaSnapshot,
+	QuotaWindow,
+	QuotaWindowDiscipline,
+} from "../types.ts";
+import { getProviderShortLabel, supportsActiveBuiltinQuota, supportsBuiltinQuota } from "./capabilities.ts";
+import { parseRetryAfterSeconds } from "./passive.ts";
+import { fingerprintSecret } from "./resilience.ts";
 
-interface BuiltinRequestAuth {
+export { supportsBuiltinQuota };
+
+export interface BuiltinRequestAuth {
+	authMode: QuotaAuthMode;
 	apiKey?: string;
 	headers: Record<string, string>;
 	baseUrl?: string;
+	credentialFingerprint?: string;
 }
+
+export type BuiltinFetchOutcome =
+	| { status: "ok"; snapshot: QuotaSnapshot; authMode: QuotaAuthMode; credentialFingerprint?: string }
+	| { status: "unsupported"; reason: string; authMode: QuotaAuthMode; credentialFingerprint?: string }
+	| {
+			status: "schema_drift";
+			httpStatus: number;
+			reason: string;
+			authMode: QuotaAuthMode;
+			credentialFingerprint?: string;
+	  }
+	| {
+			status: "error";
+			kind: QuotaFailureKind;
+			httpStatus?: number;
+			retryAfterMs?: number;
+			message: string;
+			authMode: QuotaAuthMode;
+			credentialFingerprint?: string;
+	  };
 
 const DEFAULT_TIMEOUT_MS = 6_000;
 
@@ -17,29 +52,16 @@ const XAI_CLIENT_HEADERS: Readonly<Record<string, string>> = {
 	"x-grok-client-mode": "interactive",
 };
 
-const SUPPORTED_BUILTIN_PROVIDERS = new Set<string>([
-	"openai-codex",
-	"anthropic",
-	"github-copilot",
-	"opencode-go",
-	"kimi-coding",
-	"zai",
-	"zai-coding-cn",
-	"minimax",
-	"minimax-cn",
-	"xai",
-	"deepseek",
-	"openrouter",
-	"moonshotai",
-	"moonshotai-cn",
-	"mistral",
-	"vercel-ai-gateway",
-	"command-code",
-	"baseten",
-]);
+class UpstreamHttpError extends Error {
+	readonly httpStatus: number;
+	readonly retryAfterMs?: number;
 
-export function supportsBuiltinQuota(providerId: string | undefined): boolean {
-	return providerId !== undefined && SUPPORTED_BUILTIN_PROVIDERS.has(providerId);
+	constructor(httpStatus: number, retryAfterMs?: number) {
+		super(`HTTP ${httpStatus}`);
+		this.name = "UpstreamHttpError";
+		this.httpStatus = httpStatus;
+		this.retryAfterMs = retryAfterMs;
+	}
 }
 
 function asObj(value: unknown): Record<string, unknown> | undefined {
@@ -63,6 +85,15 @@ function asStr(value: unknown): string | undefined {
 
 function clampPct(value: number): number {
 	return Math.max(0, Math.min(100, value));
+}
+
+function normalizeCurrency(raw: string | undefined, fallback: QuotaCurrency = "USD"): QuotaCurrency {
+	const upper = raw?.trim().toUpperCase();
+	if (upper === "CNY" || upper === "RMB") return "CNY";
+	if (upper === "EUR") return "EUR";
+	if (upper === "GBP") return "GBP";
+	if (upper === "USD") return "USD";
+	return fallback;
 }
 
 function parseTimestampMs(value: unknown): number | undefined {
@@ -89,19 +120,37 @@ function windowLabelFromSeconds(seconds: number | undefined, fallback: string): 
 	return `${days}d`;
 }
 
-function makeWindow(label: string, usedPercent: number, resetsAtMs?: number): QuotaWindow {
+function makeWindow(
+	label: string,
+	usedPercent: number,
+	resetsAtMs?: number,
+	discipline: QuotaWindowDiscipline = "rolling",
+): QuotaWindow {
 	const used = clampPct(usedPercent);
 	return {
 		label,
 		usedPercent: used,
 		remainingPercent: clampPct(100 - used),
+		discipline,
 		...(resetsAtMs !== undefined ? { resetsAtMs } : {}),
 	};
 }
 
-function formatMoney(amount: number, currency: string): string {
-	const symbol = currency === "CNY" ? "¥" : currency === "EUR" ? "€" : currency === "GBP" ? "£" : "$";
-	return `${symbol}${amount.toFixed(2)}`;
+function classifyHttpError(httpStatus: number): QuotaFailureKind {
+	if (httpStatus === 401) return "auth_error";
+	if (httpStatus === 403) return "forbidden";
+	if (httpStatus === 404 || httpStatus === 410) return "not_found";
+	if (httpStatus === 429) return "rate_limited";
+	if (httpStatus >= 500) return "transient";
+	return "transient";
+}
+
+function headersToLowerRecord(headers: Headers): Record<string, string> {
+	const out: Record<string, string> = {};
+	headers.forEach((value, key) => {
+		out[key.toLowerCase()] = value;
+	});
+	return out;
 }
 
 async function fetchJson(
@@ -118,7 +167,8 @@ async function fetchJson(
 		redirect: "error",
 	});
 	if (!res.ok) {
-		throw new Error(`HTTP ${res.status}`);
+		const retrySec = parseRetryAfterSeconds(headersToLowerRecord(res.headers), Date.now());
+		throw new UpstreamHttpError(res.status, retrySec !== undefined ? Math.round(retrySec * 1_000) : undefined);
 	}
 	return res.json();
 }
@@ -142,35 +192,97 @@ function bearerHeaders(auth: BuiltinRequestAuth, extra?: Record<string, string>)
 	return headers;
 }
 
-async function resolveAuth(registry: ModelRegistry, model: Model<Api>): Promise<BuiltinRequestAuth | undefined> {
+/** Resolve GitHub Copilot user entitlement endpoint (Enterprise domain aware). */
+export function resolveCopilotUserEndpoint(baseUrl: string | undefined): string {
+	if (baseUrl) {
+		try {
+			const host = new URL(baseUrl).hostname.toLowerCase();
+			if (host && !host.endsWith("githubcopilot.com") && host !== "api.github.com") {
+				const apiHost = host.startsWith("api.") ? host : `api.${host}`;
+				return `https://${apiHost}/copilot_internal/user`;
+			}
+		} catch {
+			// Fall back to github.com
+		}
+	}
+	return "https://api.github.com/copilot_internal/user";
+}
+
+/** Resolve OpenRouter key endpoint while honoring regional hosts (e.g. `https://us.openrouter.ai/api/v1`). */
+export function resolveOpenRouterKeyEndpoint(baseUrl: string | undefined): string {
+	if (baseUrl) {
+		try {
+			const parsed = new URL(baseUrl);
+			const host = parsed.hostname.toLowerCase();
+			if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) {
+				const cleanPath = parsed.pathname.replace(/\/+$/u, "");
+				const prefix = cleanPath.endsWith("/api/v1") ? cleanPath : "/api/v1";
+				return `${parsed.origin}${prefix}/key`;
+			}
+		} catch {
+			// Fall back to default OpenRouter origin
+		}
+	}
+	return "https://openrouter.ai/api/v1/key";
+}
+
+/** Detect the active auth mode synchronously when possible. */
+export function detectModelAuthMode(registry: ModelRegistry, model: Model<Api>): QuotaAuthMode {
+	try {
+		if (typeof registry.isUsingOAuth === "function" && registry.isUsingOAuth(model)) {
+			return "oauth";
+		}
+	} catch {
+		// ignore
+	}
+	if (model.provider === "amazon-bedrock" || model.provider === "google-vertex") {
+		return "ambient";
+	}
+	return "api_key";
+}
+
+export async function resolveBuiltinRequestAuth(
+	registry: ModelRegistry,
+	model: Model<Api>,
+): Promise<BuiltinRequestAuth | undefined> {
+	const authMode = detectModelAuthMode(registry, model);
 	const result = await registry.getApiKeyAndHeaders(model);
 	if (result.ok) {
 		const cleanHeaders: Record<string, string> = {};
 		for (const [k, v] of Object.entries(result.headers ?? {})) {
 			if (typeof v === "string") cleanHeaders[k] = v;
 		}
-		return {
+		const auth: BuiltinRequestAuth = {
+			authMode,
 			apiKey: result.apiKey,
 			headers: cleanHeaders,
 			baseUrl: result.baseUrl ?? model.baseUrl,
 		};
+		const secret = extractBearer(auth);
+		if (secret) auth.credentialFingerprint = fingerprintSecret(secret);
+		return auth;
 	}
 
+	if (typeof registry.getProviderAuth !== "function") return undefined;
 	const providerAuth = await registry.getProviderAuth(model.provider);
 	if (!providerAuth) return undefined;
 	const cleanHeaders: Record<string, string> = {};
 	for (const [k, v] of Object.entries(providerAuth.auth.headers ?? {})) {
 		if (typeof v === "string") cleanHeaders[k] = v;
 	}
-	return {
+	const auth: BuiltinRequestAuth = {
+		authMode,
 		apiKey: providerAuth.auth.apiKey,
 		headers: cleanHeaders,
 		baseUrl: providerAuth.auth.baseUrl ?? model.baseUrl,
 	};
+	const secret = extractBearer(auth);
+	if (secret) auth.credentialFingerprint = fingerprintSecret(secret);
+	return auth;
 }
 
 // ---------------------------------------------------------------------------
-// Pure payload parsers (exported for deterministic unit testing)
+// Pure Anti-Corruption Layer payload parsers (exported for deterministic unit & contract testing)
 // ---------------------------------------------------------------------------
 
 export function parseCodexQuota(payload: unknown, nowMs: number): QuotaSnapshot | undefined {
@@ -185,14 +297,17 @@ export function parseCodexQuota(payload: unknown, nowMs: number): QuotaSnapshot 
 		if (used === undefined) return;
 		const label = windowLabelFromSeconds(asNum(win?.limit_window_seconds), fallback);
 		const resetsAtMs = parseTimestampMs(win?.reset_at);
-		windows.push(makeWindow(label, used, resetsAtMs));
+		windows.push(makeWindow(label, used, resetsAtMs, "rolling"));
 	};
 	addSlot(rateLimit?.primary_window, "5h");
 	addSlot(rateLimit?.secondary_window, "7d");
 
 	const credits = asObj(root.credits);
 	const creditBal = asNum(credits?.balance);
-	const balance = creditBal !== undefined ? formatCompactNumber(creditBal) : undefined;
+	const balanceAmount: QuotaAmount | undefined =
+		creditBal !== undefined ? { amount: creditBal, currency: "CREDITS", kind: "balance" } : undefined;
+	const balance = balanceAmount ? formatQuotaAmount(balanceAmount) : undefined;
+
 	const resetCreditsObj = asObj(root.rate_limit_reset_credits);
 	const resetCards = asNum(resetCreditsObj?.available_count);
 	let resetCardExpiresAtMs: number | undefined;
@@ -216,14 +331,18 @@ export function parseCodexQuota(payload: unknown, nowMs: number): QuotaSnapshot 
 	}
 	const plan = asStr(root.plan_type);
 
-	if (windows.length === 0 && !balance) return undefined;
+	if (windows.length === 0 && !balanceAmount) return undefined;
 	return {
 		source: "builtin",
 		providerId: "openai-codex",
-		providerLabel: "codex",
+		providerLabel: getProviderShortLabel("openai-codex"),
+		kind: windows.length > 0 && balanceAmount ? "hybrid" : windows.length > 0 ? "window_allowance" : "prepaid_balance",
+		acquisition: "active_poll",
+		stability: "private_undocumented",
 		...(plan ? { plan } : {}),
 		windows,
 		...(balance ? { balance } : {}),
+		...(balanceAmount ? { balanceAmount } : {}),
 		...(resetCards !== undefined && resetCards > 0 ? { resetCards } : {}),
 		...(resetCardExpiresAtMs !== undefined ? { resetCardExpiresAtMs } : {}),
 		updatedAtMs: nowMs,
@@ -239,31 +358,41 @@ export function parseAnthropicQuota(payload: unknown, nowMs: number): QuotaSnaps
 		const obj = asObj(raw);
 		const util = asNum(obj?.utilization);
 		if (util === undefined) return;
-		windows.push(makeWindow(label, util, parseTimestampMs(obj?.resets_at)));
+		windows.push(makeWindow(label, util, parseTimestampMs(obj?.resets_at), "rolling"));
 	};
 	addBucket(root.five_hour, "5h");
 	addBucket(root.seven_day, "7d");
 
-	let balance: string | undefined;
+	let balanceAmount: QuotaAmount | undefined;
 	const extra = asObj(root.extra_usage);
 	if (extra && extra.is_enabled === true) {
 		const used = asNum(extra.used_credits);
 		const limit = asNum(extra.monthly_limit);
 		const decimals = asNum(extra.decimal_places) ?? 2;
-		const currency = asStr(extra.currency) ?? "USD";
+		const currency = normalizeCurrency(asStr(extra.currency), "USD");
 		if (used !== undefined && limit !== undefined && limit > 0) {
 			const scale = 10 ** decimals;
-			balance = `${formatMoney(used / scale, currency)}/${formatMoney(limit / scale, currency)}`;
+			balanceAmount = {
+				amount: used / scale,
+				limit: limit / scale,
+				currency,
+				kind: "spend",
+			};
 		}
 	}
+	const balance = balanceAmount ? formatQuotaAmount(balanceAmount) : undefined;
 
-	if (windows.length === 0 && !balance) return undefined;
+	if (windows.length === 0 && !balanceAmount) return undefined;
 	return {
 		source: "builtin",
 		providerId: "anthropic",
-		providerLabel: "claude",
+		providerLabel: getProviderShortLabel("anthropic"),
+		kind: windows.length > 0 && balanceAmount ? "hybrid" : windows.length > 0 ? "window_allowance" : "spend_accrual",
+		acquisition: "active_poll",
+		stability: "private_undocumented",
 		windows,
 		...(balance ? { balance } : {}),
+		...(balanceAmount ? { balanceAmount } : {}),
 		updatedAtMs: nowMs,
 	};
 }
@@ -282,23 +411,23 @@ export function parseGitHubCopilotQuota(payload: unknown, nowMs: number): QuotaS
 
 	if (premium) {
 		if (premium.unlimited === true) {
-			windows.push(makeWindow("1M", 0, resetsAtMs));
+			windows.push(makeWindow("1M", 0, resetsAtMs, "fixed"));
 		} else {
 			const entitlement = asNum(premium.entitlement);
 			const remaining = asNum(premium.remaining) ?? asNum(premium.quota_remaining);
 			const pctRemaining = asNum(premium.percent_remaining);
 			if (pctRemaining !== undefined) {
-				windows.push(makeWindow("1M", 100 - pctRemaining, resetsAtMs));
+				windows.push(makeWindow("1M", 100 - pctRemaining, resetsAtMs, "fixed"));
 			} else if (entitlement !== undefined && entitlement > 0 && remaining !== undefined) {
 				const usedPct = ((entitlement - Math.max(0, remaining)) / entitlement) * 100;
-				windows.push(makeWindow("1M", usedPct, resetsAtMs));
+				windows.push(makeWindow("1M", usedPct, resetsAtMs, "fixed"));
 			}
 		}
 	} else {
 		const remaining = asNum(asObj(root.limited_user_quotas)?.chat);
 		const entitlement = asNum(asObj(root.monthly_quotas)?.chat);
 		if (entitlement !== undefined && entitlement > 0 && remaining !== undefined) {
-			windows.push(makeWindow("1M", ((entitlement - Math.max(0, remaining)) / entitlement) * 100, resetsAtMs));
+			windows.push(makeWindow("1M", ((entitlement - Math.max(0, remaining)) / entitlement) * 100, resetsAtMs, "fixed"));
 		}
 	}
 
@@ -306,7 +435,10 @@ export function parseGitHubCopilotQuota(payload: unknown, nowMs: number): QuotaS
 	return {
 		source: "builtin",
 		providerId: "github-copilot",
-		providerLabel: "copilot",
+		providerLabel: getProviderShortLabel("github-copilot"),
+		kind: "window_allowance",
+		acquisition: "active_poll",
+		stability: "private_undocumented",
 		plan: asStr(root.copilot_plan),
 		windows,
 		updatedAtMs: nowMs,
@@ -319,22 +451,25 @@ export function parseOpenCodeGoQuota(payload: unknown, nowMs: number): QuotaSnap
 	if (!usage) return undefined;
 
 	const windows: QuotaWindow[] = [];
-	const slots: Array<[string, string]> = [
-		["rolling", "5h"],
-		["weekly", "7d"],
-		["monthly", "1M"],
+	const slots: Array<[string, string, QuotaWindowDiscipline]> = [
+		["rolling", "5h", "rolling"],
+		["weekly", "7d", "rolling"],
+		["monthly", "1M", "fixed"],
 	];
-	for (const [key, label] of slots) {
+	for (const [key, label, discipline] of slots) {
 		const raw = asObj(usage[key]);
 		const pct = asNum(raw?.percent);
 		if (pct === undefined) continue;
-		windows.push(makeWindow(label, pct, parseTimestampMs(raw?.resetsAt)));
+		windows.push(makeWindow(label, pct, parseTimestampMs(raw?.resetsAt), discipline));
 	}
 	if (windows.length === 0) return undefined;
 	return {
 		source: "builtin",
 		providerId: "opencode-go",
-		providerLabel: "opencode-go",
+		providerLabel: getProviderShortLabel("opencode-go"),
+		kind: "window_allowance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows,
 		updatedAtMs: nowMs,
 	};
@@ -345,7 +480,7 @@ export function parseKimiCodingQuota(payload: unknown, nowMs: number): QuotaSnap
 	if (!root) return undefined;
 
 	const windows: QuotaWindow[] = [];
-	const parseDetail = (raw: unknown, label: string) => {
+	const parseDetail = (raw: unknown, label: string, discipline: QuotaWindowDiscipline) => {
 		const row = asObj(raw);
 		if (!row) return;
 		const limit = asNum(row.limit);
@@ -354,7 +489,7 @@ export function parseKimiCodingQuota(payload: unknown, nowMs: number): QuotaSnap
 		const remaining = asNum(row.remaining);
 		const resolvedUsed = used ?? (remaining !== undefined ? Math.max(0, limit - remaining) : 0);
 		const resetsAtMs = parseTimestampMs(row.resetTime) ?? parseTimestampMs(row.resetsAt);
-		windows.push(makeWindow(label, (resolvedUsed / limit) * 100, resetsAtMs));
+		windows.push(makeWindow(label, (resolvedUsed / limit) * 100, resetsAtMs, discipline));
 	};
 
 	if (Array.isArray(root.limits)) {
@@ -369,26 +504,26 @@ export function parseKimiCodingQuota(payload: unknown, nowMs: number): QuotaSnap
 				else if (unit.includes("HOUR")) label = `${dur}h`;
 				else if (unit.includes("DAY")) label = `${dur}d`;
 			}
-			parseDetail(obj?.detail, label);
+			parseDetail(obj?.detail, label, "rolling");
 		}
 	}
-	if (root.usage) parseDetail(root.usage, "7d");
+	if (root.usage) parseDetail(root.usage, "7d", "rolling");
 
 	const usages = asObj(root.usages);
 	if (windows.length === 0 && usages) {
-		const map: Array<[string, string]> = [
-			["limit_5h", "5h"],
-			["limit_week", "7d"],
-			["limit_7d", "7d"],
-			["limit_month_total", "1M"],
+		const map: Array<[string, string, QuotaWindowDiscipline]> = [
+			["limit_5h", "5h", "rolling"],
+			["limit_week", "7d", "rolling"],
+			["limit_7d", "7d", "rolling"],
+			["limit_month_total", "1M", "fixed"],
 		];
-		for (const [key, label] of map) {
+		for (const [key, label, discipline] of map) {
 			const ratio = asObj(usages[key]);
 			if (!ratio) continue;
 			const used = asNum(ratio.used);
 			const limit = asNum(ratio.limit);
 			if (used !== undefined && limit !== undefined && limit > 0) {
-				windows.push(makeWindow(label, (used / limit) * 100, parseTimestampMs(ratio.reset_at)));
+				windows.push(makeWindow(label, (used / limit) * 100, parseTimestampMs(ratio.reset_at), discipline));
 			}
 		}
 	}
@@ -397,7 +532,10 @@ export function parseKimiCodingQuota(payload: unknown, nowMs: number): QuotaSnap
 	return {
 		source: "builtin",
 		providerId: "kimi-coding",
-		providerLabel: "kimi",
+		providerLabel: getProviderShortLabel("kimi-coding"),
+		kind: "window_allowance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows,
 		updatedAtMs: nowMs,
 	};
@@ -423,14 +561,17 @@ export function parseZaiQuota(providerId: string, payload: unknown, nowMs: numbe
 		if (usedPct === undefined) continue;
 
 		const label = unit === 3 ? `${num}h` : unit === 6 ? `${num * 7}d` : "win";
-		windows.push(makeWindow(label, usedPct, parseTimestampMs(item.nextResetTime)));
+		windows.push(makeWindow(label, usedPct, parseTimestampMs(item.nextResetTime), "rolling"));
 	}
 
 	if (windows.length === 0) return undefined;
 	return {
 		source: "builtin",
 		providerId,
-		providerLabel: "zai",
+		providerLabel: getProviderShortLabel(providerId),
+		kind: "window_allowance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		plan: asStr(data.level),
 		windows,
 		updatedAtMs: nowMs,
@@ -446,16 +587,21 @@ export function parseMiniMaxQuota(
 	const root = asObj(payload);
 	if (!root) return undefined;
 
-	const currency = providerId === "minimax-cn" ? "CNY" : "USD";
+	const currency: QuotaCurrency = providerId === "minimax-cn" ? "CNY" : "USD";
 	if (kind === "account-balance") {
 		const avail = asNum(root.available_amount) ?? asNum(root.cash_balance);
 		if (avail === undefined) return undefined;
+		const balanceAmount: QuotaAmount = { amount: avail, currency, kind: "balance" };
 		return {
 			source: "builtin",
 			providerId,
-			providerLabel: "minimax",
+			providerLabel: getProviderShortLabel(providerId),
+			kind: "prepaid_balance",
+			acquisition: "active_poll",
+			stability: "public_api",
 			windows: [],
-			balance: formatMoney(avail, currency),
+			balance: formatQuotaAmount(balanceAmount),
+			balanceAmount,
 			updatedAtMs: nowMs,
 		};
 	}
@@ -471,9 +617,9 @@ export function parseMiniMaxQuota(
 		const total = asNum(row[totalField]);
 		const resetsAtMs = parseTimestampMs(row[endField]);
 		if (remPct !== undefined) {
-			windows.push(makeWindow(label, 100 - remPct, resetsAtMs));
+			windows.push(makeWindow(label, 100 - remPct, resetsAtMs, "rolling"));
 		} else if (total !== undefined && total > 0 && remCount !== undefined) {
-			windows.push(makeWindow(label, ((total - remCount) / total) * 100, resetsAtMs));
+			windows.push(makeWindow(label, ((total - remCount) / total) * 100, resetsAtMs, "rolling"));
 		}
 	};
 	addSlot(
@@ -495,7 +641,10 @@ export function parseMiniMaxQuota(
 	return {
 		source: "builtin",
 		providerId,
-		providerLabel: "minimax",
+		providerLabel: getProviderShortLabel(providerId),
+		kind: "window_allowance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows,
 		updatedAtMs: nowMs,
 	};
@@ -505,15 +654,20 @@ export function parseDeepSeekBalance(payload: unknown, nowMs: number): QuotaSnap
 	const root = asObj(payload);
 	if (!root || !Array.isArray(root.balance_infos) || root.balance_infos.length === 0) return undefined;
 	const first = asObj(root.balance_infos[0]);
-	const currency = asStr(first?.currency) ?? "USD";
+	const currency = normalizeCurrency(asStr(first?.currency), "USD");
 	const total = asNum(first?.total_balance);
 	if (total === undefined) return undefined;
+	const balanceAmount: QuotaAmount = { amount: total, currency, kind: "balance" };
 	return {
 		source: "builtin",
 		providerId: "deepseek",
-		providerLabel: "deepseek",
+		providerLabel: getProviderShortLabel("deepseek"),
+		kind: "prepaid_balance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows: [],
-		balance: formatMoney(total, currency),
+		balance: formatQuotaAmount(balanceAmount),
+		balanceAmount,
 		updatedAtMs: nowMs,
 	};
 }
@@ -528,20 +682,41 @@ export function parseOpenRouterKey(payload: unknown, nowMs: number): QuotaSnapsh
 	if (limit !== undefined && limit > 0 && remaining !== undefined) {
 		const period = asStr(data.limit_reset)?.toLowerCase();
 		const label = period === "daily" ? "1d" : period === "weekly" ? "7d" : period === "monthly" ? "1M" : "key";
-		windows.push(makeWindow(label, ((limit - remaining) / limit) * 100));
+		const discipline: QuotaWindowDiscipline = period === "daily" || period === "monthly" ? "fixed" : "rolling";
+		windows.push(makeWindow(label, ((limit - remaining) / limit) * 100, undefined, discipline));
 	}
 
-	const balance = remaining !== undefined ? formatMoney(remaining, "USD") : undefined;
-	const daily = asNum(data.usage_daily);
-	const fallbackBalance = !balance && daily !== undefined ? `${formatMoney(daily, "USD")}/d` : balance;
+	let balanceAmount: QuotaAmount | undefined;
+	if (remaining !== undefined) {
+		balanceAmount = { amount: remaining, currency: "USD", kind: "balance" };
+	} else {
+		const daily = asNum(data.usage_daily);
+		if (daily !== undefined) {
+			balanceAmount = { amount: daily, currency: "USD", period: "d", kind: "spend" };
+		}
+	}
+	const balance = balanceAmount ? formatQuotaAmount(balanceAmount) : undefined;
 
-	if (windows.length === 0 && !fallbackBalance) return undefined;
+	if (windows.length === 0 && !balanceAmount) return undefined;
+	const kind =
+		windows.length > 0 && balanceAmount
+			? "hybrid"
+			: windows.length > 0
+				? "window_allowance"
+				: balanceAmount?.kind === "spend"
+					? "spend_accrual"
+					: "prepaid_balance";
+
 	return {
 		source: "builtin",
 		providerId: "openrouter",
-		providerLabel: "openrouter",
+		providerLabel: getProviderShortLabel("openrouter"),
+		kind,
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows,
-		...(fallbackBalance ? { balance: fallbackBalance } : {}),
+		...(balance ? { balance } : {}),
+		...(balanceAmount ? { balanceAmount } : {}),
 		updatedAtMs: nowMs,
 	};
 }
@@ -554,12 +729,21 @@ export function parseMoonshotBalance(
 	const data = asObj(asObj(payload)?.data);
 	const avail = asNum(data?.available_balance);
 	if (avail === undefined) return undefined;
+	const balanceAmount: QuotaAmount = {
+		amount: avail,
+		currency: providerId === "moonshotai-cn" ? "CNY" : "USD",
+		kind: "balance",
+	};
 	return {
 		source: "builtin",
 		providerId,
-		providerLabel: "moonshot",
+		providerLabel: getProviderShortLabel(providerId),
+		kind: "prepaid_balance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows: [],
-		balance: formatMoney(avail, providerId === "moonshotai-cn" ? "CNY" : "USD"),
+		balance: formatQuotaAmount(balanceAmount),
+		balanceAmount,
 		updatedAtMs: nowMs,
 	};
 }
@@ -572,26 +756,32 @@ export function parseXaiBilling(payload: unknown, tier: unknown, nowMs: number):
 	const resetsAtMs = parseTimestampMs(config.billingPeriodEnd) ?? parseTimestampMs(asObj(config.currentPeriod)?.end);
 	const pct = asNum(config.creditUsagePercent);
 	if (pct !== undefined) {
-		windows.push(makeWindow("plan", pct, resetsAtMs));
+		windows.push(makeWindow("plan", pct, resetsAtMs, "fixed"));
 	} else {
 		const limit = asNum(config.monthlyLimit);
 		const used = asNum(config.used);
 		if (limit !== undefined && limit > 0 && used !== undefined) {
-			windows.push(makeWindow("1M", (used / limit) * 100, resetsAtMs));
+			windows.push(makeWindow("1M", (used / limit) * 100, resetsAtMs, "fixed"));
 		}
 	}
 
 	const prepaid = asNum(config.prepaidBalance);
-	const balance = prepaid !== undefined ? formatMoney(prepaid / 100, "USD") : undefined;
-	if (windows.length === 0 && !balance) return undefined;
+	const balanceAmount: QuotaAmount | undefined =
+		prepaid !== undefined ? { amount: prepaid / 100, currency: "USD", kind: "balance" } : undefined;
+	const balance = balanceAmount ? formatQuotaAmount(balanceAmount) : undefined;
+	if (windows.length === 0 && !balanceAmount) return undefined;
 
 	return {
 		source: "builtin",
 		providerId: "xai",
-		providerLabel: "xai",
+		providerLabel: getProviderShortLabel("xai"),
+		kind: windows.length > 0 && balanceAmount ? "hybrid" : windows.length > 0 ? "window_allowance" : "prepaid_balance",
+		acquisition: "active_poll",
+		stability: "private_undocumented",
 		plan: asStr(tier),
 		windows,
 		...(balance ? { balance } : {}),
+		...(balanceAmount ? { balanceAmount } : {}),
 		updatedAtMs: nowMs,
 	};
 }
@@ -600,45 +790,17 @@ export function parseVercelGatewayCredits(payload: unknown, nowMs: number): Quot
 	const root = asObj(payload);
 	const bal = asNum(root?.balance);
 	if (bal === undefined) return undefined;
+	const balanceAmount: QuotaAmount = { amount: bal, currency: "USD", kind: "balance" };
 	return {
 		source: "builtin",
 		providerId: "vercel-ai-gateway",
-		providerLabel: "vercel",
+		providerLabel: getProviderShortLabel("vercel-ai-gateway"),
+		kind: "prepaid_balance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows: [],
-		balance: formatMoney(bal, "USD"),
-		updatedAtMs: nowMs,
-	};
-}
-
-export function parseCommandCodeCredits(payload: unknown, nowMs: number): QuotaSnapshot | undefined {
-	const root = asObj(payload);
-	if (!root) return undefined;
-	const windows: QuotaWindow[] = [];
-	const limits = asObj(root.windowLimits);
-	const addWin = (raw: unknown, label: string) => {
-		const obj = asObj(raw);
-		if (!obj) return;
-		const pct = asNum(obj.percentUsed) ?? asNum(obj.percentage);
-		const used = asNum(obj.used);
-		const limit = asNum(obj.limit);
-		const usedPct = pct ?? (used !== undefined && limit !== undefined && limit > 0 ? (used / limit) * 100 : undefined);
-		if (usedPct !== undefined) {
-			windows.push(makeWindow(label, usedPct, parseTimestampMs(obj.resetAt ?? obj.resetsAt)));
-		}
-	};
-	addWin(limits?.fiveHour, "5h");
-	addWin(limits?.weekly, "7d");
-
-	const rem = asNum(asObj(root.credits)?.monthlyCredits);
-	const balance = rem !== undefined ? formatMoney(rem, "USD") : undefined;
-	if (windows.length === 0 && !balance) return undefined;
-
-	return {
-		source: "builtin",
-		providerId: "command-code",
-		providerLabel: "cmdcode",
-		windows,
-		...(balance ? { balance } : {}),
+		balance: formatQuotaAmount(balanceAmount),
+		balanceAmount,
 		updatedAtMs: nowMs,
 	};
 }
@@ -656,18 +818,24 @@ export function parseMistralQuota(
 	const used = asNum(budget?.current_usage) ?? asNum(budget?.used);
 	const resetsAtMs = parseTimestampMs(sub?.current_period_end);
 	if (limit !== undefined && limit > 0 && used !== undefined) {
-		windows.push(makeWindow("1M", (used / limit) * 100, resetsAtMs));
+		windows.push(makeWindow("1M", (used / limit) * 100, resetsAtMs, "fixed"));
 	}
 	const remaining = limit !== undefined && used !== undefined ? Math.max(0, limit - used) : undefined;
-	const balance = remaining !== undefined ? formatMoney(remaining, "USD") : undefined;
-	if (windows.length === 0 && !balance) return undefined;
+	const balanceAmount: QuotaAmount | undefined =
+		remaining !== undefined ? { amount: remaining, currency: "USD", kind: "balance" } : undefined;
+	const balance = balanceAmount ? formatQuotaAmount(balanceAmount) : undefined;
+	if (windows.length === 0 && !balanceAmount) return undefined;
 
 	return {
 		source: "builtin",
 		providerId: "mistral",
-		providerLabel: "mistral",
+		providerLabel: getProviderShortLabel("mistral"),
+		kind: windows.length > 0 && balanceAmount ? "hybrid" : windows.length > 0 ? "window_allowance" : "prepaid_balance",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows,
 		...(balance ? { balance } : {}),
+		...(balanceAmount ? { balanceAmount } : {}),
 		updatedAtMs: nowMs,
 	};
 }
@@ -676,100 +844,101 @@ export function parseBasetenUsage(payload: unknown, nowMs: number): QuotaSnapsho
 	const root = asObj(payload);
 	const used = asNum(root?.credits_used);
 	if (used === undefined) return undefined;
+	const balanceAmount: QuotaAmount = { amount: used, currency: "CREDITS", period: "30d", kind: "spend" };
 	return {
 		source: "builtin",
 		providerId: "baseten",
-		providerLabel: "baseten",
+		providerLabel: getProviderShortLabel("baseten"),
+		kind: "spend_accrual",
+		acquisition: "active_poll",
+		stability: "public_api",
 		windows: [],
-		balance: `${formatCompactNumber(used)}/30d`,
+		balance: formatQuotaAmount(balanceAmount),
+		balanceAmount,
 		updatedAtMs: nowMs,
 	};
 }
 
 // ---------------------------------------------------------------------------
-// Live HTTP dispatcher for Pi 1.8.0 built-in providers
+// Live HTTP Active Dispatcher for Pi 1.9.0 built-in providers
 // ---------------------------------------------------------------------------
 
-export async function fetchBuiltinProviderQuota(
-	registry: ModelRegistry,
-	model: Model<Api>,
+async function dispatchActiveFetch(
+	providerId: string,
+	auth: BuiltinRequestAuth,
 	signal: AbortSignal,
-	nowMs = Date.now(),
-): Promise<QuotaSnapshot | undefined> {
-	const providerId = model.provider;
-	if (!supportsBuiltinQuota(providerId)) return undefined;
-
-	const auth = await resolveAuth(registry, model);
-	if (!auth) return undefined;
-
+	nowMs: number,
+): Promise<{ parsed: QuotaSnapshot | undefined; reason?: string }> {
 	switch (providerId) {
 		case "openai-codex": {
 			const payload = await fetchJson("https://chatgpt.com/backend-api/wham/usage", bearerHeaders(auth), signal);
-			return parseCodexQuota(payload, nowMs);
+			return { parsed: parseCodexQuota(payload, nowMs) };
 		}
 		case "anthropic": {
-			if (!registry.isUsingOAuth(model)) return undefined;
+			if (auth.authMode !== "oauth") return { parsed: undefined, reason: "anthropic active poll requires OAuth" };
 			const token = extractBearer(auth);
-			if (!token) return undefined;
+			if (!token) return { parsed: undefined, reason: "missing OAuth bearer token" };
 			const payload = await fetchJson(
 				"https://api.anthropic.com/api/oauth/usage",
 				{ Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" },
 				signal,
 			);
-			return parseAnthropicQuota(payload, nowMs);
+			return { parsed: parseAnthropicQuota(payload, nowMs) };
 		}
 		case "github-copilot": {
-			const payload = await fetchJson("https://api.github.com/copilot_internal/user", bearerHeaders(auth), signal);
-			return parseGitHubCopilotQuota(payload, nowMs);
+			const url = resolveCopilotUserEndpoint(auth.baseUrl);
+			const payload = await fetchJson(url, bearerHeaders(auth), signal);
+			return { parsed: parseGitHubCopilotQuota(payload, nowMs) };
 		}
 		case "opencode-go": {
 			const payload = await fetchJson("https://opencode.ai/zen/go/v1/usage", bearerHeaders(auth), signal);
-			return parseOpenCodeGoQuota(payload, nowMs);
+			return { parsed: parseOpenCodeGoQuota(payload, nowMs) };
 		}
 		case "kimi-coding": {
 			const payload = await fetchJson("https://api.kimi.com/coding/v1/usages", bearerHeaders(auth), signal);
-			return parseKimiCodingQuota(payload, nowMs);
+			return { parsed: parseKimiCodingQuota(payload, nowMs) };
 		}
 		case "zai":
 		case "zai-coding-cn": {
 			const token = extractBearer(auth);
-			if (!token) return undefined;
+			if (!token) return { parsed: undefined, reason: "missing Z.AI token" };
 			const origin = providerId === "zai-coding-cn" ? "https://open.bigmodel.cn" : "https://api.z.ai";
 			const payload = await fetchJson(`${origin}/api/monitor/usage/quota/limit`, { Authorization: token }, signal);
-			return parseZaiQuota(providerId, payload, nowMs);
+			return { parsed: parseZaiQuota(providerId, payload, nowMs) };
 		}
 		case "minimax":
 		case "minimax-cn": {
 			const token = extractBearer(auth);
-			if (!token) return undefined;
+			if (!token) return { parsed: undefined, reason: "missing MiniMax token" };
 			const kind = token.startsWith("sk-api-") ? "account-balance" : "token-plan";
 			const origin = providerId === "minimax-cn" ? "https://api.minimaxi.com" : "https://api.minimax.io";
 			const path = kind === "account-balance" ? "/account/query_balance" : "/v1/token_plan/remains";
 			const payload = await fetchJson(`${origin}${path}`, bearerHeaders(auth), signal);
-			return parseMiniMaxQuota(providerId, kind, payload, nowMs);
+			return { parsed: parseMiniMaxQuota(providerId, kind, payload, nowMs) };
 		}
 		case "xai": {
-			if (!registry.isUsingOAuth(model)) return undefined;
+			if (auth.authMode !== "oauth") return { parsed: undefined, reason: "xAI active poll requires OAuth" };
 			const baseHeaders = bearerHeaders(auth, XAI_CLIENT_HEADERS);
 			const user = asObj(
 				await fetchJson("https://cli-chat-proxy.grok.com/v1/user?include=subscription", baseHeaders, signal),
 			);
 			const userId = asStr(user?.userId);
-			if (!userId) return undefined;
+			if (!userId) return { parsed: undefined };
 			const billing = await fetchJson(
 				"https://cli-chat-proxy.grok.com/v1/billing?format=credits",
 				{ ...baseHeaders, "x-userid": userId },
 				signal,
 			);
-			return parseXaiBilling(billing, user?.subscriptionTier, nowMs);
+			return { parsed: parseXaiBilling(billing, user?.subscriptionTier, nowMs) };
 		}
 		case "deepseek": {
 			const payload = await fetchJson("https://api.deepseek.com/user/balance", bearerHeaders(auth), signal);
-			return parseDeepSeekBalance(payload, nowMs);
+			return { parsed: parseDeepSeekBalance(payload, nowMs) };
 		}
 		case "openrouter": {
-			const payload = await fetchJson("https://openrouter.ai/api/v1/key", bearerHeaders(auth), signal);
-			return parseOpenRouterKey(payload, nowMs);
+			const url = resolveOpenRouterKeyEndpoint(auth.baseUrl);
+			const payload = await fetchJson(url, bearerHeaders(auth), signal);
+			return { parsed: parseOpenRouterKey(payload, nowMs) };
 		}
 		case "moonshotai":
 		case "moonshotai-cn": {
@@ -778,19 +947,11 @@ export async function fetchBuiltinProviderQuota(
 					? "https://api.moonshot.cn/v1/users/me/balance"
 					: "https://api.moonshot.ai/v1/users/me/balance";
 			const payload = await fetchJson(url, bearerHeaders(auth), signal);
-			return parseMoonshotBalance(providerId, payload, nowMs);
+			return { parsed: parseMoonshotBalance(providerId, payload, nowMs) };
 		}
 		case "vercel-ai-gateway": {
 			const payload = await fetchJson("https://ai-gateway.vercel.sh/v1/credits", bearerHeaders(auth), signal);
-			return parseVercelGatewayCredits(payload, nowMs);
-		}
-		case "command-code": {
-			const headers = bearerHeaders(auth);
-			const account = asObj(await fetchJson("https://api.commandcode.ai/alpha/whoami", headers, signal));
-			const orgId = asStr(asObj(account?.org)?.id);
-			const qs = orgId ? `?orgId=${encodeURIComponent(orgId)}` : "";
-			const credits = await fetchJson(`https://api.commandcode.ai/alpha/billing/credits${qs}`, headers, signal);
-			return parseCommandCodeCredits(credits, nowMs);
+			return { parsed: parseVercelGatewayCredits(payload, nowMs) };
 		}
 		case "mistral": {
 			const headers = bearerHeaders(auth);
@@ -799,18 +960,98 @@ export async function fetchBuiltinProviderQuota(
 			try {
 				budget = await fetchJson("https://api.mistral.ai/v1/billing/budget", headers, signal);
 			} catch {
-				// budget endpoint is optional
+				// budget endpoint is optional on plans without a monthly cap
 			}
-			return parseMistralQuota(sub, budget, nowMs);
+			return { parsed: parseMistralQuota(sub, budget, nowMs) };
 		}
 		case "baseten": {
 			const end = new Date(nowMs);
 			const start = new Date(nowMs - 30 * 86_400_000);
 			const url = `https://api.baseten.co/v1/billing/usage_summary?start_date=${start.toISOString().slice(0, 10)}&end_date=${end.toISOString().slice(0, 10)}`;
 			const payload = await fetchJson(url, bearerHeaders(auth), signal);
-			return parseBasetenUsage(payload, nowMs);
+			return { parsed: parseBasetenUsage(payload, nowMs) };
 		}
 		default:
-			return undefined;
+			return { parsed: undefined, reason: "no active endpoint for provider" };
 	}
+}
+
+export async function fetchBuiltinProviderQuotaDetailed(
+	registry: ModelRegistry,
+	model: Model<Api>,
+	signal: AbortSignal,
+	options: { nowMs?: number; allowPrivateEndpoints?: boolean; preResolvedAuth?: BuiltinRequestAuth } = {},
+): Promise<BuiltinFetchOutcome> {
+	const nowMs = options.nowMs ?? Date.now();
+	const allowPrivate = options.allowPrivateEndpoints ?? true;
+	const providerId = model.provider;
+	const auth = options.preResolvedAuth ?? (await resolveBuiltinRequestAuth(registry, model));
+	const authMode = auth?.authMode ?? detectModelAuthMode(registry, model);
+	const credentialFingerprint = auth?.credentialFingerprint;
+
+	if (!supportsActiveBuiltinQuota(providerId, authMode, allowPrivate)) {
+		return {
+			status: "unsupported",
+			reason: allowPrivate
+				? `No active poll endpoint for ${providerId} (${authMode})`
+				: `Private active endpoint disabled for ${providerId}`,
+			authMode,
+			credentialFingerprint,
+		};
+	}
+
+	if (!auth) {
+		return {
+			status: "unsupported",
+			reason: `No resolved credentials for ${providerId}`,
+			authMode,
+		};
+	}
+
+	try {
+		const { parsed, reason } = await dispatchActiveFetch(providerId, auth, signal, nowMs);
+		if (parsed) {
+			return { status: "ok", snapshot: parsed, authMode, credentialFingerprint };
+		}
+		if (reason) {
+			return { status: "unsupported", reason, authMode, credentialFingerprint };
+		}
+		// HTTP 200 JSON returned, but parser recognized zero quota fields -> flag Schema Drift
+		return {
+			status: "schema_drift",
+			httpStatus: 200,
+			reason: `${providerId} returned HTTP 200 with no recognized quota fields`,
+			authMode,
+			credentialFingerprint,
+		};
+	} catch (err) {
+		if (err instanceof UpstreamHttpError) {
+			return {
+				status: "error",
+				kind: classifyHttpError(err.httpStatus),
+				httpStatus: err.httpStatus,
+				...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+				message: err.message,
+				authMode,
+				credentialFingerprint,
+			};
+		}
+		return {
+			status: "error",
+			kind: "network",
+			message: err instanceof Error ? err.message : String(err),
+			authMode,
+			credentialFingerprint,
+		};
+	}
+}
+
+export async function fetchBuiltinProviderQuota(
+	registry: ModelRegistry,
+	model: Model<Api>,
+	signal: AbortSignal,
+	nowMs = Date.now(),
+): Promise<QuotaSnapshot | undefined> {
+	const outcome = await fetchBuiltinProviderQuotaDetailed(registry, model, signal, { nowMs });
+	return outcome.status === "ok" ? outcome.snapshot : undefined;
 }
