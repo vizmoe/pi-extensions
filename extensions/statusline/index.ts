@@ -294,9 +294,24 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	const showInfoNotification = (ctx: ExtensionContext): void => {
 		const nowMs = Date.now();
 		const q = quotaManager?.getSnapshot();
+		const diag = quotaManager?.getDiagnostic(nowMs);
+		const diagFlags: string[] = [];
+		if (diag) {
+			if (diag.circuitState === "open") {
+				const rem = diag.circuitReopensAtMs ? formatResetCountdown(diag.circuitReopensAtMs, nowMs) : undefined;
+				diagFlags.push(`cb=open${rem ? `(${rem})` : ""}`);
+			}
+			if (diag.negativeKind) {
+				const rem = diag.negativeUntilMs ? formatResetCountdown(diag.negativeUntilMs, nowMs) : undefined;
+				diagFlags.push(`neg=${diag.negativeKind}${rem ? `(${rem})` : ""}`);
+			}
+		}
+		const diagSuffix = diagFlags.length > 0 ? ` [${diagFlags.join(", ")}]` : "";
 		const qSummary = q
-			? `${q.source}:${q.providerLabel} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, nowMs)})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}${q.resetCards ? ` resets=${q.resetCards}${q.resetCardExpiresAtMs ? ` (${formatResetCountdown(q.resetCardExpiresAtMs, nowMs)})` : ""}` : ""}`
-			: "none";
+			? `${q.acquisition ?? q.source}:${q.providerLabel}${q.kind ? `(${q.kind})` : ""} ${q.windows.map((w) => `${w.label}=${Math.round(w.remainingPercent)}% left${w.resetsAtMs ? ` (${formatResetCountdown(w.resetsAtMs, nowMs)})` : ""}`).join(", ")}${q.balance ? ` bal=${q.balance}` : ""}${q.resetCards ? ` resets=${q.resetCards}${q.resetCardExpiresAtMs ? ` (${formatResetCountdown(q.resetCardExpiresAtMs, nowMs)})` : ""}` : ""}${diagSuffix}`
+			: diag
+				? `none (${diag.providerId}/${diag.authMode}: ${diag.capabilityAcquisition}${diag.note ? ` - ${diag.note}` : ""})${diagSuffix}`
+				: "none";
 		const gSummary = formatGitSummary().replace(/^Git: /, "");
 		const telemetry = formatTelemetrySummary(ctx);
 		const sub = subagents.getSnapshot(nowMs);
@@ -1193,12 +1208,17 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("message_end", (event, ctx) => {
 		activeCtx = ctx;
-		if (event.message.role === "assistant" && event.message.responseId) {
-			latestResponseId = event.message.responseId;
-			if (ctx.model?.id.startsWith("group/")) {
-				// Magpie flushes usage.jsonl right as the response completes; re-project locally after a brief tick
-				const t = setTimeout(() => quotaManager?.reprojectMagpieRoute(), 150);
-				t.unref?.();
+		if (event.message.role === "assistant") {
+			if (event.message.responseId) {
+				latestResponseId = event.message.responseId;
+				if (ctx.model?.id.startsWith("group/")) {
+					// Magpie flushes usage.jsonl right as the response completes; re-project locally after a brief tick
+					const t = setTimeout(() => quotaManager?.reprojectMagpieRoute(), 150);
+					t.unref?.();
+				}
+			}
+			if (event.message.stopReason === "error" && event.message.errorMessage) {
+				quotaManager?.observeProviderError(ctx.model, event.message.errorMessage);
 			}
 		}
 		if (usageTracker.onMessageEnd(event.message)) {
@@ -1208,6 +1228,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 	pi.on("after_provider_response", (event, ctx) => {
 		activeCtx = ctx;
+		quotaManager?.observeProviderResponse(ctx.model, event.status, event.headers);
 		if (usageTracker.onProviderResponse(event.status, event.headers)) {
 			bumpAndRender();
 		}

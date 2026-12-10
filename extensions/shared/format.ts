@@ -159,6 +159,54 @@ export function formatModelName(
 	return modelId;
 }
 
+/** Structured monetary or credit quantity produced by quota ACL parsers. */
+export type QuotaCurrency = "USD" | "CNY" | "EUR" | "GBP" | "CREDITS";
+
+export interface QuotaAmount {
+	amount: number;
+	currency: QuotaCurrency;
+	/** Optional paired cap (e.g. Anthropic extra_usage `$4.50/$50.00`). */
+	limit?: number;
+	/** Optional accrual period suffix (e.g. `"30d"`, `"1d"`). */
+	period?: string;
+	/** `"balance"` = remaining prepaid funds; `"spend"` = accrued spend counter. */
+	kind: "balance" | "spend";
+}
+
+function currencySymbol(currency: QuotaCurrency): string {
+	switch (currency) {
+		case "CNY":
+			return "¥";
+		case "EUR":
+			return "€";
+		case "GBP":
+			return "£";
+		case "USD":
+			return "$";
+		case "CREDITS":
+			return "";
+	}
+}
+
+function formatMoneyFixed(amount: number, currency: QuotaCurrency): string {
+	if (currency === "CREDITS") {
+		return formatCompactNumber(amount);
+	}
+	return `${currencySymbol(currency)}${amount.toFixed(2)}`;
+}
+
+/** Canonical display formatter for structured quota balances and spend counters. */
+export function formatQuotaAmount(value: QuotaAmount): string {
+	const base = formatMoneyFixed(value.amount, value.currency);
+	if (value.limit !== undefined && Number.isFinite(value.limit) && value.limit > 0) {
+		return `${base}/${formatMoneyFixed(value.limit, value.currency)}`;
+	}
+	if (value.period) {
+		return `${base}/${value.period}`;
+	}
+	return base;
+}
+
 /** Collapse newlines/tabs/control chars from external extension status strings. */
 export function sanitizeStatusText(text: string): string {
 	return text

@@ -1,8 +1,14 @@
 import { existsSync, type FSWatcher, watch } from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import type { QuotaSnapshot, StatuslineConfig } from "../types.ts";
-import { fetchBuiltinProviderQuota, supportsBuiltinQuota } from "./builtin.ts";
+import type { QuotaAuthMode, QuotaDiagnostic, QuotaSnapshot, StatuslineConfig } from "../types.ts";
+import { detectModelAuthMode, fetchBuiltinProviderQuotaDetailed, resolveBuiltinRequestAuth } from "./builtin.ts";
+import {
+	resolveProviderModeCapability,
+	supportsActiveBuiltinQuota,
+	supportsBuiltinQuota,
+	supportsPassiveBuiltinQuota,
+} from "./capabilities.ts";
 import {
 	fetchMagpieFastCapableModelsHttp,
 	fetchMagpieQuotasHttp,
@@ -14,6 +20,8 @@ import {
 	resolveMagpieQuotasEndpoint,
 	selectMagpieQuota,
 } from "./magpie.ts";
+import { parsePassiveResponseQuota, reconcileQuotaSnapshots } from "./passive.ts";
+import { buildPartitionKey, computeNegativeCacheTtlMs, QuotaCircuitBreaker } from "./resilience.ts";
 import { SharedQuotaCache } from "./shared-cache.ts";
 
 const POST_TURN_COOLDOWN_MS = 12_000;
@@ -22,6 +30,7 @@ const FOCUS_REVALIDATE_DEBOUNCE_MS = 5_000;
 const SHARED_CACHE_RECENT_MS = 5_000;
 const MAGPIE_USAGE_WATCH_MIN_GAP_MS = 8_000;
 const BLURRED_POLL_MULTIPLIER = 3;
+const TOKEN_BUCKET_REFILLED_GRACE_MS = 15_000;
 
 interface QuotaContextInput {
 	model: Model<Api> | undefined;
@@ -29,22 +38,11 @@ interface QuotaContextInput {
 	latestResponseId?: string;
 }
 
-function builtinCacheKey(model: Model<Api>): string {
-	if (model.baseUrl) {
-		try {
-			const host = new URL(model.baseUrl).host;
-			if (host) return `${model.provider}@${host}`;
-		} catch {
-			// ignore invalid baseUrl
-		}
-	}
-	return model.provider;
-}
-
 /**
- * Unified, zero-subprocess quota manager supporting native Magpie (HTTP gateway + disk fallback +
- * live fs.watch) and Pi 1.8.0 built-in providers with cross-process shared cache, singleflight
- * fetch leases, stale-while-revalidate, and focus-triggered revalidation.
+ * Unified, zero-subprocess Hybrid Quota Telemetry manager supporting native Magpie
+ * (HTTP gateway + disk fallback + live fs.watch) and all Pi 1.9.0 built-in providers
+ * via Active Polling, Passive In-Band Header/429 Extraction, Partition-Key isolation,
+ * per-key monotonic cross-process caching, Negative Caching, and Circuit Breaking.
  */
 export class QuotaManager {
 	private snapshot: QuotaSnapshot | undefined;
@@ -52,6 +50,9 @@ export class QuotaManager {
 	private magpieFastCapableModels: ReadonlySet<string> | undefined;
 	private magpieModelsEndpoint = "";
 	private activeTargetKey = "";
+	private activePartitionKey = "";
+	private readonly resolvedPartitionKeys = new Map<string, { key: string; authMode: QuotaAuthMode }>();
+	private readonly lastSchemaDriftAt = new Map<string, number>();
 	private lastFetchAtMs = 0;
 	private lastFocusRevalidateAtMs = 0;
 	private focused = true;
@@ -67,6 +68,7 @@ export class QuotaManager {
 	private disposed = false;
 
 	private readonly sharedCache: SharedQuotaCache;
+	private readonly circuitBreaker: QuotaCircuitBreaker;
 	private readonly getConfig: () => StatuslineConfig["quota"];
 	private readonly onChange: (snapshot: QuotaSnapshot | undefined) => void;
 	private readonly onMagpieMetaChange: (() => void) | undefined;
@@ -76,11 +78,13 @@ export class QuotaManager {
 		onChange: (snapshot: QuotaSnapshot | undefined) => void;
 		onMagpieMetaChange?: () => void;
 		sharedCacheDir?: string;
+		circuitBreaker?: QuotaCircuitBreaker;
 	}) {
 		this.getConfig = options.getConfig;
 		this.onChange = options.onChange;
 		this.onMagpieMetaChange = options.onMagpieMetaChange;
 		this.sharedCache = new SharedQuotaCache(options.sharedCacheDir);
+		this.circuitBreaker = options.circuitBreaker ?? new QuotaCircuitBreaker();
 	}
 
 	getSnapshot(): QuotaSnapshot | undefined {
@@ -93,6 +97,44 @@ export class QuotaManager {
 
 	isFocused(): boolean {
 		return this.focused;
+	}
+
+	/** Structured diagnostic summary for `/statusline info` and debugging. */
+	getDiagnostic(nowMs = Date.now()): QuotaDiagnostic | undefined {
+		if (!this.contextProvider) return undefined;
+		const { model, modelRegistry } = this.contextProvider();
+		if (!model) return undefined;
+		if (isMagpieModel(model.provider, model.baseUrl)) {
+			return {
+				providerId: model.provider,
+				authMode: "api_key",
+				capabilityAcquisition: "active_poll",
+				stability: "public_api",
+				note: "Magpie local gateway + disk fallback",
+				...(this.snapshot?.acquisition ? { activeAcquisition: this.snapshot.acquisition } : {}),
+			};
+		}
+
+		const authMode = detectModelAuthMode(modelRegistry, model);
+		const cap = resolveProviderModeCapability(model.provider, authMode);
+		const pKey = this.currentPartitionKey(model, authMode);
+		const cb = this.circuitBreaker.getState(pKey, nowMs);
+		const neg = this.sharedCache.readNegative(pKey, nowMs);
+		const driftMs = this.lastSchemaDriftAt.get(pKey);
+
+		return {
+			providerId: model.provider,
+			authMode,
+			partitionKey: pKey,
+			capabilityAcquisition: cap.acquisition,
+			stability: cap.stability,
+			note: cap.note,
+			circuitState: cb.state,
+			...(cb.reopensAtMs !== undefined && cb.state === "open" ? { circuitReopensAtMs: cb.reopensAtMs } : {}),
+			...(neg ? { negativeKind: neg.kind, negativeUntilMs: neg.untilMs } : {}),
+			...(driftMs !== undefined ? { lastSchemaDriftAtMs: driftMs } : {}),
+			...(this.snapshot?.acquisition ? { activeAcquisition: this.snapshot.acquisition } : {}),
+		};
 	}
 
 	start(contextProvider: () => QuotaContextInput): void {
@@ -111,7 +153,7 @@ export class QuotaManager {
 			return;
 		}
 
-		const { model, latestResponseId } = this.contextProvider();
+		const { model, modelRegistry, latestResponseId } = this.contextProvider();
 		const targetKey = model ? `${model.provider}/${model.id}` : "";
 		const targetChanged = targetKey !== this.activeTargetKey;
 		this.activeTargetKey = targetKey;
@@ -126,7 +168,6 @@ export class QuotaManager {
 		if (magpieActive) {
 			this.clearSharedCacheWatcher();
 			this.ensureMagpieWatcher();
-			// Immediately project from cached Magpie entries (or disk fallback) so model switch is instant
 			if (this.magpieEntries) {
 				this.updateSnapshot(selectMagpieQuota(this.magpieEntries, model.id, { nowMs: Date.now(), latestResponseId }));
 			} else {
@@ -143,7 +184,17 @@ export class QuotaManager {
 		}
 
 		this.clearMagpieWatcher();
-		if (!supportsBuiltinQuota(model.provider)) {
+		const authMode = detectModelAuthMode(modelRegistry, model);
+
+		if (!supportsBuiltinQuota(model.provider) && !supportsPassiveBuiltinQuota(model.provider, authMode)) {
+			this.clearSharedCacheWatcher();
+			this.abortInFlight();
+			this.updateSnapshot(undefined);
+			return;
+		}
+
+		const cap = resolveProviderModeCapability(model.provider, authMode);
+		if (cap.acquisition === "unsupported") {
 			this.clearSharedCacheWatcher();
 			this.abortInFlight();
 			this.updateSnapshot(undefined);
@@ -151,32 +202,104 @@ export class QuotaManager {
 		}
 
 		this.ensureSharedCacheWatcher();
-		const cacheKey = builtinCacheKey(model);
+		const cacheKey = this.currentPartitionKey(model, authMode);
+		this.activePartitionKey = cacheKey;
 		const nowMs = Date.now();
 		const cached = this.sharedCache.readEntry(cacheKey, nowMs);
+		const canActive = supportsActiveBuiltinQuota(model.provider, authMode, cfg.allowPrivateEndpoints);
 
 		if (targetChanged) {
 			this.abortInFlight();
 			if (cached) {
-				// Stale-while-revalidate: paint shared cross-session cache immediately with zero blank period
 				this.lastFetchAtMs = cached.fetchedAtMs;
 				this.updateSnapshot(cached.snapshot);
 				const minIntervalMs = cfg.builtinRefreshSec * 1000;
-				if (forceFetch || nowMs - cached.fetchedAtMs >= minIntervalMs * 0.8) {
+				if (canActive && (forceFetch || nowMs - cached.fetchedAtMs >= minIntervalMs * 0.8)) {
 					void this.refresh(false);
 				}
 			} else {
 				this.lastFetchAtMs = 0;
 				this.updateSnapshot(undefined);
-				void this.refresh(true);
+				if (canActive) {
+					void this.refresh(true);
+				}
 			}
 		} else if (cached && cached.fetchedAtMs > this.lastFetchAtMs) {
 			this.lastFetchAtMs = cached.fetchedAtMs;
 			this.updateSnapshot(cached.snapshot);
-			if (forceFetch) void this.refresh(false);
-		} else if (forceFetch) {
+			if (forceFetch && canActive) void this.refresh(false);
+		} else if (forceFetch && canActive) {
 			void this.refresh(true);
 		}
+	}
+
+	/**
+	 * Passive in-band observation hook wired to `after_provider_response`.
+	 * Extracts rate-limit headers, unified OAuth headers, and 429 reset windows with zero extra requests.
+	 */
+	observeProviderResponse(
+		model: Model<Api> | undefined,
+		status: number,
+		headers: Record<string, string> | undefined,
+		nowMs = Date.now(),
+	): void {
+		if (this.disposed || !this.contextProvider || !this.getConfig().enabled || !model) return;
+		if (isMagpieModel(model.provider, model.baseUrl)) return;
+
+		const { model: activeModel, modelRegistry } = this.contextProvider();
+		if (!activeModel || activeModel.provider !== model.provider) return;
+
+		const authMode = detectModelAuthMode(modelRegistry, model);
+		if (!supportsPassiveBuiltinQuota(model.provider, authMode)) return;
+
+		// A successful 2xx response clears any prior passive_error exhaustion for the same provider
+		if (
+			status >= 200 &&
+			status < 300 &&
+			this.snapshot?.providerId === model.provider &&
+			this.snapshot.acquisition === "passive_error" &&
+			this.snapshot.exhausted
+		) {
+			this.updateSnapshot(undefined);
+		}
+
+		const parsed = parsePassiveResponseQuota({
+			providerId: model.provider,
+			authMode,
+			status,
+			headers,
+			nowMs,
+		});
+		if (!parsed) return;
+
+		const pKey = this.currentPartitionKey(model, authMode, parsed.serverPartitionHint);
+		this.applyPassiveSnapshot(model, authMode, pKey, parsed.snapshot, nowMs);
+	}
+
+	/**
+	 * Passive assistant error hook wired to `message_end` when `stopReason === "error"`.
+	 * Captures allowance/spend-cap exhaustion messages such as Google AI Ultra monthly limit resets.
+	 */
+	observeProviderError(model: Model<Api> | undefined, errorMessage: string | undefined, nowMs = Date.now()): void {
+		if (this.disposed || !this.contextProvider || !this.getConfig().enabled || !model || !errorMessage) return;
+		if (isMagpieModel(model.provider, model.baseUrl)) return;
+
+		const { model: activeModel, modelRegistry } = this.contextProvider();
+		if (!activeModel || activeModel.provider !== model.provider) return;
+
+		const authMode = detectModelAuthMode(modelRegistry, model);
+		if (!supportsPassiveBuiltinQuota(model.provider, authMode)) return;
+
+		const parsed = parsePassiveResponseQuota({
+			providerId: model.provider,
+			authMode,
+			errorMessage,
+			nowMs,
+		});
+		if (!parsed) return;
+
+		const pKey = this.currentPartitionKey(model, authMode);
+		this.applyPassiveSnapshot(model, authMode, pKey, parsed.snapshot, nowMs);
 	}
 
 	/** Re-project cached Magpie quotas locally using the latest session responseId / usage.jsonl tail (no HTTP call). */
@@ -204,20 +327,26 @@ export class QuotaManager {
 	notifyFocusGained(nowMs = Date.now()): void {
 		this.focused = true;
 		if (this.disposed || !this.contextProvider || !this.getConfig().enabled) return;
-		const { model, latestResponseId } = this.contextProvider();
+		const { model, modelRegistry, latestResponseId } = this.contextProvider();
 		if (!model) return;
 
+		const cfg = this.getConfig();
 		if (isMagpieModel(model.provider, model.baseUrl)) {
 			const diskEntries = readMagpieQuotasFromDisk();
 			if (diskEntries.length > 0) {
 				this.magpieEntries = diskEntries;
 				this.updateSnapshot(selectMagpieQuota(diskEntries, model.id, { nowMs, latestResponseId }));
 			}
-		} else if (supportsBuiltinQuota(model.provider)) {
-			const cached = this.sharedCache.readEntry(builtinCacheKey(model), nowMs);
+		} else {
+			const authMode = detectModelAuthMode(modelRegistry, model);
+			const pKey = this.currentPartitionKey(model, authMode);
+			const cached = this.sharedCache.readEntry(pKey, nowMs);
 			if (cached && cached.fetchedAtMs > this.lastFetchAtMs) {
 				this.lastFetchAtMs = cached.fetchedAtMs;
 				this.updateSnapshot(cached.snapshot);
+			}
+			if (!supportsActiveBuiltinQuota(model.provider, authMode, cfg.allowPrivateEndpoints)) {
+				return;
 			}
 		}
 
@@ -232,23 +361,67 @@ export class QuotaManager {
 
 	/** Trigger a rate-limited refresh after a completed turn so quota reflects recent usage. */
 	notifyTurnSettled(): void {
-		if (this.disposed || !this.getConfig().enabled) return;
+		if (this.disposed || !this.getConfig().enabled || !this.contextProvider) return;
+		const { model, modelRegistry } = this.contextProvider();
+		if (!model) return;
+		if (!isMagpieModel(model.provider, model.baseUrl)) {
+			const authMode = detectModelAuthMode(modelRegistry, model);
+			if (!supportsActiveBuiltinQuota(model.provider, authMode, this.getConfig().allowPrivateEndpoints)) {
+				return;
+			}
+		}
 		const now = Date.now();
 		if (now - this.lastFetchAtMs < POST_TURN_COOLDOWN_MS) return;
-		// Brief delay lets upstream / Magpie record the just-finished request's rate-limit headers
 		const timer = setTimeout(() => {
 			if (!this.disposed) void this.refresh(true);
 		}, 1_500);
 		timer.unref?.();
 	}
 
-	/** Called periodically by the countdown ticker to refresh immediately when a window crosses its reset time. */
+	/**
+	 * Called periodically by the countdown ticker:
+	 * - Fixed/rolling windows crossing `resetsAtMs` trigger an immediate active refresh.
+	 * - Expired `passive_error` exhaustions clear automatically once their reset time passes.
+	 * - Pure `token_bucket` rate-limit windows expire quietly after refilling (never triggering active GETs).
+	 */
 	checkExpiredWindows(nowMs: number): void {
 		if (this.disposed || !this.snapshot) return;
-		const hasExpired = this.snapshot.windows.some(
-			(w) => w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs && this.snapshot!.updatedAtMs < w.resetsAtMs,
+
+		// Expired 429 exhaustion window -> clear so UI stops claiming 0% after reset
+		if (
+			this.snapshot.acquisition === "passive_error" &&
+			this.snapshot.exhausted &&
+			this.snapshot.windows.length > 0 &&
+			this.snapshot.windows.every((w) => w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs)
+		) {
+			this.updateSnapshot(undefined);
+			return;
+		}
+
+		// Pure token_bucket rate-limit reading whose buckets have all refilled -> clear quietly
+		if (
+			this.snapshot.kind === "rate_limit" &&
+			this.snapshot.acquisition === "passive_headers" &&
+			this.snapshot.windows.length > 0 &&
+			this.snapshot.windows.every(
+				(w) =>
+					w.discipline === "token_bucket" &&
+					w.resetsAtMs !== undefined &&
+					w.resetsAtMs + TOKEN_BUCKET_REFILLED_GRACE_MS <= nowMs,
+			)
+		) {
+			this.updateSnapshot(undefined);
+			return;
+		}
+
+		const hasExpiredAllowance = this.snapshot.windows.some(
+			(w) =>
+				w.discipline !== "token_bucket" &&
+				w.resetsAtMs !== undefined &&
+				w.resetsAtMs <= nowMs &&
+				this.snapshot!.updatedAtMs < w.resetsAtMs,
 		);
-		if (hasExpired && nowMs - this.lastFetchAtMs >= POST_TURN_COOLDOWN_MS) {
+		if (hasExpiredAllowance && nowMs - this.lastFetchAtMs >= POST_TURN_COOLDOWN_MS) {
 			void this.refresh(true);
 		}
 	}
@@ -274,12 +447,7 @@ export class QuotaManager {
 			return this.refreshMagpie(model, modelRegistry, latestResponseId, cfg, nowMs, bypassLease);
 		}
 
-		if (!supportsBuiltinQuota(model.provider)) {
-			this.updateSnapshot(undefined);
-			return undefined;
-		}
-
-		return this.refreshBuiltin(model, modelRegistry, effectiveIntervalMs, force, bypassLease, nowMs);
+		return this.refreshBuiltin(model, modelRegistry, cfg, effectiveIntervalMs, force, bypassLease, nowMs);
 	}
 
 	dispose(): void {
@@ -291,6 +459,50 @@ export class QuotaManager {
 			this.pollTimer = undefined;
 		}
 		this.contextProvider = undefined;
+	}
+
+	private currentPartitionKey(model: Model<Api>, authMode: QuotaAuthMode, serverPartitionHint?: string): string {
+		const targetKey = `${model.provider}/${model.id}`;
+		const resolved = this.resolvedPartitionKeys.get(targetKey);
+		if (resolved && resolved.authMode === authMode && !serverPartitionHint) {
+			return resolved.key;
+		}
+		return buildPartitionKey({
+			providerId: model.provider,
+			baseUrl: model.baseUrl,
+			authMode,
+			...(serverPartitionHint ? { serverPartitionHint } : {}),
+		});
+	}
+
+	private applyPassiveSnapshot(
+		model: Model<Api>,
+		authMode: QuotaAuthMode,
+		partitionKey: string,
+		incoming: QuotaSnapshot,
+		nowMs: number,
+	): void {
+		const cfg = this.getConfig();
+		const canActive = supportsActiveBuiltinQuota(model.provider, authMode, cfg.allowPrivateEndpoints);
+		const cbOpen = this.circuitBreaker.getState(partitionKey, nowMs).state === "open";
+		const negActive = this.sharedCache.readNegative(partitionKey, nowMs) !== undefined;
+		const activeUnavailable = !canActive || cbOpen || negActive;
+
+		const merged = reconcileQuotaSnapshots(this.snapshot, incoming, { activeUnavailable });
+		if (merged === this.snapshot) return;
+
+		this.activePartitionKey = partitionKey;
+		const accepted = this.sharedCache.writeEntry(partitionKey, merged, nowMs, false);
+		if (accepted) {
+			this.lastFetchAtMs = nowMs;
+			this.updateSnapshot(merged);
+		} else {
+			const diskFresher = this.sharedCache.readEntry(partitionKey, nowMs);
+			if (diskFresher && diskFresher.fetchedAtMs >= this.lastFetchAtMs) {
+				this.lastFetchAtMs = diskFresher.fetchedAtMs;
+				this.updateSnapshot(diskFresher.snapshot);
+			}
+		}
 	}
 
 	private async refreshMagpie(
@@ -372,15 +584,30 @@ export class QuotaManager {
 	private async refreshBuiltin(
 		model: Model<Api>,
 		modelRegistry: ModelRegistry,
+		cfg: StatuslineConfig["quota"],
 		effectiveIntervalMs: number,
 		force: boolean,
 		bypassLease: boolean,
 		nowMs: number,
 	): Promise<QuotaSnapshot | undefined> {
-		const cacheKey = builtinCacheKey(model);
+		const fetchTargetKey = `${model.provider}/${model.id}`;
+		const preAuth = await resolveBuiltinRequestAuth(modelRegistry, model).catch(() => undefined);
+		if (this.disposed || this.activeTargetKey !== fetchTargetKey) return this.snapshot;
 
-		// Cross-process cache check: reuse fresher data written by another Pi session without duplicate upstream calls
-		const cached = this.sharedCache.readEntry(cacheKey, nowMs);
+		const authMode = preAuth?.authMode ?? detectModelAuthMode(modelRegistry, model);
+		const partitionKey = buildPartitionKey({
+			providerId: model.provider,
+			baseUrl: preAuth?.baseUrl ?? model.baseUrl,
+			authMode,
+			credentialFingerprint: preAuth?.credentialFingerprint,
+		});
+		this.activePartitionKey = partitionKey;
+		if (preAuth?.credentialFingerprint) {
+			this.resolvedPartitionKeys.set(fetchTargetKey, { key: partitionKey, authMode });
+		}
+
+		// Always adopt any fresher cross-process cached snapshot for this exact Partition Key
+		const cached = this.sharedCache.readEntry(partitionKey, nowMs);
 		if (cached && cached.fetchedAtMs > this.lastFetchAtMs) {
 			this.lastFetchAtMs = cached.fetchedAtMs;
 			this.updateSnapshot(cached.snapshot);
@@ -392,8 +619,25 @@ export class QuotaManager {
 			}
 		}
 
-		// Cross-process singleflight lease prevents N idle Pi sessions from thundering-herd polling
-		const releaseLease = bypassLease ? () => {} : this.sharedCache.tryAcquireLease(cacheKey, 10_000, nowMs);
+		if (!supportsActiveBuiltinQuota(model.provider, authMode, cfg.allowPrivateEndpoints)) {
+			return this.snapshot;
+		}
+
+		// Respect cross-process Negative Cache and per-partition Circuit Breaker unless manually forced
+		if (!bypassLease) {
+			const neg = this.sharedCache.readNegative(partitionKey, nowMs);
+			if (neg) {
+				return this.snapshot;
+			}
+			if (!this.circuitBreaker.canAttempt(partitionKey, nowMs, false)) {
+				return this.snapshot;
+			}
+		} else {
+			this.sharedCache.clearNegative(partitionKey);
+			this.circuitBreaker.canAttempt(partitionKey, nowMs, true);
+		}
+
+		const releaseLease = bypassLease ? () => {} : this.sharedCache.tryAcquireLease(partitionKey, 10_000, nowMs);
 		if (!releaseLease) {
 			return this.snapshot;
 		}
@@ -401,25 +645,86 @@ export class QuotaManager {
 		this.abortInFlight();
 		const controller = new AbortController();
 		this.inFlightController = controller;
-		const fetchTargetKey = `${model.provider}/${model.id}`;
 		this.lastFetchAtMs = nowMs;
 
 		try {
-			const next = await fetchBuiltinProviderQuota(modelRegistry, model, controller.signal, Date.now());
+			const outcome = await fetchBuiltinProviderQuotaDetailed(modelRegistry, model, controller.signal, {
+				nowMs: Date.now(),
+				allowPrivateEndpoints: cfg.allowPrivateEndpoints,
+				preResolvedAuth: preAuth,
+			});
+
 			if (controller.signal.aborted || this.disposed || this.activeTargetKey !== fetchTargetKey) {
 				return this.snapshot;
 			}
-			if (next) {
-				const doneMs = Date.now();
-				this.lastFetchAtMs = doneMs;
-				this.sharedCache.writeEntry(cacheKey, next, doneMs);
-				this.updateSnapshot(next);
-			} else if (this.snapshot && this.snapshot.providerId === model.provider) {
-				this.updateSnapshot({ ...this.snapshot, stale: true });
+
+			const doneMs = Date.now();
+			if (outcome.status === "ok") {
+				this.circuitBreaker.recordSuccess(partitionKey);
+				this.sharedCache.clearNegative(partitionKey);
+				const reconciled = reconcileQuotaSnapshots(this.snapshot, outcome.snapshot);
+				const accepted = this.sharedCache.writeEntry(partitionKey, reconciled, doneMs, true);
+				if (accepted) {
+					this.lastFetchAtMs = doneMs;
+					this.updateSnapshot(reconciled);
+				} else {
+					const diskFresher = this.sharedCache.readEntry(partitionKey, doneMs);
+					if (diskFresher) {
+						this.lastFetchAtMs = diskFresher.fetchedAtMs;
+						this.updateSnapshot(diskFresher.snapshot);
+					}
+				}
+				return this.snapshot;
 			}
+
+			if (outcome.status === "schema_drift") {
+				this.lastSchemaDriftAt.set(partitionKey, doneMs);
+				this.circuitBreaker.recordFailure(partitionKey, "schema_drift", doneMs);
+				this.sharedCache.writeNegative(partitionKey, {
+					kind: "schema_drift",
+					recordedAtMs: doneMs,
+					untilMs: doneMs + computeNegativeCacheTtlMs("schema_drift"),
+					httpStatus: outcome.httpStatus,
+					message: outcome.reason,
+				});
+				if (
+					this.snapshot &&
+					this.snapshot.providerId === model.provider &&
+					this.snapshot.acquisition === "active_poll"
+				) {
+					this.updateSnapshot({ ...this.snapshot, stale: true });
+				}
+				return this.snapshot;
+			}
+
+			if (outcome.status === "error") {
+				this.circuitBreaker.recordFailure(partitionKey, outcome.kind, doneMs);
+				this.sharedCache.writeNegative(partitionKey, {
+					kind: outcome.kind,
+					recordedAtMs: doneMs,
+					untilMs: doneMs + computeNegativeCacheTtlMs(outcome.kind, outcome.retryAfterMs),
+					...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
+					message: outcome.message,
+				});
+				if (
+					this.snapshot &&
+					this.snapshot.providerId === model.provider &&
+					this.snapshot.acquisition === "active_poll"
+				) {
+					this.updateSnapshot({ ...this.snapshot, stale: true });
+				}
+				return this.snapshot;
+			}
+
 			return this.snapshot;
 		} catch {
-			if (!controller.signal.aborted && !this.disposed && this.snapshot && this.activeTargetKey === fetchTargetKey) {
+			if (
+				!controller.signal.aborted &&
+				!this.disposed &&
+				this.snapshot &&
+				this.activeTargetKey === fetchTargetKey &&
+				this.snapshot.acquisition === "active_poll"
+			) {
 				this.updateSnapshot({ ...this.snapshot, stale: true });
 			}
 			return this.snapshot;
@@ -443,7 +748,6 @@ export class QuotaManager {
 			clearInterval(this.pollTimer);
 			this.pollTimer = undefined;
 		}
-		// Check every 30s; actual network fetch is gated by magpieRefreshSec / builtinRefreshSec (and 3x throttled when blurred)
 		this.pollTimer = setInterval(() => {
 			if (!this.disposed && this.getConfig().enabled) {
 				void this.refresh(false);
@@ -460,7 +764,6 @@ export class QuotaManager {
 			this.magpieWatcher = watch(dir, { persistent: false }, (_event, filename) => {
 				const name = filename ? String(filename) : undefined;
 				if (name === "usage.jsonl") {
-					// Another session (or group/* route change) appended usage: re-project route and refresh rate-limited
 					if (this.usageWatcherDebounce) clearTimeout(this.usageWatcherDebounce);
 					this.usageWatcherDebounce = setTimeout(() => {
 						this.usageWatcherDebounce = undefined;
@@ -474,7 +777,6 @@ export class QuotaManager {
 					return;
 				}
 				if (name === "settings.json") {
-					// Magpie fastPicks toggle updated on disk -> notify immediately
 					if (this.settingsWatcherDebounce) clearTimeout(this.settingsWatcherDebounce);
 					this.settingsWatcherDebounce = setTimeout(() => {
 						this.settingsWatcherDebounce = undefined;
@@ -514,9 +816,11 @@ export class QuotaManager {
 			this.sharedCacheDebounce = setTimeout(() => {
 				this.sharedCacheDebounce = undefined;
 				if (this.disposed || !this.contextProvider) return;
-				const { model } = this.contextProvider();
+				const { model, modelRegistry } = this.contextProvider();
 				if (!model || isMagpieModel(model.provider, model.baseUrl)) return;
-				const cached = this.sharedCache.readEntry(builtinCacheKey(model), Date.now());
+				const authMode = detectModelAuthMode(modelRegistry, model);
+				const pKey = this.activePartitionKey || this.currentPartitionKey(model, authMode);
+				const cached = this.sharedCache.readEntry(pKey, Date.now());
 				if (cached && cached.fetchedAtMs > this.lastFetchAtMs) {
 					this.lastFetchAtMs = cached.fetchedAtMs;
 					this.updateSnapshot(cached.snapshot);
