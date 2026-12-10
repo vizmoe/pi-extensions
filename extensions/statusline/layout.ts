@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { foregroundAnsi, mixColors, parseColor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	formatCompactNumber,
 	formatContextPercent,
@@ -81,6 +81,35 @@ export function findHitBox(hitBoxes: readonly FooterHitBox[], x: number, y: numb
 const TIER_ORDER: readonly DetailTier[] = ["full", "compact", "minimal"];
 const MIN_ZONE_GAP = 2;
 
+// Pi Radius-style smoothstep sRGB rainbow shimmer (#4d9abf -> #83ccd2 -> #f1be57 -> #f09082)
+const MODEL_SHIMMER_COLORS = ["#4d9abf", "#83ccd2", "#f1be57", "#f09082"].map((hex) => parseColor(hex));
+const MODEL_SHIMMER_CHARS_PER_COLOR = 4;
+const MODEL_SHIMMER_CHARS_PER_SECOND = 10;
+
+export function renderModelShimmer(theme: Theme, text: string, phaseMs: number): string {
+	if (!text) return "";
+	const mode = theme.getColorMode();
+	const stops = MODEL_SHIMMER_COLORS;
+	const cycle = stops.length * MODEL_SHIMMER_CHARS_PER_COLOR;
+	const cycleMs = (cycle / MODEL_SHIMMER_CHARS_PER_SECOND) * 1000;
+	const safePhaseMs = Number.isFinite(phaseMs) ? ((phaseMs % cycleMs) + cycleMs) % cycleMs : 0;
+	const offset = (safePhaseMs / 1000) * MODEL_SHIMMER_CHARS_PER_SECOND;
+
+	let result = "";
+	let index = 0;
+	for (const ch of text) {
+		const position = (((index - offset) % cycle) + cycle) % cycle;
+		const band = Math.floor(position / MODEL_SHIMMER_CHARS_PER_COLOR);
+		const t = position / MODEL_SHIMMER_CHARS_PER_COLOR - band;
+		const amount = t * t * (3 - 2 * t);
+		const from = stops[band]!;
+		const to = stops[(band + 1) % stops.length]!;
+		result += foregroundAnsi(mixColors(from, to, amount, "srgb"), mode) + ch;
+		index += 1;
+	}
+	return `${result}\x1b[39m`;
+}
+
 // ---------------------------------------------------------------------------
 // Individual Segment Renderers
 // Uniform regular weight (no abrupt bolding), colored Nerd Font icons, crisp hierarchy.
@@ -101,6 +130,7 @@ function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment 
 
 	const { provider, id, availableProviderCount } = snap.model;
 	const icon = theme.fg("accent", ICONS.model);
+	const phaseMs = snap.shimmerPhaseMs ?? snap.nowMs;
 	const fullLabel = formatModelName(provider, id, availableProviderCount, "full");
 	const compactLabel = formatModelName(provider, id, availableProviderCount, "compact");
 	const minimalLabel = formatModelName(provider, id, availableProviderCount, "minimal");
@@ -111,9 +141,9 @@ function buildModelSegment(theme: Theme, snap: StatusSnapshot): RenderedSegment 
 		zone: "left",
 		droppable: false,
 		variants: {
-			full: `${icon}${gap}${theme.fg("text", fullLabel)}`,
-			compact: `${icon}${gap}${theme.fg("text", compactLabel)}`,
-			minimal: `${icon}${gap}${theme.fg("text", minimalLabel)}`,
+			full: `${icon}${gap}${renderModelShimmer(theme, fullLabel, phaseMs)}`,
+			compact: `${icon}${gap}${renderModelShimmer(theme, compactLabel, phaseMs)}`,
+			minimal: `${icon}${gap}${renderModelShimmer(theme, minimalLabel, phaseMs)}`,
 		},
 	};
 }

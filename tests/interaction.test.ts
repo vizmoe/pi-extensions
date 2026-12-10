@@ -50,6 +50,7 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 	let currentThinking: ThinkingLevel = "high";
 	let mountedFooter: FooterComponent | undefined;
 	let renderRequests = 0;
+	let inputListener: ((data: string) => unknown) | undefined;
 
 	const entries = [
 		{
@@ -92,8 +93,11 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 				terminalWrites.push(data);
 			},
 		},
-		addInputListener() {
-			return () => {};
+		addInputListener(fn: (data: string) => unknown) {
+			inputListener = fn;
+			return () => {
+				if (inputListener === fn) inputListener = undefined;
+			};
 		},
 		requestRender() {
 			renderRequests += 1;
@@ -216,6 +220,7 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 		notifications,
 		getThinking: () => currentThinking,
 		getRenderRequests: () => renderRequests,
+		sendInput: (data: string) => inputListener?.(data),
 		cleanup: () => emit("session_shutdown", {}),
 	};
 }
@@ -572,6 +577,70 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			}
 		} finally {
 			fs.cleanup();
+		}
+	});
+
+	it("animates model shimmer live when focused, pauses on focus-out, and freezes when PI_STATUSLINE_SHIMMER_PHASE_MS is set", async () => {
+		const prevPhase = process.env.PI_STATUSLINE_SHIMMER_PHASE_MS;
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const isoAgentDir = mkdtempSync(join(tmpdir(), "pi-sl-shimmer-"));
+		writeFileSync(
+			join(isoAgentDir, "settings.json"),
+			JSON.stringify({
+				statusline: { git: { enabled: false }, quota: { enabled: false }, fastMode: { enabled: false } },
+			}),
+		);
+		process.env.PI_CODING_AGENT_DIR = isoAgentDir;
+		delete process.env.PI_STATUSLINE_SHIMMER_PHASE_MS;
+
+		try {
+			const reg = createHarness("regular");
+			try {
+				const footer = reg.getFooter();
+				const frameA = footer.render(120)[0]!;
+				const reqBefore = reg.getRenderRequests();
+
+				await new Promise((r) => setTimeout(r, 140));
+				const reqAfterTick = reg.getRenderRequests();
+				assert.ok(reqAfterTick > reqBefore, "live shimmer timer should trigger requestRender while focused");
+				const frameB = footer.render(120)[0]!;
+				assert.notEqual(frameB, frameA, "live shimmer ticks should advance model ANSI phase");
+				assert.equal(stripVTControlCharacters(frameB), stripVTControlCharacters(frameA));
+
+				// Focus-out (\x1b[O) pauses shimmer timer to avoid background CPU burn
+				reg.sendInput("\x1b[O");
+				const reqAtBlur = reg.getRenderRequests();
+				await new Promise((r) => setTimeout(r, 140));
+				assert.equal(reg.getRenderRequests(), reqAtBlur, "shimmer timer must pause on focus-out");
+
+				// Focus-in (\x1b[I) resumes shimmer timer cleanly
+				reg.sendInput("\x1b[I");
+				await new Promise((r) => setTimeout(r, 140));
+				assert.ok(reg.getRenderRequests() > reqAtBlur, "shimmer timer must resume on focus-in");
+			} finally {
+				reg.cleanup();
+			}
+
+			// Explicit static phase env disables ticker and produces identical deterministic frames
+			process.env.PI_STATUSLINE_SHIMMER_PHASE_MS = "0";
+			const frozen = createHarness("regular");
+			try {
+				const footer = frozen.getFooter();
+				const f1 = footer.render(120)[0]!;
+				const reqBefore = frozen.getRenderRequests();
+				await new Promise((r) => setTimeout(r, 140));
+				assert.equal(frozen.getRenderRequests(), reqBefore, "frozen shimmer must not tick");
+				const f2 = footer.render(120)[0]!;
+				assert.equal(f2, f1);
+			} finally {
+				frozen.cleanup();
+			}
+		} finally {
+			if (prevPhase === undefined) delete process.env.PI_STATUSLINE_SHIMMER_PHASE_MS;
+			else process.env.PI_STATUSLINE_SHIMMER_PHASE_MS = prevPhase;
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(isoAgentDir, { recursive: true, force: true });
 		}
 	});
 });

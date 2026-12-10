@@ -433,6 +433,7 @@ def run_pi_pty(
     env = dict(os.environ)
     env["TERM"] = "xterm-256color"
     env["COLORTERM"] = "truecolor"
+    env.setdefault("PI_STATUSLINE_SHIMMER_PHASE_MS", "0")
     if env_overrides:
         env.update(env_overrides)
         if (
@@ -532,6 +533,7 @@ def run_pi_pty_session(
     env = dict(os.environ)
     env["TERM"] = "xterm-256color"
     env["COLORTERM"] = "truecolor"
+    env.setdefault("PI_STATUSLINE_SHIMMER_PHASE_MS", "0")
     if env_overrides:
         env.update(env_overrides)
         if (
