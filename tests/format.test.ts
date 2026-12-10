@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
 	formatCompactNumber,
 	formatCost,
+	formatCostDisplay,
 	formatCwd,
 	formatDurationCompact,
 	formatElapsed,
@@ -30,6 +31,9 @@ describe("formatters", () => {
 		assert.equal(formatCost(0.1644), "$0.164");
 		assert.equal(formatCost(3.421), "$3.42");
 		assert.equal(formatCost(128.44), "$128.4");
+		assert.equal(formatCostDisplay(18.4, true), "~$18.40");
+		assert.equal(formatCostDisplay(18.4, false), "$18.40");
+		assert.equal(formatCostDisplay(0, true), "$0");
 	});
 
 	it("formats percentages and output throughput", () => {

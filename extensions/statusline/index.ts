@@ -11,6 +11,7 @@ import { loadStatuslineConfig } from "./config.ts";
 import {
 	formatCompactNumber,
 	formatCost,
+	formatCostDisplay,
 	formatDurationCompact,
 	formatElapsed,
 	formatResetCountdown,
@@ -225,7 +226,15 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				extras.push(r.outcome);
 			}
 			const extraSuffix = extras.length > 0 ? ` [${extras.join(", ")}]` : "";
-			parts.push(`Last: ${formatCost(r.cost)}${dur}${turns}${cacheHit}${extraSuffix}`);
+			const hideZeroCost =
+				r.outcome === "aborted" &&
+				r.cost <= 0 &&
+				r.input <= 0 &&
+				r.output <= 0 &&
+				r.cacheRead <= 0 &&
+				r.cacheWrite <= 0;
+			const lastCostPart = hideZeroCost ? "" : formatCostDisplay(r.cost, r.costEstimated);
+			parts.push(`Last: ${`${lastCostPart}${dur}${turns}${cacheHit}${extraSuffix}`.trimStart()}`);
 		}
 		if (u.ttft) {
 			const tParts = [formatTtft(u.ttft.ttftMs)];
@@ -276,7 +285,9 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 					})()
 				: undefined;
 		const totalDetail = [sessMeta.join(", "), splitBreakdown].filter(Boolean).join(" · ");
-		parts.push(`Total: ${formatCost(u.sessionTotal.cost)}${totalDetail ? ` (${totalDetail})` : ""}`);
+		parts.push(
+			`Total: ${formatCostDisplay(u.sessionTotal.cost, u.sessionTotal.costEstimated)}${totalDetail ? ` (${totalDetail})` : ""}`,
+		);
 		return parts.join(" | ");
 	};
 

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
+import { getBuiltinModels, googleAiUltraProvider } from "@earendil-works/pi-ai/providers/all";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	resolveEffectiveUsageCost,
+	resolveZeroCostReferenceModel,
+	ZERO_COST_SUBSCRIPTION_PROVIDERS,
+} from "../extensions/statusline/cost-estimate.ts";
 import type { SubagentCostSnapshot } from "../extensions/statusline/types.ts";
 import {
 	applySubagentCostOverlay,
@@ -719,5 +725,115 @@ describe("usage accounting & tokens_per_second", () => {
 		};
 		const r2 = tracker.read(fakeSm, updatedCost);
 		assert.ok(Math.abs(r2.sessionTotal.cost - 2.28) < 1e-9, "Cache must invalidate on live subagent cost updates");
+	});
+
+	it("estimates API-equivalent cost from Pi built-in reference catalogs for every model in zero-priced subscription catalogs without mutating usage", () => {
+		// 100% coverage of google-ai-ultra, qwen-token-plan*, and xiaomi-token-plan* models in Pi 1.9.0
+		const ultraModels = googleAiUltraProvider({ clientId: "test", clientSecret: "test" }).getModels();
+		assert.ok(ultraModels.length >= 4);
+		for (const m of ultraModels) {
+			const ref = resolveZeroCostReferenceModel("google-ai-ultra", m.id);
+			assert.ok(ref, `Expected non-zero Pi built-in reference model for google-ai-ultra/${m.id}`);
+		}
+
+		for (const providerId of ZERO_COST_SUBSCRIPTION_PROVIDERS) {
+			if (providerId === "google-ai-ultra") continue;
+			const models = getBuiltinModels(providerId as Parameters<typeof getBuiltinModels>[0]);
+			assert.ok(models.length > 0, `Expected built-in models for ${providerId}`);
+			for (const m of models) {
+				const ref = resolveZeroCostReferenceModel(providerId, m.id);
+				assert.ok(ref, `Expected non-zero Pi built-in reference model for ${providerId}/${m.id}`);
+			}
+		}
+
+		// Independent expected value check for google-ai-ultra/gemini-4-neon:
+		// google catalog rates: $3/1M input, $15/1M output, $0.15/1M cacheRead
+		// 100k input ($0.30) + 20k output ($0.30) + 1M cacheRead ($0.15) = $0.75
+		const rawUsage = makeUsage(100_000, 20_000, 1_000_000, 0, 0);
+		const resolved = resolveEffectiveUsageCost(rawUsage, "google-ai-ultra", "gemini-4-neon");
+		assert.equal(resolved.estimated, true);
+		assert.ok(Math.abs(resolved.cost - 0.75) < 1e-9, `Expected $0.75, got ${resolved.cost}`);
+		// Caller's usage object must remain unmutated
+		assert.equal(rawUsage.cost.total, 0);
+
+		// Local models and explicit free models must stay $0 (never estimated)
+		assert.deepEqual(resolveEffectiveUsageCost(makeUsage(50_000, 5_000, 0, 0, 0), "llama.cpp", "qwen3"), {
+			cost: 0,
+			estimated: false,
+		});
+		assert.deepEqual(
+			resolveEffectiveUsageCost(makeUsage(50_000, 5_000, 0, 0, 0), "opencode-go", "muse-ember-1.1-free"),
+			{ cost: 0, estimated: false },
+		);
+
+		// End-to-end session & last-round integration (including compaction on active zero-cost model + empty aborted turn)
+		const entries: SessionEntry[] = [
+			{
+				type: "model_change",
+				id: "m1",
+				parentId: null,
+				timestamp: "2026-12-10T05:00:00Z",
+				provider: "google-ai-ultra",
+				modelId: "gemini-4-neon",
+			} as SessionEntry,
+			userEntry("u1", 1796500000000),
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: "2026-12-10T05:00:02Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "done" }],
+					api: "google-interactions",
+					provider: "google-ai-ultra",
+					model: "gemini-4-neon",
+					usage: makeUsage(100_000, 20_000, 1_000_000, 0, 0),
+					stopReason: "stop",
+					timestamp: 1796500002000,
+				},
+			} as SessionEntry,
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "a1",
+				timestamp: "2026-12-10T05:00:04Z",
+				summary: "compact",
+				firstKeptEntryId: "a1",
+				tokensBefore: 1_120_000,
+				usage: makeUsage(100_000, 10_000, 0, 0, 0), // $0.30 + $0.15 = $0.45
+			} as SessionEntry,
+			userEntry("u2", 1796500010000),
+			{
+				type: "message",
+				id: "a2",
+				parentId: "u2",
+				timestamp: "2026-12-10T05:00:11Z",
+				message: {
+					role: "assistant",
+					content: [],
+					api: "google-interactions",
+					provider: "google-ai-ultra",
+					model: "gemini-4-neon",
+					usage: makeUsage(0, 0, 0, 0, 0),
+					stopReason: "aborted",
+					durationMs: 1_100,
+					timestamp: 1796500011000,
+				},
+			} as SessionEntry,
+		];
+
+		const session = computeSessionUsage(entries);
+		assert.equal(session.costEstimated, true);
+		assert.ok(Math.abs(session.cost - 1.2) < 1e-9, `Expected $1.20 ($0.75 + $0.45), got ${session.cost}`);
+
+		const lastAborted = computeLastRoundUsage(entries);
+		assert.equal(lastAborted?.outcome, "aborted");
+		assert.equal(lastAborted?.cost, 0);
+		assert.equal(lastAborted?.costEstimated, undefined);
+
+		const priorCompleted = computeLastRoundUsage(entries.slice(0, 3));
+		assert.equal(priorCompleted?.costEstimated, true);
+		assert.ok(Math.abs((priorCompleted?.cost ?? 0) - 0.75) < 1e-9);
 	});
 });

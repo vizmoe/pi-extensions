@@ -1,5 +1,6 @@
 import type { AssistantMessage, AssistantMessageEvent, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { resolveEffectiveUsageCost } from "./cost-estimate.ts";
 import type {
 	ActiveExecutionSnapshot,
 	ExecutionPhase,
@@ -175,21 +176,37 @@ function parseEntryTimestampMs(entry: SessionEntry): number | undefined {
 }
 
 function addUsage(
-	target: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number },
+	target: {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+		cost: number;
+		costEstimated?: boolean;
+	},
 	usage: Usage | undefined,
-): void {
-	if (!usage) return;
+	providerId?: string,
+	modelId?: string,
+): number {
+	if (!usage) return 0;
 	target.input += finiteNonNeg(usage.input);
 	target.output += finiteNonNeg(usage.output);
 	target.cacheRead += finiteNonNeg(usage.cacheRead);
 	target.cacheWrite += finiteNonNeg(usage.cacheWrite);
-	target.cost += finiteNonNeg(usage.cost?.total);
+	const resolved = resolveEffectiveUsageCost(usage, providerId, modelId);
+	target.cost += resolved.cost;
+	if (resolved.estimated) {
+		target.costEstimated = true;
+	}
+	return resolved.cost;
 }
 
 /**
- * Compute cumulative usage across ALL entries in the session (matching Pi 1.8.0's built-in footer:
+ * Compute cumulative usage across ALL entries in the session (matching Pi 1.9.0's built-in footer:
  * assistant messages, toolResult usage, UsageEntry records, compaction & branch_summary usage),
  * plus persisted `pi-subagents` slash-command results (`custom_message` / `subagent-slash-result`).
+ * For zero-priced built-in subscription catalogs (e.g. `google-ai-ultra`, `qwen-token-plan*`,
+ * `xiaomi-token-plan*`), estimates API-equivalent value from Pi's built-in reference catalogs.
  */
 export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUsageSnapshot {
 	const totals: SessionUsageSnapshot = {
@@ -204,29 +221,37 @@ export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUs
 		subagentCost: 0,
 	};
 
+	let activeProvider: string | undefined;
+	let activeModel: string | undefined;
+
 	for (const entry of entries) {
-		if (entry.type === "usage") {
-			addUsage(totals, entry.usage);
+		if (entry.type === "model_change") {
+			activeProvider = entry.provider;
+			activeModel = entry.modelId;
+		} else if (entry.type === "usage") {
+			const effCost = addUsage(totals, entry.usage, entry.provider, entry.model);
 			if (entry.kind === "subagent") {
 				const u = extractRawUsage(entry.usage);
 				totals.subagentRuns += 1;
 				if (u) {
 					totals.subagentTokens += u.input + u.output + u.cacheRead + u.cacheWrite;
-					totals.subagentCost += u.cost;
+					totals.subagentCost += effCost;
 				}
 			}
 		} else if (entry.type === "message") {
 			if (entry.message.role === "assistant") {
-				addUsage(totals, entry.message.usage);
+				activeProvider = entry.message.provider;
+				activeModel = entry.message.model;
+				addUsage(totals, entry.message.usage, entry.message.provider, entry.message.model);
 			} else if (entry.message.role === "toolResult" && entry.message.usage) {
-				addUsage(totals, entry.message.usage);
+				const effCost = addUsage(totals, entry.message.usage);
 				if (isPiSubagentToolResult(entry.message)) {
 					const u = extractRawUsage(entry.message.usage);
 					if (u) {
 						const inspected = inspectSubagentDetails(asRecord(entry.message.details));
 						totals.subagentRuns += inspected.runs > 0 ? inspected.runs : 1;
 						totals.subagentTokens += u.input + u.output + u.cacheRead + u.cacheWrite;
-						totals.subagentCost += u.cost;
+						totals.subagentCost += effCost;
 					}
 				}
 			}
@@ -243,7 +268,7 @@ export function computeSessionUsage(entries: readonly SessionEntry[]): SessionUs
 				totals.subagentCost += slash.cost;
 			}
 		} else if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage) {
-			addUsage(totals, entry.usage);
+			addUsage(totals, entry.usage, activeProvider, activeModel);
 		}
 	}
 
@@ -460,6 +485,7 @@ function finalizeRoundAccumulator(acc: RoundAccumulator | undefined): RoundUsage
 		cacheRead: acc.cacheRead,
 		cacheWrite: acc.cacheWrite,
 		cost: acc.cost,
+		...(acc.costEstimated ? { costEstimated: true } : {}),
 		responses: acc.responses,
 		outcome: acc.outcome,
 		...(durationMs !== undefined && durationMs > 0 ? { durationMs } : {}),
@@ -496,7 +522,7 @@ function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 			continue;
 		}
 		if (entry.type === "usage") {
-			if (current) addUsage(current, entry.usage);
+			if (current) addUsage(current, entry.usage, entry.provider, entry.model);
 			continue;
 		}
 		if (entry.type !== "message") continue;
@@ -523,7 +549,7 @@ function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 			};
 		} else if (msg.role === "assistant" && current) {
 			current.responses += 1;
-			addUsage(current, msg.usage);
+			addUsage(current, msg.usage, msg.provider, msg.model);
 			const dur = finiteNonNeg(msg.durationMs);
 			current.inferenceSumMs += dur;
 			if (entryTs !== undefined) {
