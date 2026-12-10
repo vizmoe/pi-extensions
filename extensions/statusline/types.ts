@@ -409,6 +409,8 @@ export interface ModelSnapshot {
 
 export interface StatusSnapshot {
 	nowMs: number;
+	/** Optional override for model shimmer phase (ms); defaults to `nowMs`. */
+	shimmerPhaseMs?: number;
 	cwd: string;
 	sessionName?: string;
 	model?: ModelSnapshot;

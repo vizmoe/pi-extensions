@@ -39,6 +39,14 @@ const THINKING_CYCLE: readonly ThinkingLevel[] = ["off", "minimal", "low", "medi
 const LAYOUT_CLICK_CYCLE: readonly LayoutMode[] = ["auto", "balanced", "compact"];
 const FLASH_DURATION_MS = 1_200;
 const HOVER_IDLE_CLEAR_MS = 3_000;
+const MODEL_SHIMMER_FRAME_MS = 50;
+
+function resolveStaticShimmerPhaseMs(): number | undefined {
+	const raw = process.env.PI_STATUSLINE_SHIMMER_PHASE_MS?.trim();
+	if (!raw) return undefined;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
 
 export default function statuslineExtension(pi: ExtensionAPI): void {
 	let activeCtx: ExtensionContext | undefined;
@@ -100,9 +108,11 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 	let quotaManager: QuotaManager | undefined;
 	let executionTimer: ReturnType<typeof setInterval> | undefined;
 	let subagentTimer: ReturnType<typeof setInterval> | undefined;
+	let shimmerTimer: ReturnType<typeof setInterval> | undefined;
 	let subagentExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	let countdownTimer: ReturnType<typeof setTimeout> | undefined;
 	let trackedScheduleNextAtMs: number | undefined;
+	let terminalFocused = true;
 	let focusReportingTui: TUI | undefined;
 	let unsubInput: (() => void) | undefined;
 	let lastInputAtMs = Date.now();
@@ -475,6 +485,43 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	function clearShimmerTicker(): void {
+		if (shimmerTimer) {
+			clearInterval(shimmerTimer);
+			shimmerTimer = undefined;
+		}
+	}
+
+	function syncShimmerTicker(): void {
+		if (
+			resolveStaticShimmerPhaseMs() !== undefined ||
+			!enabled ||
+			activeCtx?.mode !== "tui" ||
+			!activeTui ||
+			!activeCtx.model ||
+			!terminalFocused
+		) {
+			clearShimmerTicker();
+			return;
+		}
+		if (!shimmerTimer) {
+			shimmerTimer = setInterval(() => {
+				if (
+					resolveStaticShimmerPhaseMs() !== undefined ||
+					!enabled ||
+					!activeTui ||
+					!activeCtx?.model ||
+					!terminalFocused
+				) {
+					clearShimmerTicker();
+					return;
+				}
+				bumpAndRender();
+			}, MODEL_SHIMMER_FRAME_MS);
+			shimmerTimer.unref?.();
+		}
+	}
+
 	function clearCountdownTimer(): void {
 		if (countdownTimer) {
 			clearTimeout(countdownTimer);
@@ -527,9 +574,11 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		clearInteractionTimers();
 		clearExecutionTicker();
 		clearSubagentTicker();
+		clearShimmerTicker();
 		clearSubagentExpiryTimer();
 		clearCountdownTimer();
 		trackedScheduleNextAtMs = undefined;
+		terminalFocused = true;
 		gitMonitor?.dispose();
 		gitMonitor = undefined;
 		quotaManager?.dispose();
@@ -564,6 +613,8 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				dispose(): void;
 			} => {
 				activeTui = tui;
+				terminalFocused = true;
+				syncShimmerTicker();
 				const isFullscreen = tui.mode === "fullscreen";
 				let cachedWidth = -1;
 				let cachedKey = "";
@@ -604,13 +655,21 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 						}
 						if (sawFocusIn) {
 							lastInputAtMs = Date.now();
+							terminalFocused = true;
 							quotaManager?.setFocused(true);
+							syncShimmerTicker();
 						} else if (sawFocusOut) {
+							terminalFocused = false;
+							clearShimmerTicker();
 							quotaManager?.setFocused(false);
 						}
 					}
 					if (stripped.length > 0) {
 						const now = Date.now();
+						if (!terminalFocused) {
+							terminalFocused = true;
+							syncShimmerTicker();
+						}
 						if (now - lastInputAtMs >= 15_000) {
 							quotaManager?.notifyFocusGained(now);
 						}
@@ -635,6 +694,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 				const buildSnapshot = (): StatusSnapshot => {
 					const nowMs = Date.now();
+					const staticShimmerPhaseMs = resolveStaticShimmerPhaseMs();
 					const usage = usageTracker.read(ctx.sessionManager, subagents.getCostSnapshot(nowMs));
 					const contextUsage = ctx.getContextUsage();
 					const model = ctx.model;
@@ -670,6 +730,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 
 					return {
 						nowMs,
+						...(staticShimmerPhaseMs !== undefined ? { shimmerPhaseMs: staticShimmerPhaseMs } : {}),
 						cwd: effectiveCwd,
 						sessionName: ctx.sessionManager.getSessionName(),
 						model: model
@@ -1073,6 +1134,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 						unsubBranch();
 						disableFocusReporting();
 						clearInteractionTimers();
+						clearShimmerTicker();
 						if (activeTui === tui) activeTui = undefined;
 					},
 				};
@@ -1152,6 +1214,7 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 		usageTracker.invalidate();
 		refreshMagpieFastPicks();
 		quotaManager?.syncModel(false);
+		syncShimmerTicker();
 		bumpAndRender();
 	});
 

@@ -24,6 +24,7 @@ import {
 import {
 	findHitBox,
 	hitBoxKey,
+	renderModelShimmer,
 	renderStatusline,
 	renderStatuslineWithLayout,
 	subagentUsesDifferentModel,
@@ -1283,5 +1284,48 @@ describe("responsive multi-line statusline layout", () => {
 		};
 		const estRow2 = stripVTControlCharacters(renderStatusline(DARK_THEME, estimatedRoundSnap, DEFAULT_CONFIG, 140)[1]!);
 		assert.match(estRow2, /~\$0\.750 6\.2s/);
+	});
+
+	it("renders model name with Pi Radius-style smoothstep rainbow shimmer, exact widths, and no bold SGR", () => {
+		const s0 = renderModelShimmer(DARK_THEME, "0123456789abcdef0", 0);
+		assert.equal(stripVTControlCharacters(s0), "0123456789abcdef0");
+		assert.equal(visibleWidth(s0), 17);
+		assert.equal(/\x1b\[1m/.test(s0), false);
+		assert.ok(s0.includes("\x1b[38;2;77;154;191m0"), "idx 0 -> #4d9abf");
+		assert.ok(s0.includes("\x1b[38;2;104;179;201m2"), "idx 2 -> smoothstep midpoint");
+		assert.ok(s0.includes("\x1b[38;2;131;204;210m4"), "idx 4 -> #83ccd2");
+		assert.ok(s0.includes("\x1b[38;2;241;190;87m8"), "idx 8 -> #f1be57");
+		assert.ok(s0.includes("\x1b[38;2;240;144;130mc"), "idx 12 -> #f09082");
+		assert.ok(s0.endsWith("\x1b[38;2;77;154;191m0\x1b[39m"), "idx 16 wraps -> #4d9abf + fg reset");
+
+		// Left-to-right phase shift (+4 chars at 400ms) & epoch precision
+		const s400 = renderModelShimmer(DARK_THEME, "01234567", 400);
+		assert.ok(s400.includes("\x1b[38;2;77;154;191m4"));
+		assert.equal(
+			renderModelShimmer(DARK_THEME, "gemini-4-neon", 1_796_889_600_000),
+			renderModelShimmer(DARK_THEME, "gemini-4-neon", 0),
+		);
+
+		// Row 1 model segment shifts shimmer over time while preserving hitBox, underline hover, and zero bold SGR
+		const r0 = renderStatuslineWithLayout(DARK_THEME, { ...RICH_SNAPSHOT, shimmerPhaseMs: 0 }, DEFAULT_CONFIG, 120, {
+			interactive: true,
+			hoveredKey: "model",
+		});
+		const r250 = renderStatuslineWithLayout(DARK_THEME, { ...RICH_SNAPSHOT, shimmerPhaseMs: 250 }, DEFAULT_CONFIG, 120);
+		assert.notEqual(r0.lines[0], r250.lines[0], "shimmer phase must change Row 1 ANSI");
+		assert.equal(stripVTControlCharacters(r0.lines[0]!), stripVTControlCharacters(r250.lines[0]!));
+		assert.ok(r0.lines[0]!.includes("\x1b[4m"), "hover underline composes cleanly with model shimmer");
+		assert.equal(/\x1b\[1m/.test(r0.lines[0]!), false);
+		assert.ok(visibleWidth(r0.lines[0]!) <= 120);
+
+		// no-model fallback remains flat muted (no rainbow shimmer)
+		const noModelLine = renderStatusline(
+			DARK_THEME,
+			{ ...RICH_SNAPSHOT, model: undefined, shimmerPhaseMs: 0 },
+			DEFAULT_CONFIG,
+			120,
+		)[0]!;
+		assert.ok(stripVTControlCharacters(noModelLine).includes("no-model"));
+		assert.equal(noModelLine.includes("\x1b[38;2;77;154;191m"), false);
 	});
 });
