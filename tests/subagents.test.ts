@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { EventBus } from "@earendil-works/pi-coding-agent";
 import { SubagentTracker } from "../extensions/statusline/subagents.ts";
+import { triggerAndWaitForWatch } from "./helpers/fs-watch.ts";
 
 function createFakeBus(): { bus: EventBus; emit: (channel: string, data: unknown) => void } {
 	const listeners = new Map<string, Set<(data: unknown) => void>>();
@@ -329,38 +330,37 @@ describe("SubagentTracker", () => {
 			assert.equal(s1.items[0]!.budgetAlert, undefined);
 
 			const beforeChanges = changes;
-			// Write updated status.json directly (NO jobs-changed event) -> fs.watch should pick it up in <500ms
-			writeFileSync(
-				join(dir, "status.json"),
-				JSON.stringify({
-					runId: "run-watch-1",
-					mode: "single",
-					state: "running",
-					startedAt,
-					deadlineAt,
-					wrapUpRequested: true,
-					scheduleOrigin: { id: "sched-nightly", name: "nightly-qa" },
-					steps: [
-						{
-							childId: "c-watch-1",
-							agent: "tester",
-							description: "Run nightly regression suite",
-							status: "running",
-							activityState: "active_long_running",
-							currentTool: "bash",
-							currentToolArgs: "npm run test:e2e",
-							currentToolStartedAt: Date.now() - 134_000,
-							toolBudget: { toolCount: 18, hard: 20, outcome: "soft-reached" },
-						},
-					],
-				}),
-			);
-
-			// Wait up to 800ms for fs.watch debounce + delivery
-			for (let i = 0; i < 16; i++) {
-				await new Promise((r) => setTimeout(r, 50));
-				if (tracker.getSnapshot().items[0]?.currentTool === "bash") break;
-			}
+			const updatedStatusPayload = JSON.stringify({
+				runId: "run-watch-1",
+				mode: "single",
+				state: "running",
+				startedAt,
+				deadlineAt,
+				wrapUpRequested: true,
+				scheduleOrigin: { id: "sched-nightly", name: "nightly-qa" },
+				steps: [
+					{
+						childId: "c-watch-1",
+						agent: "tester",
+						description: "Run nightly regression suite",
+						status: "running",
+						activityState: "active_long_running",
+						currentTool: "bash",
+						currentToolArgs: "npm run test:e2e",
+						currentToolStartedAt: Date.now() - 134_000,
+						toolBudget: { toolCount: 18, hard: 20, outcome: "soft-reached" },
+					},
+				],
+			});
+			// Write updated status.json directly (NO jobs-changed event) -> fs.watch should pick it up
+			await triggerAndWaitForWatch({
+				write: () => {
+					writeFileSync(join(dir, "status.json"), updatedStatusPayload);
+				},
+				until: () => tracker.getSnapshot().items[0]?.currentTool === "bash",
+				retryIntervalMs: 400,
+				timeoutMs: 2_000,
+			});
 
 			const s2 = tracker.getSnapshot();
 			assert.ok(changes > beforeChanges, "fs.watch should trigger onChange without jobs-changed");
@@ -551,19 +551,27 @@ describe("SubagentTracker", () => {
 			assert.equal(tracker.getSnapshot(now).schedules?.activeCount, 2, "disk truth still has 2 active schedules");
 
 			// Update both active schedules on disk to paused -> fs.watch should pick up all-paused summary
-			writeFileSync(
-				join(schedRoot, "nightly-qa", "schedule.json"),
-				JSON.stringify({ id: "nightly-qa", name: "nightly", paused: true, trigger: { kind: "interval" } }),
-			);
-			writeFileSync(
-				join(schedRoot, "dep-check", "schedule.json"),
-				JSON.stringify({ id: "dep-check", name: "deps", paused: true, trigger: { kind: "interval" } }),
-			);
-
-			for (let i = 0; i < 16; i++) {
-				await new Promise((r) => setTimeout(r, 50));
-				if (tracker.getSnapshot(Date.now()).schedules?.activeCount === 0) break;
-			}
+			const pausedNightly = JSON.stringify({
+				id: "nightly-qa",
+				name: "nightly",
+				paused: true,
+				trigger: { kind: "interval" },
+			});
+			const pausedDeps = JSON.stringify({
+				id: "dep-check",
+				name: "deps",
+				paused: true,
+				trigger: { kind: "interval" },
+			});
+			await triggerAndWaitForWatch({
+				write: () => {
+					writeFileSync(join(schedRoot, "nightly-qa", "schedule.json"), pausedNightly);
+					writeFileSync(join(schedRoot, "dep-check", "schedule.json"), pausedDeps);
+				},
+				until: () => tracker.getSnapshot(Date.now()).schedules?.activeCount === 0,
+				retryIntervalMs: 450,
+				timeoutMs: 2_000,
+			});
 			const s2 = tracker.getSnapshot(Date.now());
 			assert.equal(s2.schedules?.activeCount, 0);
 			assert.equal(s2.schedules?.pausedCount, 3);

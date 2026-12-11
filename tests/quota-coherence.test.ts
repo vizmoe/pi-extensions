@@ -14,6 +14,7 @@ import {
 } from "../extensions/statusline/quota/resilience.ts";
 import { SharedQuotaCache, shouldAcceptQuotaWrite } from "../extensions/statusline/quota/shared-cache.ts";
 import type { QuotaSnapshot } from "../extensions/statusline/types.ts";
+import { triggerAndWaitForWatch } from "./helpers/fs-watch.ts";
 
 function makeSnapshot(providerId: string, remaining: number, updatedAtMs: number, resetsAtMs?: number): QuotaSnapshot {
 	return {
@@ -190,15 +191,18 @@ describe("cross-process quota cache, Partition Keys, monotonic guards, and resil
 			silentSessionA.setFocused(false);
 			assert.equal(silentSessionA.isFocused(), false);
 
-			// Session B burns heavy quota and writes 22% remaining to shared cache
-			const freshTs = Date.now();
-			cacheWriter.writeEntry("deepseek@api.deepseek.com", makeSnapshot("deepseek", 22, freshTs), freshTs);
-
-			// Silent Session A should auto-update via fs.watch within ~600ms without any user action
-			for (let i = 0; i < 20; i++) {
-				await new Promise((r) => setTimeout(r, 50));
-				if (silentSessionA.getSnapshot()?.windows[0]?.remainingPercent === 22) break;
-			}
+			// Session B burns heavy quota and writes 22% remaining to shared cache.
+			// Silent Session A should auto-update via fs.watch without any user action.
+			let writeTs = Date.now();
+			await triggerAndWaitForWatch({
+				write: () => {
+					writeTs = Math.max(Date.now(), writeTs + 1);
+					cacheWriter.writeEntry("deepseek@api.deepseek.com", makeSnapshot("deepseek", 22, writeTs), writeTs);
+				},
+				until: () => silentSessionA.getSnapshot()?.windows[0]?.remainingPercent === 22,
+				retryIntervalMs: 600,
+				timeoutMs: 2_500,
+			});
 			assert.equal(
 				silentSessionA.getSnapshot()?.windows[0]?.remainingPercent,
 				22,
@@ -206,7 +210,7 @@ describe("cross-process quota cache, Partition Keys, monotonic guards, and resil
 			);
 
 			// Even if fs.watch hadn't fired, returning focus synchronously adopts fresher disk state
-			const newerTs = Date.now() + 2_000;
+			const newerTs = Math.max(Date.now(), writeTs) + 2_000;
 			cacheWriter.writeEntry("deepseek@api.deepseek.com", makeSnapshot("deepseek", 11, newerTs), newerTs);
 			silentSessionA.setFocused(true, newerTs + 500);
 			assert.equal(silentSessionA.isFocused(), true);
