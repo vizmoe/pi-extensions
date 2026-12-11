@@ -955,13 +955,11 @@ async function dispatchActiveFetch(
 		}
 		case "mistral": {
 			const headers = bearerHeaders(auth);
-			const sub = await fetchJson("https://api.mistral.ai/v1/billing/subscription", headers, signal);
-			let budget: unknown;
-			try {
-				budget = await fetchJson("https://api.mistral.ai/v1/billing/budget", headers, signal);
-			} catch {
+			const [sub, budget] = await Promise.all([
+				fetchJson("https://api.mistral.ai/v1/billing/subscription", headers, signal),
 				// budget endpoint is optional on plans without a monthly cap
-			}
+				fetchJson("https://api.mistral.ai/v1/billing/budget", headers, signal).catch(() => undefined),
+			]);
 			return { parsed: parseMistralQuota(sub, budget, nowMs) };
 		}
 		case "baseten": {
