@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -224,44 +224,103 @@ export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = process.env): b
 	);
 }
 
+interface GlimpseCandidate {
+	filePath: string;
+	trustedRoot: string;
+}
+
+function resolveGlimpseCandidatesWithRoots(
+	agentDir = resolvePiAgentDir(),
+	cwd?: string,
+	execPath = process.execPath,
+	projectTrusted = false,
+): GlimpseCandidate[] {
+	const candidates: GlimpseCandidate[] = [
+		{
+			filePath: join(agentDir, "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
+			trustedRoot: agentDir,
+		},
+		{
+			filePath: join(agentDir, "node_modules", "glimpseui", "src", "glimpse.mjs"),
+			trustedRoot: agentDir,
+		},
+	];
+	if (projectTrusted === true && cwd) {
+		candidates.push(
+			{
+				filePath: join(cwd, ".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
+				trustedRoot: cwd,
+			},
+			{
+				filePath: join(cwd, "node_modules", "glimpseui", "src", "glimpse.mjs"),
+				trustedRoot: cwd,
+			},
+		);
+	}
+	if (execPath) {
+		const prefix = dirname(dirname(execPath));
+		candidates.push({
+			filePath: join(prefix, "lib", "node_modules", "glimpseui", "src", "glimpse.mjs"),
+			trustedRoot: prefix,
+		});
+	}
+
+	const seen = new Set<string>();
+	const deduped: GlimpseCandidate[] = [];
+	for (const c of candidates) {
+		if (seen.has(c.filePath)) continue;
+		seen.add(c.filePath);
+		deduped.push(c);
+	}
+	return deduped;
+}
+
+function resolveVerifiedRealpath(filePath: string, trustedRoot: string): string | undefined {
+	try {
+		const realRoot = realpathSync(trustedRoot);
+		const realFile = realpathSync(filePath);
+		const rel = relative(realRoot, realFile);
+		const firstSeg = rel.split(/[/\\]/)[0];
+		if (!rel || firstSeg === ".." || isAbsolute(rel)) {
+			return undefined;
+		}
+		return realFile;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
- * Resolve candidate locations for optional `glimpseui`, including Pi's user/project
- * npm package directories (`~/.pi/agent/npm/node_modules/glimpseui`, `.pi/npm/node_modules/glimpseui`).
+ * Resolve candidate locations for optional `glimpseui`, including Pi's user npm directory
+ * (`~/.pi/agent/npm/node_modules/glimpseui`) and—only when `projectTrusted === true`—project-local directories.
  */
 export function resolveGlimpseCandidatePaths(
 	agentDir = resolvePiAgentDir(),
 	cwd?: string,
 	execPath = process.execPath,
+	projectTrusted = false,
 ): string[] {
-	const paths: string[] = [
-		join(agentDir, "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
-		join(agentDir, "node_modules", "glimpseui", "src", "glimpse.mjs"),
-	];
-	if (cwd) {
-		paths.push(
-			join(cwd, ".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
-			join(cwd, "node_modules", "glimpseui", "src", "glimpse.mjs"),
-		);
-	}
-	if (execPath) {
-		paths.push(join(dirname(dirname(execPath)), "lib", "node_modules", "glimpseui", "src", "glimpse.mjs"));
-	}
-	return [...new Set(paths)];
+	return resolveGlimpseCandidatesWithRoots(agentDir, cwd, execPath, projectTrusted).map((c) => c.filePath);
 }
 
 /**
  * Dynamically load optional `glimpseui` without introducing any static dependency or direct subprocess import.
- * Checks standard Node resolution first, then Pi's `~/.pi/agent/npm/node_modules/glimpseui` and project/global installs.
+ * Checks standard Node resolution first, then Pi's `~/.pi/agent/npm/node_modules/glimpseui` and global installs
+ * (plus project-local installs only when `projectTrusted === true`), verifying realpaths stay inside trusted roots.
  */
 export async function defaultGlimpseLoader(
 	agentDir = resolvePiAgentDir(),
 	cwd?: string,
+	projectTrusted = false,
+	execPath = process.execPath,
 ): Promise<GlimpseModuleLike | undefined> {
 	const moduleName = "glimpseui";
-	const specifiers: string[] = [moduleName];
-	for (const filePath of resolveGlimpseCandidatePaths(agentDir, cwd)) {
-		if (existsSync(filePath)) {
-			specifiers.push(pathToFileURL(filePath).href);
+	const specifiers = new Set<string>([moduleName]);
+	for (const candidate of resolveGlimpseCandidatesWithRoots(agentDir, cwd, execPath, projectTrusted)) {
+		if (!existsSync(candidate.filePath)) continue;
+		const verifiedRealPath = resolveVerifiedRealpath(candidate.filePath, candidate.trustedRoot);
+		if (verifiedRealPath) {
+			specifiers.add(pathToFileURL(verifiedRealPath).href);
 		}
 	}
 
@@ -283,6 +342,7 @@ export interface CapabilityProbeOptions {
 	hasUI: boolean;
 	config: InterviewConfig;
 	cwd?: string;
+	projectTrusted?: boolean;
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
 	glimpseLoader?: GlimpseModuleLoader;
@@ -333,7 +393,9 @@ async function probeGlimpseCapability(
 		return { available: false, reason: skipReason };
 	}
 
-	const loader = options.glimpseLoader ?? (() => defaultGlimpseLoader(resolvePiAgentDir(env), options.cwd));
+	const loader =
+		options.glimpseLoader ??
+		(() => defaultGlimpseLoader(resolvePiAgentDir(env), options.cwd, options.projectTrusted === true));
 	const loaded = await loader();
 	if (!loaded) {
 		return {

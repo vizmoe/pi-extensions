@@ -1055,8 +1055,11 @@ export function isQuestionAnswered(question: InterviewQuestion, draft: QuestionD
 	const customTrimmed = draft.customText.trim();
 	const hasAttachments = draft.attachments.length > 0;
 	switch (question.type) {
-		case "single":
-			return draft.singleSelected !== null || (question.allowCustom && customTrimmed.length > 0);
+		case "single": {
+			const opt =
+				draft.singleSelected !== null ? question.options.find((o) => o.value === draft.singleSelected) : undefined;
+			return Boolean(opt) || (question.allowCustom && !opt && draft.customEnabled && customTrimmed.length > 0);
+		}
 		case "multi":
 			return draft.multiSelected.length > 0 || (question.allowCustom && customTrimmed.length > 0);
 		case "text":
@@ -1078,10 +1081,11 @@ export function validateDraftForSubmit(
 
 		if (q.type === "single") {
 			const hasSelection = draft?.singleSelected !== null && draft?.singleSelected !== undefined;
-			const hasCustom = q.allowCustom && customTrimmed.length > 0;
+			const opt = hasSelection ? q.options.find((o) => o.value === draft!.singleSelected) : undefined;
+			const hasCustom = Boolean(q.allowCustom && !opt && draft?.customEnabled && customTrimmed.length > 0);
 			if (q.required && !hasSelection && !hasCustom) {
 				errors[q.id] = q.allowCustom ? "Select an option or enter a custom answer." : "Select one option.";
-			} else if (hasSelection && !q.options.some((o) => o.value === draft!.singleSelected)) {
+			} else if (hasSelection && !opt) {
 				errors[q.id] = "Selected option is no longer valid.";
 			}
 			continue;
@@ -1144,11 +1148,12 @@ export function buildAnswersFromDrafts(
 
 		if (q.type === "single") {
 			const opt = draft.singleSelected ? q.options.find((o) => o.value === draft.singleSelected) : undefined;
+			const hasCustom = Boolean(q.allowCustom && !opt && draft.customEnabled && custom.length > 0);
 			answers[q.id] = {
 				type: "single",
 				selected: opt ? opt.value : null,
 				...(opt ? { selectedLabels: [opt.label] } : {}),
-				...(q.allowCustom && custom ? { customText: custom } : {}),
+				...(hasCustom ? { customText: custom } : {}),
 				...(note ? { note } : {}),
 				...(attachments ? { attachments } : {}),
 			};

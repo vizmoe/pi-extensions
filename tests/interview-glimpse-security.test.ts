@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import vm from "node:vm";
 import { buildGlimpseHtml, parseGlimpseGuestMessage, safeJsonForScript } from "../extensions/interview/glimpse-html.ts";
 import { MAX_TEXT_LENGTH, normalizeInterviewRequest } from "../extensions/interview/schema.ts";
-import { createInitialModel } from "../extensions/interview/state.ts";
+import { createInitialModel, reduceInterview } from "../extensions/interview/state.ts";
 
 describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", () => {
 	it("enforces strict nonce-based CSP, zero inline event handlers, and neutralizes XSS/script breakout payloads", () => {
@@ -97,6 +97,16 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 					maxSelections: 1,
 				},
 				{
+					id: "pick_custom",
+					type: "single",
+					question: "Single with custom",
+					options: [
+						{ label: "One", value: "one" },
+						{ label: "Two", value: "two" },
+					],
+					allowCustom: true,
+				},
+				{
 					id: "free",
 					type: "text",
 					question: "Details",
@@ -126,6 +136,10 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 						multiSelected: ["forged", "a", "b", "a"],
 						customText: "extra note",
 					},
+					pick_custom: {
+						singleSelected: "one",
+						customText: "stale other",
+					},
 					free: {
 						textValue: huge,
 					},
@@ -141,10 +155,30 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 		assert.equal(parsed.globalNote, undefined);
 		assert.equal(parsed.drafts.choice?.singleSelected, undefined);
 		assert.equal(parsed.drafts.choice?.customText, undefined);
-		assert.deepEqual(parsed.drafts.tags?.multiSelected, ["a"]);
+		// Valid deduplicated values are preserved (not silently truncated) so submit validation rejects over-limit payloads
+		assert.deepEqual(parsed.drafts.tags?.multiSelected, ["a", "b"]);
 		assert.equal(parsed.drafts.tags?.customText, "extra note");
+		// Single-select fixed option strips stale customText when customEnabled !== true
+		assert.equal(parsed.drafts.pick_custom?.singleSelected, "one");
+		assert.equal(parsed.drafts.pick_custom?.customEnabled, false);
+		assert.equal(parsed.drafts.pick_custom?.customText, undefined);
 		assert.equal(parsed.drafts.free?.textValue?.length, MAX_TEXT_LENGTH);
 		assert.equal("unknown_q" in parsed.drafts, false);
+
+		// Applying over-limit multi payload and submitting MUST fail validation instead of silently accepting ["a"]
+		let m = createInitialModel(req);
+		m = reduceInterview(m, {
+			type: "apply_external_draft",
+			drafts: {
+				choice: { singleSelected: "safe" },
+				tags: parsed.drafts.tags!,
+				pick_custom: parsed.drafts.pick_custom!,
+				free: { textValue: "ok" },
+			},
+		});
+		m = reduceInterview(m, { type: "submit", surface: "glimpse" });
+		assert.equal(m.settled, undefined);
+		assert.match(m.validationErrors.tags ?? "", /Select at most 1/i);
 
 		// Explicit close_window, decline, cancel
 		assert.deepEqual(parseGlimpseGuestMessage({ v: 1, type: "close_window" }, req), { v: 1, type: "close_window" });
@@ -265,5 +299,367 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 			wWeb.sent.some((m) => (m as { type?: string }).type === "close_window"),
 			false,
 		);
+	});
+
+	it("enforces maxSelections, single-select custom clearing, per-question delta sync, FIFO web POST queue, attachment elision, and error banners in guest script", async () => {
+		const req = normalizeInterviewRequest({
+			title: "Guest Behavior",
+			questions: [
+				{
+					id: "q_single",
+					type: "single",
+					label: "Single",
+					question: "Pick one?",
+					options: [
+						{ label: "Alpha", value: "a" },
+						{ label: "Beta", value: "b" },
+					],
+					allowCustom: true,
+				},
+				{
+					id: "q_multi",
+					type: "multi",
+					label: "Multi",
+					question: "Pick at most 1?",
+					options: [
+						{ label: "X", value: "x" },
+						{ label: "Y", value: "y" },
+					],
+					maxSelections: 1,
+					allowCustom: true,
+				},
+			],
+		});
+
+		const model = createInitialModel(req, { webAvailable: true });
+		const { html } = buildGlimpseHtml(model, { transport: "web", webToken: "secret-tok" });
+		const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+		assert.ok(scriptMatch?.[1]);
+
+		const listeners = new Map<string, Array<(ev: unknown) => void>>();
+		const esListeners = new Map<string, Array<(ev: unknown) => void>>();
+		let eventSourceUrl = "";
+		let eventSourceClosed = false;
+
+		interface FakeNode {
+			tag: string;
+			className: string;
+			textContent: string;
+			value: string;
+			hidden: boolean;
+			dataset: Record<string, string>;
+			style: Record<string, string>;
+			children: FakeNode[];
+			classList: { toggle(): void; add(): void; remove(): void };
+			setAttribute(): void;
+			appendChild(child: FakeNode): FakeNode;
+			focus(): void;
+			querySelector(): FakeNode | null;
+			closest?(sel: string): FakeNode | null;
+		}
+		const makeNode = (tag = "div"): FakeNode => {
+			const node: FakeNode = {
+				tag,
+				className: "",
+				textContent: "",
+				value: "",
+				hidden: false,
+				dataset: {},
+				style: {},
+				children: [],
+				classList: { toggle() {}, add() {}, remove() {} },
+				setAttribute() {},
+				appendChild(child: FakeNode) {
+					node.children.push(child);
+					return child;
+				},
+				focus() {},
+				querySelector() {
+					return null;
+				},
+				closest(sel: string) {
+					if (sel === "[data-action]" && node.dataset.action) return node;
+					return null;
+				},
+			};
+			return node;
+		};
+
+		const syncErrorBanner = makeNode("div");
+		syncErrorBanner.hidden = true;
+		const settledBanner = makeNode("div");
+		settledBanner.hidden = true;
+		const nodes = new Map<string, FakeNode>([
+			["hdr-title", makeNode("h1")],
+			["hdr-desc", makeNode("p")],
+			["questions-root", makeNode("main")],
+			["sync-error-banner", syncErrorBanner],
+			["settled-banner", settledBanner],
+			["app", makeNode("div")],
+		]);
+
+		const fetchCalls: Array<{
+			url: string;
+			headers: Record<string, string>;
+			body: Record<string, unknown>;
+			resolve: (res: unknown) => void;
+			reject: (err: Error) => void;
+		}> = [];
+
+		class FakeEventSource {
+			constructor(url: string) {
+				eventSourceUrl = url;
+			}
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				const list = esListeners.get(type) ?? [];
+				list.push(fn);
+				esListeners.set(type, list);
+			}
+			close() {
+				eventSourceClosed = true;
+			}
+		}
+
+		const sandbox = {
+			window: {} as Record<string, unknown>,
+			document: {
+				activeElement: null,
+				getElementById(id: string) {
+					return nodes.get(id) ?? null;
+				},
+				createElement(tag: string) {
+					return makeNode(tag);
+				},
+				createElementNS(_ns: string, tag: string) {
+					return makeNode(tag);
+				},
+				createTextNode(text: string) {
+					const n = makeNode("#text");
+					n.textContent = text;
+					return n;
+				},
+				addEventListener(type: string, fn: (ev: unknown) => void) {
+					const list = listeners.get(type) ?? [];
+					list.push(fn);
+					listeners.set(type, list);
+				},
+			},
+			EventSource: FakeEventSource,
+			fetch(url: string, opts: { headers: Record<string, string>; body: string }) {
+				return new Promise((resolve, reject) => {
+					fetchCalls.push({
+						url,
+						headers: opts.headers,
+						body: JSON.parse(opts.body) as Record<string, unknown>,
+						resolve,
+						reject,
+					});
+				});
+			},
+			encodeURIComponent,
+		};
+
+		vm.runInNewContext(scriptMatch[1], sandbox, { filename: "guest-web-behavior.js" });
+
+		// 1. EventSource includes token and ephemeral clientId; initial ready POST includes matching X-Interview-Client-Id
+		const esParsed = new URL(eventSourceUrl, "http://127.0.0.1");
+		const clientId = esParsed.searchParams.get("clientId");
+		assert.ok(clientId && clientId.length >= 6);
+		await new Promise((r) => setImmediate(r));
+		assert.equal(fetchCalls.length, 1);
+		assert.equal(fetchCalls[0]!.body.type, "ready");
+		assert.equal(fetchCalls[0]!.headers["X-Interview-Client-Id"], clientId);
+		fetchCalls[0]!.resolve({ ok: true });
+		await new Promise((r) => setImmediate(r));
+
+		const clickHandlers = listeners.get("click") ?? [];
+		const inputHandlers = listeners.get("input") ?? [];
+
+		// 2. Typing custom text in q_single then clicking fixed option "a" clears customText & sends ONLY q_single delta (no attachments/q_multi)
+		const customTarget = makeNode("input");
+		customTarget.dataset = { field: "custom", qid: "q_single" };
+		customTarget.value = "My custom choice";
+		for (const h of inputHandlers) h({ target: customTarget });
+		await new Promise((r) => setImmediate(r));
+		assert.equal(fetchCalls.length, 2);
+		const customSyncDrafts = fetchCalls[1]!.body.drafts as Record<string, Record<string, unknown>>;
+		assert.deepEqual(Object.keys(customSyncDrafts), ["q_single"]);
+		assert.equal(customSyncDrafts.q_single?.customText, "My custom choice");
+		assert.equal("attachments" in (customSyncDrafts.q_single ?? {}), false);
+		fetchCalls[1]!.resolve({ ok: true });
+		await new Promise((r) => setImmediate(r));
+
+		const pickBtn = makeNode("button");
+		pickBtn.dataset = { action: "pick_single", qid: "q_single", val: "a" };
+		for (const h of clickHandlers) h({ target: pickBtn });
+		await new Promise((r) => setImmediate(r));
+		assert.equal(fetchCalls.length, 3);
+		const pickDrafts = fetchCalls[2]!.body.drafts as Record<string, Record<string, unknown>>;
+		assert.deepEqual(Object.keys(pickDrafts), ["q_single"]);
+		assert.equal(pickDrafts.q_single?.singleSelected, "a");
+		assert.equal(pickDrafts.q_single?.customEnabled, false);
+		assert.equal(pickDrafts.q_single?.customText, "");
+		fetchCalls[2]!.resolve({ ok: true });
+		await new Promise((r) => setImmediate(r));
+
+		// 3. toggle_multi allows first option "x", blocks second option "y" because maxSelections=1
+		const toggleX = makeNode("button");
+		toggleX.dataset = { action: "toggle_multi", qid: "q_multi", val: "x" };
+		for (const h of clickHandlers) h({ target: toggleX });
+		await new Promise((r) => setImmediate(r));
+		assert.equal(fetchCalls.length, 4);
+		assert.deepEqual((fetchCalls[3]!.body.drafts as Record<string, Record<string, unknown>>).q_multi?.multiSelected, [
+			"x",
+		]);
+		// Test FIFO serialization + non-2xx error banner!
+		const toggleY = makeNode("button");
+		toggleY.dataset = { action: "toggle_multi", qid: "q_multi", val: "y" };
+		for (const h of clickHandlers) h({ target: toggleY });
+		await new Promise((r) => setImmediate(r));
+		// Blocked by maxSelections=1 -> NO 5th fetch call emitted!
+		assert.equal(fetchCalls.length, 4);
+
+		// Simulate 413 error on fetchCalls[3] -> shows #sync-error-banner
+		fetchCalls[3]!.resolve({
+			ok: false,
+			status: 413,
+			json: async () => ({ ok: false, error: "Payload too large" }),
+		});
+		await new Promise((r) => setTimeout(r, 5));
+		assert.equal(syncErrorBanner.hidden, false);
+		assert.match(syncErrorBanner.textContent, /Payload too large/);
+
+		// 4. Incoming SSE state records attachments as synced, so submit omits already-synced attachments;
+		//    FIFO queue waits for prior POST before dispatching submit, and 200 OK clears #sync-error-banner!
+		const applyState = sandbox.window.__piInterviewApplyState as (p: unknown) => void;
+		applyState({
+			version: 1,
+			request: req,
+			activeTab: 0,
+			drafts: {
+				q_single: {
+					singleSelected: "a",
+					multiSelected: [],
+					textValue: "",
+					confirmed: null,
+					customEnabled: false,
+					customText: "",
+					note: "",
+					attachments: [{ id: "att-1", name: "a.png", mimeType: "image/png", dataBase64: "AAAA", bytes: 3 }],
+				},
+				q_multi: {
+					singleSelected: null,
+					multiSelected: ["x"],
+					textValue: "",
+					confirmed: null,
+					customEnabled: false,
+					customText: "",
+					note: "",
+					attachments: [],
+				},
+			},
+			globalNote: "",
+			validationErrors: {},
+			revision: 3,
+		});
+
+		const submitBtn = makeNode("button");
+		submitBtn.dataset = { action: "submit" };
+		for (const h of clickHandlers) h({ target: submitBtn });
+		await new Promise((r) => setImmediate(r));
+		assert.equal(fetchCalls.length, 5);
+		assert.equal(fetchCalls[4]!.body.type, "submit");
+		const submitDrafts = fetchCalls[4]!.body.drafts as Record<string, Record<string, unknown>>;
+		assert.equal("attachments" in (submitDrafts.q_single ?? {}), false, "Already-synced attachment must be elided");
+		fetchCalls[4]!.resolve({ ok: true });
+		await new Promise((r) => setTimeout(r, 5));
+		assert.equal(syncErrorBanner.hidden, true, "200 OK must clear sync error banner");
+
+		// 5. Network failure shows banner, then settled SSE event clears it and ignores post-settled rejections
+		const cancelBtn = makeNode("button");
+		cancelBtn.dataset = { action: "cancel" };
+		for (const h of clickHandlers) h({ target: cancelBtn });
+		await new Promise((r) => setImmediate(r));
+		assert.equal(fetchCalls.length, 6);
+		fetchCalls[5]!.reject(new Error("connection dropped"));
+		await new Promise((r) => setTimeout(r, 5));
+		assert.equal(syncErrorBanner.hidden, false);
+		assert.match(syncErrorBanner.textContent, /connection dropped/);
+
+		for (const h of esListeners.get("settled") ?? []) h({ data: "accept" });
+		assert.equal(eventSourceClosed, true);
+		assert.equal(syncErrorBanner.hidden, true);
+		assert.equal(settledBanner.hidden, false);
+
+		// 6. Debounced rapid input coalesces into a single POST and flushes immediately on cancel/submit
+		const debouncedSent: Array<Record<string, unknown>> = [];
+		const debouncedListeners = new Map<string, Array<(ev: unknown) => void>>();
+		const timers = new Map<number, () => void>();
+		let nextTimerId = 1;
+		const debouncedSandbox = {
+			window: {
+				glimpse: {
+					send(msg: Record<string, unknown>) {
+						debouncedSent.push(msg);
+					},
+				},
+			},
+			document: {
+				activeElement: null,
+				getElementById(id: string) {
+					return nodes.get(id) ?? null;
+				},
+				createElement(tag: string) {
+					return makeNode(tag);
+				},
+				createElementNS(_ns: string, tag: string) {
+					return makeNode(tag);
+				},
+				createTextNode(text: string) {
+					const n = makeNode("#text");
+					n.textContent = text;
+					return n;
+				},
+				addEventListener(type: string, fn: (ev: unknown) => void) {
+					const list = debouncedListeners.get(type) ?? [];
+					list.push(fn);
+					debouncedListeners.set(type, list);
+				},
+			},
+			setTimeout(fn: () => void) {
+				const id = nextTimerId++;
+				timers.set(id, fn);
+				return id;
+			},
+			clearTimeout(id: number) {
+				timers.delete(id);
+			},
+			encodeURIComponent,
+		};
+		const { html: glimpseHtml } = buildGlimpseHtml(model, { transport: "glimpse" });
+		const glimpseScript = glimpseHtml.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1]!;
+		vm.runInNewContext(glimpseScript, debouncedSandbox, { filename: "guest-debounce.js" });
+		assert.equal(debouncedSent.length, 1); // ready
+
+		const dInputHandlers = debouncedListeners.get("input") ?? [];
+		const dClickHandlers = debouncedListeners.get("click") ?? [];
+		const noteTarget = makeNode("input");
+		noteTarget.dataset = { field: "note", qid: "q_single" };
+		for (const text of ["a", "ab", "abc"]) {
+			noteTarget.value = text;
+			for (const h of dInputHandlers) h({ target: noteTarget });
+		}
+		assert.equal(debouncedSent.length, 1, "Rapid input must be debounced");
+		assert.equal(timers.size, 1, "Only one debounced timer should remain active");
+
+		// Clicking cancel flushes the pending debounced note immediately before sending cancel
+		const dCancel = makeNode("button");
+		dCancel.dataset = { action: "cancel" };
+		for (const h of dClickHandlers) h({ target: dCancel });
+		assert.equal(timers.size, 0);
+		assert.equal(debouncedSent.length, 3);
+		assert.equal(debouncedSent[1]!.type, "sync");
+		assert.equal((debouncedSent[1]!.drafts as Record<string, Record<string, unknown>>).q_single?.note, "abc");
+		assert.equal(debouncedSent[2]!.type, "cancel");
 	});
 });

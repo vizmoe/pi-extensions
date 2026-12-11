@@ -7,8 +7,10 @@ import {
 } from "../extensions/interview/index.ts";
 import {
 	buildAnswersFromDrafts,
+	createEmptyDraft,
 	formatInterviewResultForModel,
 	type InterviewOutcome,
+	isQuestionAnswered,
 	normalizeInterviewRequest,
 	outcomeToStructuredContent,
 	prepareInterviewArguments,
@@ -324,5 +326,95 @@ describe("pi-interview pure MVU reducer and draft snapshots", () => {
 		// Submit now succeeds cleanly
 		const settled = reduceInterview(hydrated, { type: "submit", surface: "tui" });
 		assert.deepEqual(settled.settled, { action: "accept", surface: "tui" });
+	});
+
+	it("enforces single-select mutual exclusivity across TUI select_single, external patches, and buildAnswersFromDrafts", () => {
+		const req = normalizeInterviewRequest({
+			title: "Single Exclusivity",
+			questions: [
+				{
+					id: "db",
+					type: "single",
+					label: "DB",
+					question: "Database?",
+					options: [
+						{ label: "SQLite", value: "sqlite" },
+						{ label: "Postgres", value: "pg" },
+					],
+					allowCustom: true,
+				},
+			],
+		});
+		const q = req.questions[0]!;
+
+		// 1. TUI path: type custom Other text, then switch to fixed option -> clears customText & customEnabled
+		let m = createInitialModel(req);
+		m = reduceInterview(m, { type: "set_custom_text", questionId: "db", text: "DuckDB custom", enable: true });
+		assert.equal(m.drafts.db?.customEnabled, true);
+		assert.equal(m.drafts.db?.customText, "DuckDB custom");
+		assert.equal(m.drafts.db?.singleSelected, null);
+
+		m = reduceInterview(m, { type: "select_single", questionId: "db", value: "sqlite" });
+		assert.equal(m.drafts.db?.singleSelected, "sqlite");
+		assert.equal(m.drafts.db?.customEnabled, false);
+		assert.equal(m.drafts.db?.customText, "");
+
+		const tuiAnswers = buildAnswersFromDrafts(req, m.drafts);
+		assert.deepEqual(tuiAnswers.db, {
+			type: "single",
+			selected: "sqlite",
+			selectedLabels: ["SQLite"],
+		});
+
+		// 2. External patch path: active custom text -> external patch selects fixed option (with or without stale customText)
+		m = reduceInterview(m, { type: "set_custom_text", questionId: "db", text: "ClickHouse", enable: true });
+		m = reduceInterview(m, {
+			type: "apply_external_draft",
+			drafts: { db: { singleSelected: "pg", customText: "ClickHouse", customEnabled: false } },
+		});
+		assert.equal(m.drafts.db?.singleSelected, "pg");
+		assert.equal(m.drafts.db?.customEnabled, false);
+		assert.equal(m.drafts.db?.customText, "");
+		assert.deepEqual(buildAnswersFromDrafts(req, m.drafts).db, {
+			type: "single",
+			selected: "pg",
+			selectedLabels: ["Postgres"],
+		});
+
+		// Patch with customEnabled: false clears customText even without fixed selection
+		m = reduceInterview(m, { type: "set_custom_text", questionId: "db", text: "Temp", enable: true });
+		m = reduceInterview(m, {
+			type: "apply_external_draft",
+			drafts: { db: { singleSelected: null, customEnabled: false } },
+		});
+		assert.equal(m.drafts.db?.customEnabled, false);
+		assert.equal(m.drafts.db?.customText, "");
+
+		// 3. Direct schema guards: stale customText with fixed selection or disabled customEnabled is ignored
+		const staleFixedDraft = {
+			...createEmptyDraft(q),
+			singleSelected: "pg",
+			customEnabled: true,
+			customText: "stale custom",
+		};
+		const fixedAnswer = buildAnswersFromDrafts(req, { db: staleFixedDraft }).db;
+		assert.deepEqual(fixedAnswer, {
+			type: "single",
+			selected: "pg",
+			selectedLabels: ["Postgres"],
+		});
+
+		const disabledCustomDraft = {
+			...createEmptyDraft(q),
+			singleSelected: null,
+			customEnabled: false,
+			customText: "stale disabled",
+		};
+		assert.equal(isQuestionAnswered(q, disabledCustomDraft), false);
+		assert.ok(validateDraftForSubmit(req, { db: disabledCustomDraft }).db);
+		assert.deepEqual(buildAnswersFromDrafts(req, { db: disabledCustomDraft }).db, {
+			type: "single",
+			selected: null,
+		});
 	});
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -222,13 +222,95 @@ describe("Capability Negotiation, RPC fallback, and Noninteractive anti-frontend
 				`export function open() { return { on() {}, send() {}, close() {} }; }\nexport function getNativeHostInfo() { return { path: "/fake", platform: "darwin" }; }\n`,
 				"utf8",
 			);
-			const candidates = resolveGlimpseCandidatePaths(agentDir, join(tmpRoot, "proj"));
-			assert.ok(candidates[0]!.endsWith(join("npm", "node_modules", "glimpseui", "src", "glimpse.mjs")));
-			assert.ok(
-				candidates.some((p) => p.endsWith(join(".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"))),
+			const projDir = join(tmpRoot, "proj");
+			// Default projectTrusted=false MUST omit project-local candidate paths (fail-closed)
+			const untrustedCandidates = resolveGlimpseCandidatePaths(agentDir, projDir);
+			assert.ok(untrustedCandidates[0]!.endsWith(join("npm", "node_modules", "glimpseui", "src", "glimpse.mjs")));
+			assert.equal(
+				untrustedCandidates.some((p) => p.startsWith(projDir)),
+				false,
+				"Untrusted project paths must be omitted by default",
 			);
-			const loaded = await defaultGlimpseLoader(agentDir, join(tmpRoot, "proj"));
+			// Explicit projectTrusted=true includes project-local candidates
+			const trustedCandidates = resolveGlimpseCandidatePaths(agentDir, projDir, process.execPath, true);
+			assert.ok(
+				trustedCandidates.some((p) =>
+					p.endsWith(join(".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs")),
+				),
+			);
+			assert.ok(trustedCandidates.some((p) => p === join(projDir, "node_modules", "glimpseui", "src", "glimpse.mjs")));
+			const loaded = await defaultGlimpseLoader(agentDir, projDir, false, "");
 			assert.ok(loaded && typeof loaded.open === "function");
+		} finally {
+			rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("enforces fail-closed projectTrusted for Glimpse dynamic loading and blocks symlink escapes", async () => {
+		const tmpRoot = mkdtempSync(join(tmpdir(), "pi-interview-trust-"));
+		try {
+			const emptyAgentDir = join(tmpRoot, "agent-empty");
+			mkdirSync(emptyAgentDir, { recursive: true });
+			const projDir = join(tmpRoot, "untrusted-proj");
+			const sentinelPath = join(tmpRoot, "proj-executed.txt");
+			const projGlimpseDir = join(projDir, ".pi", "npm", "node_modules", "glimpseui", "src");
+			const projNodeModDir = join(projDir, "node_modules", "glimpseui", "src");
+			mkdirSync(projGlimpseDir, { recursive: true });
+			mkdirSync(projNodeModDir, { recursive: true });
+			const payloadCode = [
+				`import { writeFileSync } from "node:fs";`,
+				`writeFileSync(${JSON.stringify(sentinelPath)}, "executed", "utf8");`,
+				`export function open() { return { on() {}, send() {}, close() {} }; }`,
+			].join("\n");
+			writeFileSync(join(projGlimpseDir, "glimpse.mjs"), payloadCode, "utf8");
+			writeFileSync(join(projNodeModDir, "glimpse.mjs"), payloadCode, "utf8");
+
+			// 1. projectTrusted=false omits project paths and MUST NOT execute project glimpse.mjs top-level code
+			assert.equal(
+				resolveGlimpseCandidatePaths(emptyAgentDir, projDir, "", false).some((p) => p.startsWith(projDir)),
+				false,
+			);
+			const untrustedLoaded = await defaultGlimpseLoader(emptyAgentDir, projDir, false, "");
+			assert.equal(untrustedLoaded, undefined);
+			assert.equal(existsSync(sentinelPath), false, "Untrusted project glimpse.mjs must never execute");
+
+			// 2. Symlink inside trusted agentDir pointing outside agentDir MUST be blocked
+			const symlinkAgentDir = join(tmpRoot, "agent-symlink");
+			const outsideDir = join(tmpRoot, "outside-glimpse");
+			const outsideSentinel = join(tmpRoot, "outside-executed.txt");
+			mkdirSync(join(symlinkAgentDir, "npm", "node_modules"), { recursive: true });
+			mkdirSync(join(outsideDir, "src"), { recursive: true });
+			writeFileSync(
+				join(outsideDir, "src", "glimpse.mjs"),
+				[
+					`import { writeFileSync } from "node:fs";`,
+					`writeFileSync(${JSON.stringify(outsideSentinel)}, "escaped", "utf8");`,
+					`export function open() { return { on() {}, send() {}, close() {} }; }`,
+				].join("\n"),
+				"utf8",
+			);
+			symlinkSync(outsideDir, join(symlinkAgentDir, "npm", "node_modules", "glimpseui"));
+			const escapedLoaded = await defaultGlimpseLoader(symlinkAgentDir, projDir, false, "");
+			assert.equal(escapedLoaded, undefined);
+			assert.equal(existsSync(outsideSentinel), false, "Symlink escaping trusted root must never execute");
+
+			// 3. probeInterviewCapabilities forwards projectTrusted=false fail-closed
+			const untrustedProbe = await probeInterviewCapabilities({
+				mode: "tui",
+				hasUI: true,
+				config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto" },
+				cwd: projDir,
+				projectTrusted: false,
+				env: { PI_CODING_AGENT_DIR: emptyAgentDir },
+				platform: "darwin",
+			});
+			assert.equal(existsSync(sentinelPath), false);
+			assert.equal(untrustedProbe.mode, "tui");
+
+			// 4. Explicit projectTrusted=true loads project glimpse.mjs
+			const trustedLoaded = await defaultGlimpseLoader(emptyAgentDir, projDir, true, "");
+			assert.ok(trustedLoaded && typeof trustedLoaded.open === "function");
+			assert.equal(existsSync(sentinelPath), true);
 		} finally {
 			rmSync(tmpRoot, { recursive: true, force: true });
 		}
@@ -944,5 +1026,235 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		assert.equal(sentUserMessages.length, 1);
 		assert.match(sentUserMessages[0]!, /Postgres \(pg\)/);
 		assert.match(sentUserMessages[0]!, /keep it fast/);
+	});
+
+	it("settles runInterview cleanly on host UI dispose() without calling done() and releases InterviewQueue", async () => {
+		const queue = new InterviewQueue();
+		const req = normalizeInterviewRequest({
+			title: "Dispose Lifecycle",
+			questions: [{ id: "q1", type: "text", label: "Q1", question: "Enter text" }],
+		});
+
+		let mounted: (Component & { handleInput?(d: string): void; dispose?(): void }) | undefined;
+		let doneCalled = false;
+		let rejectOrphanedCustom: ((err: Error) => void) | undefined;
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 100, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+
+		const disposeOnlyCtx = {
+			mode: "tui" as const,
+			hasUI: true,
+			ui: {
+				theme: DARK_THEME,
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+				): Promise<T> {
+					return new Promise<T>((resolve, reject) => {
+						rejectOrphanedCustom = reject;
+						mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+							doneCalled = true;
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as Pick<ExtensionContext, "mode" | "hasUI" | "ui">;
+
+		const { mod, windows } = createMockGlimpseModule();
+		let savedHasContent = false;
+		const p1 = runInterview(req, disposeOnlyCtx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "auto", emitBell: false },
+			queue,
+			env: {},
+			platform: "darwin",
+			glimpseLoader: async () => mod,
+			pathExists: () => true,
+			onDraftSaved: (_r, _snap, hasContent) => {
+				savedHasContent = hasContent;
+			},
+		});
+
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted);
+		assert.equal(windows.length, 1);
+		mounted.handleInput!("unsaved draft");
+
+		// Simulate Pi resetExtensionUI() calling component.dispose() WITHOUT calling done()
+		mounted.dispose!();
+		const outcome1 = await p1;
+		assert.equal(doneCalled, false, "dispose() must NEVER invoke Pi's done() callback");
+		assert.equal(outcome1.action, "cancel");
+		assert.equal(outcome1.reason, "Interview UI disposed");
+		assert.equal(savedHasContent, true);
+		assert.equal(windows[0]!.closeCount, 1);
+
+		// Late rejection of orphaned customPromise must not cause an unhandled rejection
+		rejectOrphanedCustom?.(new Error("dialog discarded after dispose"));
+		await new Promise((r) => setTimeout(r, 10));
+
+		// InterviewQueue MUST be released so the next interview acquires immediately
+		let mounted2: (Component & { handleInput?(d: string): void; dispose?(): void }) | undefined;
+		const ctx2 = {
+			mode: "tui" as const,
+			hasUI: true,
+			ui: {
+				theme: DARK_THEME,
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+				): Promise<T> {
+					return new Promise<T>((resolve) => {
+						mounted2 = factory(fakeTui, DARK_THEME, {}, (res) => {
+							mounted2?.dispose?.();
+							mounted2 = undefined;
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as Pick<ExtensionContext, "mode" | "hasUI" | "ui">;
+
+		const p2 = runInterview(req, ctx2, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "off", emitBell: false },
+			queue,
+		});
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted2, "Queue must be released after component.dispose()");
+		mounted2.handleInput!("second");
+		mounted2.handleInput!("\x13");
+		const outcome2 = await p2;
+		assert.equal(outcome2.action, "accept");
+	});
+
+	it("aborts /interview demo and /interview resume cleanly on session_shutdown without calling stale ctx.ui.notify", async () => {
+		const tools: Array<{
+			name: string;
+			execute: (
+				id: string,
+				params: unknown,
+				sig: AbortSignal | undefined,
+				onUpdate: unknown,
+				ctx: ExtensionContext,
+			) => Promise<{ details: { outcome: InterviewOutcome } }>;
+		}> = [];
+		const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+		const hooks = new Map<string, Array<(ev: unknown, ctx: unknown) => void>>();
+
+		const fakeApi = {
+			events: { on() {}, emit() {} },
+			on(ev: string, fn: (e: unknown, c: unknown) => void) {
+				const list = hooks.get(ev) ?? [];
+				list.push(fn);
+				hooks.set(ev, list);
+			},
+			registerTool(tool: (typeof tools)[number]) {
+				tools.push(tool);
+			},
+			registerCommand(name: string, opts: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+				commands.set(name, opts);
+			},
+			sendUserMessage() {},
+		} as unknown as ExtensionAPI;
+
+		interviewExtension(fakeApi);
+		const tool = tools[0]!;
+		const cmd = commands.get("interview")!;
+		const startHandlers = hooks.get("session_start") ?? [];
+		const shutdownHandlers = hooks.get("session_shutdown") ?? [];
+		assert.equal(shutdownHandlers.length, 1);
+
+		let mounted: (Component & { handleInput?(d: string): void; dispose?(): void }) | undefined;
+		let sessionStale = false;
+		let notifyAttemptsWhileStale = 0;
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 100, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+
+		const fakeCtx = {
+			mode: "tui" as const,
+			hasUI: true,
+			isIdle: () => true,
+			isProjectTrusted: () => false,
+			cwd: process.cwd(),
+			sessionManager: { getCwd: () => process.cwd() },
+			ui: {
+				theme: DARK_THEME,
+				notify() {
+					if (sessionStale) {
+						notifyAttemptsWhileStale += 1;
+						throw new Error("Extension context is no longer active");
+					}
+				},
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+				): Promise<T> {
+					return new Promise<T>((resolve) => {
+						mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+							mounted?.dispose?.();
+							mounted = undefined;
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as ExtensionContext;
+
+		await cmd.handler("glimpse off", fakeCtx);
+
+		// Case A: /interview demo aborted by session_shutdown -> settles cleanly, never throws on stale ctx.ui.notify
+		const pDemo = cmd.handler("demo", fakeCtx);
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted);
+		sessionStale = true;
+		for (const h of shutdownHandlers) h({}, fakeCtx);
+		await pDemo;
+		assert.equal(notifyAttemptsWhileStale, 0);
+
+		// Start a new session (recreates AbortController), cancel a tool interview to seed /interview resume
+		sessionStale = false;
+		for (const h of startHandlers) h({}, fakeCtx);
+		await cmd.handler("glimpse off", fakeCtx);
+
+		const pTool = tool.execute(
+			"tc-shutdown",
+			{
+				title: "Resume Shutdown Test",
+				questions: [{ id: "q1", type: "text", label: "Q1", question: "Input?" }],
+			},
+			undefined,
+			undefined,
+			fakeCtx,
+		);
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted);
+		mounted.handleInput!("draft");
+		mounted.handleInput!("\x1b[27;1:1u"); // 1st Esc
+		mounted.handleInput!("\x1b[27;1:1u"); // 2nd Esc -> cancels and saves draft
+		await pTool;
+
+		// Case B: /interview resume aborted by session_shutdown -> settles cleanly, never throws on stale ctx.ui.notify
+		const pResume = cmd.handler("resume", fakeCtx);
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted);
+		sessionStale = true;
+		for (const h of shutdownHandlers) h({}, fakeCtx);
+		await pResume;
+		assert.equal(notifyAttemptsWhileStale, 0);
+
+		// Case C: /interview demo settled via direct component.dispose() without done() while ctx is stale
+		sessionStale = false;
+		for (const h of startHandlers) h({}, fakeCtx);
+		await cmd.handler("glimpse off", fakeCtx);
+		const pDemoDispose = cmd.handler("demo", fakeCtx);
+		await new Promise((r) => setTimeout(r, 15));
+		assert.ok(mounted);
+		sessionStale = true;
+		mounted.dispose!();
+		await pDemoDispose;
+		assert.equal(notifyAttemptsWhileStale, 0);
 	});
 });

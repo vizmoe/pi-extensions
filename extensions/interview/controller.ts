@@ -87,6 +87,7 @@ export class InterviewQueue {
 export interface RunInterviewOptions {
 	config: InterviewConfig;
 	cwd?: string;
+	projectTrusted?: boolean;
 	signal?: AbortSignal;
 	queue?: InterviewQueue;
 	initialDraft?: SerializableDraftSnapshot;
@@ -174,6 +175,7 @@ export async function runInterview(
 			hasUI: ctx.hasUI,
 			config: options.config,
 			cwd: options.cwd,
+			projectTrusted: options.projectTrusted === true,
 			env: options.env,
 			platform: options.platform,
 			glimpseLoader: options.glimpseLoader,
@@ -236,6 +238,11 @@ async function runTuiWithOptionalSurfaces(
 	let activeWeb: LoopbackWebSurface | undefined;
 	let doneFn: ((result: InterviewOutcome) => void) | undefined;
 	let settled = false;
+	let disposedWon = false;
+	let resolveDisposed!: (outcome: InterviewOutcome) => void;
+	const disposedPromise = new Promise<InterviewOutcome>((resolve) => {
+		resolveDisposed = resolve;
+	});
 
 	const teardownChildren = (settledAction?: string): void => {
 		const g = activeGlimpse;
@@ -261,10 +268,19 @@ async function runTuiWithOptionalSurfaces(
 		teardownChildren(outcome.action);
 		const done = doneFn;
 		doneFn = undefined;
-		done?.(outcome);
+		if (done) {
+			done(outcome);
+		} else {
+			disposedWon = true;
+			resolveDisposed(outcome);
+		}
 	};
 
-	const dispatch = (msg: InterviewMsg, source: "tui" | "glimpse" | "web" | "host" = "tui"): void => {
+	const dispatch = (
+		msg: InterviewMsg,
+		source: "tui" | "glimpse" | "web" | "host" = "tui",
+		originClientId?: string,
+	): void => {
 		if (settled) return;
 		const next = reduceInterview(model, msg);
 		model = next;
@@ -285,7 +301,7 @@ async function runTuiWithOptionalSurfaces(
 		}
 		if (activeWeb?.isListening()) {
 			if (source === "web" && !hasErrors) {
-				activeWeb.markExternalRevision(model.revision, model);
+				activeWeb.pushModel(model, false, originClientId);
 			} else {
 				activeWeb.pushModel(model, hasErrors);
 			}
@@ -294,7 +310,11 @@ async function runTuiWithOptionalSurfaces(
 
 	const appearance: "dark" | "light" = ctx.ui.theme?.appearance === "light" ? "light" : "dark";
 
-	const handleExternalGuestMessage = (gMsg: GlimpseGuestMessage, surfaceKind: "glimpse" | "web"): void => {
+	const handleExternalGuestMessage = (
+		gMsg: GlimpseGuestMessage,
+		surfaceKind: "glimpse" | "web",
+		originClientId?: string,
+	): void => {
 		if (settled) return;
 		switch (gMsg.type) {
 			case "sync":
@@ -306,6 +326,7 @@ async function runTuiWithOptionalSurfaces(
 						activeTab: gMsg.activeTab,
 					},
 					surfaceKind,
+					originClientId,
 				);
 				break;
 			case "submit":
@@ -316,11 +337,12 @@ async function runTuiWithOptionalSurfaces(
 						globalNote: gMsg.globalNote,
 					},
 					surfaceKind,
+					originClientId,
 				);
-				dispatch({ type: "submit", surface: surfaceKind }, surfaceKind);
+				dispatch({ type: "submit", surface: surfaceKind }, surfaceKind, originClientId);
 				break;
 			case "decline":
-				dispatch({ type: "decline", surface: surfaceKind, reason: gMsg.reason }, surfaceKind);
+				dispatch({ type: "decline", surface: surfaceKind, reason: gMsg.reason }, surfaceKind, originClientId);
 				break;
 			case "cancel":
 				dispatch(
@@ -330,6 +352,7 @@ async function runTuiWithOptionalSurfaces(
 						reason: gMsg.reason ?? (surfaceKind === "web" ? "Cancelled in Web UI" : "Cancelled in Glimpse"),
 					},
 					surfaceKind,
+					originClientId,
 				);
 				break;
 			case "close_window":
@@ -403,7 +426,7 @@ async function runTuiWithOptionalSurfaces(
 			isRemote: caps.isRemote,
 			env: options.env,
 			callbacks: {
-				onGuestMessage: (gMsg) => handleExternalGuestMessage(gMsg, "web"),
+				onGuestMessage: (gMsg, clientId) => handleExternalGuestMessage(gMsg, "web", clientId),
 				onError: (errMsg) => {
 					if (!settled) {
 						dispatch({ type: "web_status", state: "error", error: errMsg }, "host");
@@ -446,7 +469,7 @@ async function runTuiWithOptionalSurfaces(
 	options.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
 	try {
-		const result = await ctx.ui.custom<InterviewOutcome>(
+		const customPromise = ctx.ui.custom<InterviewOutcome>(
 			(tui, theme, _keybindings, done) => {
 				doneFn = done;
 
@@ -500,6 +523,20 @@ async function runTuiWithOptionalSurfaces(
 					handleMouse: (ev) => comp.handleMouse(ev),
 					invalidate: () => comp.invalidate(),
 					dispose: () => {
+						if (!settled) {
+							settled = true;
+							disposedWon = true;
+							options.onDraftSaved?.(request, serializeDraftSnapshot(model), hasAnyDraftContent(model));
+							doneFn = undefined;
+							teardownChildren("cancel");
+							resolveDisposed({
+								action: "cancel",
+								surface: "tui",
+								reason: "Interview UI disposed",
+								elapsedMs: Math.max(0, Math.round(performance.now() - startedAtMonoMs)),
+							});
+							return;
+						}
 						teardownChildren();
 					},
 				};
@@ -511,6 +548,12 @@ async function runTuiWithOptionalSurfaces(
 				},
 			},
 		);
+
+		const safeCustomPromise = Promise.resolve(customPromise).catch((err) => {
+			if (disposedWon) return undefined;
+			throw err;
+		});
+		const result = await Promise.race([safeCustomPromise, disposedPromise]);
 
 		if (result) {
 			return result;
