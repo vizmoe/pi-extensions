@@ -339,6 +339,8 @@ export interface GitStatusSnapshot {
 	conflicted: number;
 	ahead: number;
 	behind: number;
+	/** True when ahead/behind commit-graph traversal hit the safety cap before converging. */
+	aheadBehindTruncated?: boolean;
 	hasUpstream: boolean;
 }
 

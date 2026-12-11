@@ -11,16 +11,26 @@ import {
 	statSync,
 	watch,
 } from "node:fs";
-import { lstat, readdir, readFile, readlink, stat } from "node:fs/promises";
+import { lstat, open, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { inflateSync } from "node:zlib";
 import type { GitOperationState, GitStatusSnapshot } from "./types.ts";
 
-const MAX_COMMIT_WALK = 128;
+const MAX_COMMIT_WALK = 4_096;
+const COMMIT_WALK_SLOP = 5;
+const MAX_SLOP_POPS = 64;
 const MAX_WORKTREE_ENTRIES = 6_000;
 const MAX_SCAN_MS = 250;
-const MAX_BLOB_HASH_BYTES = 8 * 1024 * 1024;
+const MAX_STREAM_HASH_BYTES = 64 * 1024 * 1024;
+const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
+const MAX_BLOB_HASH_CACHE_ENTRIES = 256;
+const TRACKED_STAT_CONCURRENCY = 32;
+const EMPTY_BLOB_OID_SHA1 = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+const EMPTY_BLOB_OID_SHA256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+const FLAG_LOCAL = 1;
+const FLAG_UPSTREAM = 2;
+const FLAG_COMMON = FLAG_LOCAL | FLAG_UPSTREAM;
 
 export interface ResolvedGitRepo {
 	repoRoot: string;
@@ -47,10 +57,11 @@ interface IndexEntry {
 }
 
 interface ParsedIndex {
-	mtimeMs: number;
-	size: number;
+	mtimeNs: bigint;
+	size: bigint;
 	stage0: Map<string, IndexEntry>;
 	conflictedPaths: Set<string>;
+	indexedDirs: Set<string>;
 }
 
 interface TreeEntry {
@@ -58,9 +69,13 @@ interface TreeEntry {
 	oid: string;
 }
 
-interface GitObject {
+export interface GitObject {
 	type: "commit" | "tree" | "blob" | "tag";
 	data: Buffer;
+}
+
+export interface GitObjectReader {
+	readObject(oid: string): GitObject | undefined;
 }
 
 interface PackIndex {
@@ -93,6 +108,7 @@ export const EMPTY_GIT_SNAPSHOT: GitStatusSnapshot = {
 	conflicted: 0,
 	ahead: 0,
 	behind: 0,
+	aheadBehindTruncated: false,
 	hasUpstream: false,
 };
 
@@ -500,7 +516,7 @@ export function parseGitIndexBuffer(
 }
 
 /** Lightweight loose + packfile v2 object reader (only reads commit & tree objects, never loads whole packs). */
-class GitObjectStore {
+export class GitObjectStore implements GitObjectReader {
 	private readonly objectsDir: string;
 	private readonly oidLength: 20 | 32;
 	private packs: PackIndex[] | undefined;
@@ -764,18 +780,31 @@ function applyGitDelta(base: Buffer, delta: Buffer): Buffer | undefined {
 	return outPos === dstSize ? out : undefined;
 }
 
-function parseCommitHeaders(data: Buffer): { tree?: string; parents: string[] } {
+export function parseCommitHeaders(data: Buffer): {
+	tree?: string;
+	parents: string[];
+	committerTimestamp: number;
+} {
 	const text = data.toString("utf8");
 	const headerEnd = text.indexOf("\n\n");
 	const header = headerEnd >= 0 ? text.slice(0, headerEnd) : text;
 	let tree: string | undefined;
 	const parents: string[] = [];
+	let committerTimestamp = 0;
 
-	for (const line of header.split("\n")) {
+	for (const rawLine of header.split("\n")) {
+		const line = rawLine.trimEnd();
 		if (line.startsWith("tree ")) tree = line.slice(5).trim();
 		else if (line.startsWith("parent ")) parents.push(line.slice(7).trim());
+		else if (line.startsWith("committer ")) {
+			const match = /^committer .* (\d+) [+-]\d{4}$/.exec(line);
+			if (match?.[1]) {
+				const ts = Number(match[1]);
+				if (Number.isFinite(ts)) committerTimestamp = ts;
+			}
+		}
 	}
-	return { tree, parents };
+	return { tree, parents, committerTimestamp };
 }
 
 function flattenTree(
@@ -812,57 +841,202 @@ function flattenTree(
 	}
 }
 
-function computeAheadBehind(
-	store: GitObjectStore,
+interface CommitHeapItem {
+	oid: string;
+	timestamp: number;
+	seq: number;
+}
+
+class CommitMaxHeap {
+	private readonly items: CommitHeapItem[] = [];
+
+	get size(): number {
+		return this.items.length;
+	}
+
+	push(item: CommitHeapItem): void {
+		const items = this.items;
+		items.push(item);
+		let idx = items.length - 1;
+		while (idx > 0) {
+			const parentIdx = (idx - 1) >> 1;
+			if (!this.isHigher(items[idx]!, items[parentIdx]!)) break;
+			const tmp = items[parentIdx]!;
+			items[parentIdx] = items[idx]!;
+			items[idx] = tmp;
+			idx = parentIdx;
+		}
+	}
+
+	pop(): CommitHeapItem | undefined {
+		const items = this.items;
+		if (items.length === 0) return undefined;
+		const top = items[0]!;
+		const last = items.pop()!;
+		if (items.length > 0) {
+			items[0] = last;
+			let idx = 0;
+			const len = items.length;
+			while (true) {
+				const left = (idx << 1) + 1;
+				const right = left + 1;
+				let best = idx;
+				if (left < len && this.isHigher(items[left]!, items[best]!)) best = left;
+				if (right < len && this.isHigher(items[right]!, items[best]!)) best = right;
+				if (best === idx) break;
+				const tmp = items[best]!;
+				items[best] = items[idx]!;
+				items[idx] = tmp;
+				idx = best;
+			}
+		}
+		return top;
+	}
+
+	private isHigher(a: CommitHeapItem, b: CommitHeapItem): boolean {
+		if (a.timestamp !== b.timestamp) return a.timestamp > b.timestamp;
+		return a.seq < b.seq;
+	}
+}
+
+/**
+ * Bidirectional committer-timestamp-ordered paint walk (`paint_down_to_common`) computing exact
+ * ahead/behind counts. Returns `truncated: true` with zeroed counts if `maxWalk` is exceeded
+ * before all non-common branches converge (never fabricating partial counts).
+ */
+export function computeAheadBehind(
+	store: GitObjectReader,
 	localOid: string,
 	upstreamOid: string,
-): { ahead: number; behind: number } {
-	if (localOid === upstreamOid) return { ahead: 0, behind: 0 };
+	maxWalk = MAX_COMMIT_WALK,
+): { ahead: number; behind: number; truncated: boolean } {
+	if (localOid === upstreamOid) return { ahead: 0, behind: 0, truncated: false };
+	if (maxWalk <= 0) return { ahead: 0, behind: 0, truncated: true };
 
-	const collectAncestors = (start: string): Set<string> => {
-		const visited = new Set<string>([start]);
-		const queue: string[] = [start];
-		while (queue.length > 0 && visited.size < MAX_COMMIT_WALK) {
-			const oid = queue.shift()!;
-			const obj = store.readObject(oid);
-			if (obj?.type !== "commit") continue;
-			for (const parent of parseCommitHeaders(obj.data).parents) {
-				if (!visited.has(parent) && visited.size < MAX_COMMIT_WALK) {
-					visited.add(parent);
-					queue.push(parent);
+	const commitCache = new Map<string, { parents: string[]; committerTimestamp: number } | null>();
+	const getCommit = (oid: string): { parents: string[]; committerTimestamp: number } | null => {
+		const cached = commitCache.get(oid);
+		if (cached !== undefined) return cached;
+		const obj = store.readObject(oid);
+		if (obj?.type !== "commit") {
+			commitCache.set(oid, null);
+			return null;
+		}
+		const parsed = parseCommitHeaders(obj.data);
+		const meta = { parents: parsed.parents, committerTimestamp: parsed.committerTimestamp };
+		commitCache.set(oid, meta);
+		return meta;
+	};
+
+	if (!getCommit(localOid) || !getCommit(upstreamOid)) {
+		return { ahead: 0, behind: 0, truncated: true };
+	}
+
+	const flags = new Map<string, number>();
+	const inQueue = new Set<string>();
+	const heap = new CommitMaxHeap();
+	let nonCommonInQueue = 0;
+	let seq = 0;
+
+	const paint = (oid: string, addFlags: number): void => {
+		const prev = flags.get(oid) ?? 0;
+		const next = prev | addFlags;
+		if (next === prev) return;
+		flags.set(oid, next);
+
+		if (inQueue.has(oid)) {
+			if (prev !== FLAG_COMMON && next === FLAG_COMMON) {
+				nonCommonInQueue -= 1;
+			}
+			return;
+		}
+
+		const meta = getCommit(oid);
+		inQueue.add(oid);
+		heap.push({ oid, timestamp: meta?.committerTimestamp ?? 0, seq: seq++ });
+		if (next !== FLAG_COMMON) {
+			nonCommonInQueue += 1;
+		}
+	};
+
+	paint(localOid, FLAG_LOCAL);
+	paint(upstreamOid, FLAG_UPSTREAM);
+
+	let walked = 0;
+	while (nonCommonInQueue > 0 && walked < maxWalk) {
+		const item = heap.pop();
+		if (!item) break;
+		inQueue.delete(item.oid);
+		const curFlags = flags.get(item.oid) ?? 0;
+		if (curFlags !== FLAG_COMMON) {
+			nonCommonInQueue -= 1;
+		}
+		walked += 1;
+
+		const meta = getCommit(item.oid);
+		if (!meta) continue;
+		for (const parent of meta.parents) {
+			paint(parent, curFlags);
+		}
+	}
+
+	if (nonCommonInQueue > 0) {
+		return { ahead: 0, behind: 0, truncated: true };
+	}
+
+	// Finish propagating COMMON across minor clock-skew chains via bounded slop pops
+	let slop = COMMIT_WALK_SLOP;
+	let slopPops = 0;
+	while (slop > 0 && slopPops < MAX_SLOP_POPS && heap.size > 0) {
+		const item = heap.pop();
+		if (!item) break;
+		inQueue.delete(item.oid);
+		slop -= 1;
+		slopPops += 1;
+
+		const meta = getCommit(item.oid);
+		if (!meta) continue;
+		for (const parent of meta.parents) {
+			const prev = flags.get(parent) ?? 0;
+			if (prev !== FLAG_COMMON) {
+				const repaintedExisting = prev !== 0;
+				paint(parent, FLAG_COMMON);
+				const parentMeta = commitCache.get(parent);
+				if (repaintedExisting || (parentMeta && parentMeta.committerTimestamp > item.timestamp)) {
+					slop = COMMIT_WALK_SLOP;
 				}
 			}
 		}
-		return visited;
-	};
+	}
 
-	const localAnc = collectAncestors(localOid);
-	const upstreamAnc = collectAncestors(upstreamOid);
-
-	const countExclusive = (start: string, stopSet: Set<string>): number => {
-		if (stopSet.has(start)) return 0;
-		const seen = new Set<string>([start]);
-		const queue: string[] = [start];
-		let count = 0;
-		while (queue.length > 0 && count < MAX_COMMIT_WALK) {
-			const oid = queue.shift()!;
-			count += 1;
-			const obj = store.readObject(oid);
-			if (obj?.type !== "commit") continue;
-			for (const parent of parseCommitHeaders(obj.data).parents) {
-				if (!stopSet.has(parent) && !seen.has(parent)) {
-					seen.add(parent);
-					queue.push(parent);
-				}
+	// Drain remaining COMMON marks strictly across already-discovered non-common commits (zero new object reads)
+	const drainStack: string[] = [];
+	while (heap.size > 0) {
+		const item = heap.pop()!;
+		inQueue.delete(item.oid);
+		drainStack.push(item.oid);
+	}
+	while (drainStack.length > 0) {
+		const oid = drainStack.pop()!;
+		const meta = commitCache.get(oid);
+		if (!meta) continue;
+		for (const parent of meta.parents) {
+			const prev = flags.get(parent);
+			if (prev !== undefined && prev !== FLAG_COMMON) {
+				flags.set(parent, FLAG_COMMON);
+				drainStack.push(parent);
 			}
 		}
-		return count;
-	};
+	}
 
-	return {
-		ahead: countExclusive(localOid, upstreamAnc),
-		behind: countExclusive(upstreamOid, localAnc),
-	};
+	let ahead = 0;
+	let behind = 0;
+	for (const flag of flags.values()) {
+		if (flag === FLAG_LOCAL) ahead += 1;
+		else if (flag === FLAG_UPSTREAM) behind += 1;
+	}
+
+	return { ahead, behind, truncated: false };
 }
 
 function compileIgnorePattern(rawPattern: string, baseDir: string): IgnoreRule | undefined {
@@ -965,12 +1139,43 @@ function isIgnored(relPath: string, isDir: boolean, rules: readonly IgnoreRule[]
 	return ignored;
 }
 
-async function hashGitBlob(content: Buffer, oidLength: 20 | 32): Promise<string> {
+function hashGitBlob(content: Buffer, oidLength: 20 | 32): string {
 	const algo = oidLength === 32 ? "sha256" : "sha1";
 	const hash = createHash(algo);
 	hash.update(`blob ${content.length}\0`);
 	hash.update(content);
 	return hash.digest("hex");
+}
+
+async function hashGitBlobFile(
+	filePath: string,
+	expectedSize: bigint,
+	oidLength: 20 | 32,
+	deadlineMs?: number,
+): Promise<{ oid: string } | "budget_exceeded" | "size_changed"> {
+	const algo = oidLength === 32 ? "sha256" : "sha1";
+	const hash = createHash(algo);
+	hash.update(`blob ${expectedSize}\0`);
+	const chunk = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
+	let totalRead = 0n;
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	try {
+		handle = await open(filePath, "r");
+		while (true) {
+			if (deadlineMs !== undefined && totalRead > 0n && performance.now() >= deadlineMs) {
+				return "budget_exceeded";
+			}
+			const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+			if (bytesRead === 0) break;
+			totalRead += BigInt(bytesRead);
+			if (totalRead > expectedSize) return "size_changed";
+			hash.update(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+		}
+		if (totalRead !== expectedSize) return "size_changed";
+		return { oid: hash.digest("hex") };
+	} finally {
+		await handle?.close().catch(() => {});
+	}
 }
 
 function isExecutableMode(mode: number): boolean {
@@ -987,6 +1192,16 @@ export class GitStatusMonitor {
 	private cachedIndex: ParsedIndex | undefined;
 	private cachedHeadOid: string | undefined;
 	private cachedHeadTree: Map<string, TreeEntry> | undefined;
+	private cachedAheadBehind:
+		| {
+				headOid: string;
+				upstreamOid: string;
+				ahead: number;
+				behind: number;
+				truncated: boolean;
+		  }
+		| undefined;
+	private readonly blobHashCache = new Map<string, { mtimeNs: bigint; size: bigint; oid: string }>();
 	private snapshot: GitStatusSnapshot = EMPTY_GIT_SNAPSHOT;
 
 	private watchers: FSWatcher[] = [];
@@ -1044,6 +1259,8 @@ export class GitStatusMonitor {
 		this.cachedIndex = undefined;
 		this.cachedHeadOid = undefined;
 		this.cachedHeadTree = undefined;
+		this.cachedAheadBehind = undefined;
+		this.blobHashCache.clear();
 		this.initRepo(cwd);
 		if (!this.disposed && this.repo) {
 			if (this.started) {
@@ -1235,24 +1452,44 @@ export class GitStatusMonitor {
 			prev.conflicted !== next.conflicted ||
 			prev.ahead !== next.ahead ||
 			prev.behind !== next.behind ||
+			Boolean(prev.aheadBehindTruncated) !== Boolean(next.aheadBehindTruncated) ||
 			prev.hasUpstream !== next.hasUpstream;
 		this.snapshot = next;
 		if (changed) this.onChange(next);
 	}
 
+	private setBlobHashCache(path: string, entry: { mtimeNs: bigint; size: bigint; oid: string }): void {
+		this.blobHashCache.delete(path);
+		this.blobHashCache.set(path, entry);
+		if (this.blobHashCache.size > MAX_BLOB_HASH_CACHE_ENTRIES) {
+			const oldest = this.blobHashCache.keys().next().value;
+			if (oldest !== undefined) this.blobHashCache.delete(oldest);
+		}
+	}
+
 	private async loadIndex(repo: ResolvedGitRepo): Promise<ParsedIndex> {
 		const indexPath = join(repo.gitDir, "index");
 		try {
-			const st = await stat(indexPath);
-			if (this.cachedIndex && this.cachedIndex.mtimeMs === st.mtimeMs && this.cachedIndex.size === st.size) {
+			const st = await stat(indexPath, { bigint: true });
+			if (this.cachedIndex && this.cachedIndex.mtimeNs === st.mtimeNs && this.cachedIndex.size === st.size) {
 				return this.cachedIndex;
 			}
 			const buf = await readFile(indexPath);
 			const parsed = parseGitIndexBuffer(buf, repo.oidLength);
-			this.cachedIndex = { mtimeMs: st.mtimeMs, size: st.size, ...parsed };
+			const indexedDirs = new Set<string>();
+			const addAncestors = (entryPath: string) => {
+				let slash = entryPath.indexOf("/");
+				while (slash > 0) {
+					indexedDirs.add(entryPath.slice(0, slash));
+					slash = entryPath.indexOf("/", slash + 1);
+				}
+			};
+			for (const entryPath of parsed.stage0.keys()) addAncestors(entryPath);
+			for (const entryPath of parsed.conflictedPaths) addAncestors(entryPath);
+			this.cachedIndex = { mtimeNs: st.mtimeNs, size: st.size, ...parsed, indexedDirs };
 			return this.cachedIndex;
 		} catch {
-			return { mtimeMs: 0, size: 0, stage0: new Map(), conflictedPaths: new Set() };
+			return { mtimeNs: 0n, size: 0n, stage0: new Map(), conflictedPaths: new Set(), indexedDirs: new Set() };
 		}
 	}
 
@@ -1297,6 +1534,7 @@ export class GitStatusMonitor {
 		// 1. Ahead / Behind upstream (supports both remote tracking and local branch tracking `remote = .`)
 		let ahead = 0;
 		let behind = 0;
+		let aheadBehindTruncated = false;
 		let hasUpstream = false;
 		if (this.showAheadBehind() && !head.detached && head.branch && headOid && this.store) {
 			const upstream = parseBranchUpstream(configTexts, head.branch);
@@ -1313,9 +1551,27 @@ export class GitStatusMonitor {
 				const upstreamOid = resolveRef(repo.gitDir, repo.commonDir, upstreamRef);
 				if (upstreamOid) {
 					hasUpstream = true;
-					const ab = computeAheadBehind(this.store, headOid, upstreamOid);
-					ahead = ab.ahead;
-					behind = ab.behind;
+					if (
+						this.cachedAheadBehind &&
+						this.cachedAheadBehind.headOid === headOid &&
+						this.cachedAheadBehind.upstreamOid === upstreamOid
+					) {
+						ahead = this.cachedAheadBehind.ahead;
+						behind = this.cachedAheadBehind.behind;
+						aheadBehindTruncated = this.cachedAheadBehind.truncated;
+					} else {
+						const ab = computeAheadBehind(this.store, headOid, upstreamOid);
+						ahead = ab.ahead;
+						behind = ab.behind;
+						aheadBehindTruncated = ab.truncated;
+						this.cachedAheadBehind = {
+							headOid,
+							upstreamOid,
+							ahead: ab.ahead,
+							behind: ab.behind,
+							truncated: ab.truncated,
+						};
+					}
 				}
 			}
 		}
@@ -1344,73 +1600,41 @@ export class GitStatusMonitor {
 			}
 		}
 
-		// 3. Worktree vs Index -> unstaged
+		// 3. Worktree vs Index -> unstaged (batched with shared scan budget)
+		const scanStartedAt = performance.now();
 		let unstaged = 0;
-		const indexedDirs = new Set<string>();
+		const trackedEntries: IndexEntry[] = [];
 		for (const [entryPath, entry] of index.stage0) {
-			// Record ancestor directories to quickly know whether a dir contains tracked files
-			let slash = entryPath.indexOf("/");
-			while (slash > 0) {
-				indexedDirs.add(entryPath.slice(0, slash));
-				slash = entryPath.indexOf("/", slash + 1);
-			}
-
 			if (entry.assumeValid || entry.skipWorktree || index.conflictedPaths.has(entryPath)) continue;
 			if (entry.mode === 0o160000) continue; // skip gitlink submodules
 			if (entry.intentToAdd) {
 				unstaged += 1;
 				continue;
 			}
+			trackedEntries.push(entry);
+		}
 
-			const fullPath = join(repo.repoRoot, entryPath);
-			try {
-				const st = await lstat(fullPath);
-				const isSymlinkEntry = (entry.mode & 0o170000) === 0o120000;
-				if (isSymlinkEntry) {
-					if (!st.isSymbolicLink()) {
-						unstaged += 1;
-						continue;
-					}
-					const target = await readlink(fullPath);
-					const oid = await hashGitBlob(Buffer.from(target, "utf8"), repo.oidLength);
-					if (oid !== entry.oid) unstaged += 1;
-					continue;
-				}
-				if (!st.isFile()) {
-					unstaged += 1;
-					continue;
-				}
-				if (fileMode && isExecutableMode(st.mode) !== isExecutableMode(entry.mode)) {
-					unstaged += 1;
-					continue;
-				}
-				if (st.size !== entry.fileSize) {
-					unstaged += 1;
-					continue;
-				}
-				const mtimeSec = Math.trunc(st.mtimeMs / 1000);
-				if (mtimeSec !== entry.mtimeSec && st.size <= MAX_BLOB_HASH_BYTES) {
-					const content = await readFile(fullPath);
-					const oid = await hashGitBlob(content, repo.oidLength);
-					if (oid !== entry.oid) unstaged += 1;
-				}
-			} catch {
-				// File deleted in worktree
-				unstaged += 1;
+		for (let i = 0; i < trackedEntries.length; i += TRACKED_STAT_CONCURRENCY) {
+			if (performance.now() - scanStartedAt >= MAX_SCAN_MS) break;
+			const batch = trackedEntries.slice(i, i + TRACKED_STAT_CONCURRENCY);
+			const results = await Promise.all(
+				batch.map((entry) => this.isTrackedEntryUnstaged(repo, index, entry, fileMode, scanStartedAt)),
+			);
+			for (const dirty of results) {
+				if (dirty) unstaged += 1;
 			}
 		}
 
-		// 4. Untracked files (respecting global excludes, .git/info/exclude & .gitignore, time/count bounded)
+		// 4. Untracked files (respecting global excludes, .git/info/exclude & .gitignore, shared time/count budget)
 		let untracked = 0;
-		if (this.showUntracked()) {
-			const walkStartedAt = performance.now();
+		if (this.showUntracked() && performance.now() - scanStartedAt < MAX_SCAN_MS) {
 			const globalExcludes = resolveGlobalExcludesPath(configTexts);
 			const baseRules: IgnoreRule[] = [
 				...(globalExcludes ? parseIgnoreFile(globalExcludes, "") : []),
 				...parseIgnoreFile(join(repo.commonDir, "info", "exclude"), ""),
 				...parseIgnoreFile(join(repo.repoRoot, ".gitignore"), ""),
 			];
-			untracked = await this.countUntracked(repo.repoRoot, index, indexedDirs, baseRules, walkStartedAt);
+			untracked = await this.countUntracked(repo.repoRoot, index, index.indexedDirs, baseRules, scanStartedAt);
 		}
 
 		return {
@@ -1431,8 +1655,88 @@ export class GitStatusMonitor {
 			conflicted,
 			ahead,
 			behind,
+			aheadBehindTruncated,
 			hasUpstream,
 		};
+	}
+
+	private async isTrackedEntryUnstaged(
+		repo: ResolvedGitRepo,
+		index: ParsedIndex,
+		entry: IndexEntry,
+		fileMode: boolean,
+		scanStartedAt: number,
+	): Promise<boolean> {
+		const fullPath = join(repo.repoRoot, entry.path);
+		try {
+			const st = await lstat(fullPath, { bigint: true });
+			const isSymlinkEntry = (entry.mode & 0o170000) === 0o120000;
+			if (isSymlinkEntry) {
+				if (!st.isSymbolicLink()) return true;
+				const target = await readlink(fullPath);
+				const oid = hashGitBlob(Buffer.from(target, "utf8"), repo.oidLength);
+				return oid !== entry.oid;
+			}
+			if (!st.isFile()) return true;
+			if (fileMode && isExecutableMode(Number(st.mode)) !== isExecutableMode(entry.mode)) {
+				return true;
+			}
+
+			const emptyBlobOid = repo.oidLength === 32 ? EMPTY_BLOB_OID_SHA256 : EMPTY_BLOB_OID_SHA1;
+			if (st.size === 0n) {
+				return entry.oid !== emptyBlobOid;
+			}
+			if (entry.oid === emptyBlobOid) {
+				return true;
+			}
+
+			const isSmudged = entry.fileSize === 0;
+			if (!isSmudged && Number(st.size & 0xffffffffn) !== entry.fileSize) {
+				return true;
+			}
+
+			const entryMtimeNs = BigInt(entry.mtimeSec) * 1_000_000_000n + BigInt(entry.mtimeNsec);
+			const mtimeChanged = st.mtimeNs !== entryMtimeNs;
+			const isRacy =
+				entryMtimeNs >= index.mtimeNs ||
+				(entry.mtimeNsec === 0 && BigInt(entry.mtimeSec) >= index.mtimeNs / 1_000_000_000n);
+
+			if (!isSmudged && !mtimeChanged && !isRacy) {
+				return false;
+			}
+
+			const nowNs = BigInt(Date.now()) * 1_000_000n;
+			const inRacyWindow = isRacy && st.mtimeNs >= nowNs - 2_000_000_000n && st.mtimeNs <= nowNs + 2_000_000_000n;
+			if (!inRacyWindow) {
+				const cached = this.blobHashCache.get(entry.path);
+				if (cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size) {
+					this.blobHashCache.delete(entry.path);
+					this.blobHashCache.set(entry.path, cached);
+					return cached.oid !== entry.oid;
+				}
+			}
+
+			if (st.size > BigInt(MAX_STREAM_HASH_BYTES)) {
+				return mtimeChanged || isSmudged;
+			}
+
+			const deadlineMs = scanStartedAt + MAX_SCAN_MS;
+			if (performance.now() >= deadlineMs) {
+				return mtimeChanged || isSmudged;
+			}
+
+			const hashed = await hashGitBlobFile(fullPath, st.size, repo.oidLength, deadlineMs);
+			if (hashed === "size_changed") return true;
+			if (hashed === "budget_exceeded") return mtimeChanged || isSmudged;
+
+			if (!inRacyWindow) {
+				this.setBlobHashCache(entry.path, { mtimeNs: st.mtimeNs, size: st.size, oid: hashed.oid });
+			}
+			return hashed.oid !== entry.oid;
+		} catch {
+			// File deleted in worktree
+			return true;
+		}
 	}
 
 	private async countUntracked(

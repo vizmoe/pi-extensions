@@ -836,4 +836,183 @@ describe("usage accounting & tokens_per_second", () => {
 		assert.equal(priorCompleted?.costEstimated, true);
 		assert.ok(Math.abs((priorCompleted?.cost ?? 0) - 0.75) < 1e-9);
 	});
+
+	it("reuses cached historical usage during active streaming runs and live ticks while keeping live overlays fresh", () => {
+		const tracker = new UsageTracker();
+		const t0 = 1796493600000;
+		const entries: SessionEntry[] = [
+			userEntry("u1", t0),
+			assistantEntry("a1", { input: 1_000, output: 200, cost: 0.04, durationMs: 1_500, timestampMs: t0 + 1_500 }),
+			userEntry("u2", t0 + 5_000),
+			assistantEntry("a2", {
+				input: 1_500,
+				output: 120,
+				cost: 0.03,
+				stopReason: "toolUse",
+				durationMs: 600,
+				timestampMs: t0 + 5_600,
+			}),
+		];
+		let leafId = "a2";
+		let branchCalls = 0;
+		const fakeSm = {
+			getEntries: () => entries,
+			getBranch: () => {
+				branchCalls += 1;
+				return entries;
+			},
+			getSessionId: () => "sess-live-cache",
+			getLeafId: () => leafId,
+		} as unknown as Parameters<UsageTracker["read"]>[0];
+
+		const makePartial = (tokens: number): AssistantMessage =>
+			({
+				role: "assistant",
+				content: [],
+				api: "openai-responses",
+				provider: "magpie",
+				model: "codex/gpt-6.2-astra",
+				usage: makeUsage(tokens, 0, 0, 0, 0),
+				stopReason: "stop",
+				timestamp: t0 + 6_000,
+			}) as AssistantMessage;
+
+		const runStartMono = performance.now() - 4_000;
+		tracker.onAgentStart(runStartMono, t0 + 5_000);
+		tracker.onTurnStart(0, 1_000, t0 + 5_000);
+
+		const r0 = tracker.read(fakeSm);
+		assert.equal(branchCalls, 1, "Initial read populates durable history cache");
+		assert.equal(r0.execution?.phase, "prefill");
+		assert.ok((r0.lastRound?.durationMs ?? 0) >= 3_900, "Live elapsed overlays onto active round duration");
+
+		// Stream deltas, stalls, tool calls, HITL prompts, retries, queued inputs, and 20 Hz ticks must NOT rescan history
+		tracker.onMessageStart("assistant", 1_050);
+		assert.equal(
+			tracker.onMessageUpdate(
+				{ type: "thinking_delta", contentIndex: 0, delta: "plan", partial: makePartial(50_000) },
+				1_450,
+			),
+			true,
+		);
+		const rThink = tracker.read(fakeSm);
+		assert.equal(branchCalls, 1);
+		assert.equal(rThink.execution?.phase, "thinking");
+		assert.equal(rThink.ttft?.ttftMs, 450);
+		assert.equal(rThink.liveStreamContextTokens, 50_000);
+
+		assert.equal(
+			tracker.onMessageUpdate(
+				{ type: "text_delta", contentIndex: 1, delta: "ans", partial: makePartial(51_200) },
+				2_800,
+			),
+			true,
+		);
+		const rStream = tracker.read(fakeSm);
+		assert.equal(branchCalls, 1);
+		assert.equal(rStream.execution?.phase, "streaming");
+		assert.equal(rStream.ttft?.stallCount, 1);
+		assert.equal(rStream.ttft?.firstTextMs, 1_800);
+		assert.equal(rStream.liveStreamContextTokens, 51_200);
+
+		tracker.onToolStart("tc1", "bash", undefined, 3_000, t0 + 8_000);
+		tracker.onUiPromptStart("confirm", 3_100);
+		assert.equal(tracker.read(fakeSm).execution?.phase, "awaiting_input");
+		tracker.onUiPromptEnd(3_300);
+		tracker.onQueuedInput("steer");
+		tracker.onToolEnd("tc1", false, 500, 3_500);
+		tracker.onProviderResponse(429, { "Retry-After": "4" }, 3_600, t0 + 8_600);
+		assert.equal(tracker.read(fakeSm).execution?.phase, "retrying");
+		tracker.onProviderResponse(200, {}, 3_900, t0 + 8_900);
+
+		for (let tick = 0; tick < 20; tick++) {
+			const snap = tracker.read(fakeSm);
+			assert.equal(snap.execution?.phase, "prefill");
+			assert.equal(snap.execution?.completedToolCalls, 1);
+			assert.equal(snap.execution?.retryCount, 1);
+			assert.equal(snap.execution?.queuedSteerCount, 1);
+		}
+		assert.equal(branchCalls, 1, "All live transitions and 20 Hz ticks must hit durable history cache");
+
+		// Appending a new durable session entry invalidates via entries.length / leafId
+		entries.push(
+			assistantEntry("a3", {
+				input: 800,
+				output: 200,
+				cost: 0.02,
+				stopReason: "stop",
+				durationMs: 1_200,
+				timestampMs: t0 + 9_500,
+			}),
+		);
+		leafId = "a3";
+		const rAfterAppend = tracker.read(fakeSm);
+		assert.equal(branchCalls, 2);
+		assert.equal(rAfterAppend.lastRound?.responses, 2);
+
+		// Settling updates settledMetaVersion and refreshes durable baseRound cleanly
+		tracker.onAgentSettled(entries, false, runStartMono + 9_200);
+		const rSettled = tracker.read(fakeSm);
+		assert.equal(branchCalls, 3);
+		assert.equal(rSettled.execution, undefined);
+		assert.equal(rSettled.lastRound?.durationMs, 9_200);
+		assert.equal(rSettled.lastRound?.toolCalls, 1);
+		assert.equal(rSettled.lastRound?.retryCount, 1);
+
+		// Idle reads remain cached
+		tracker.read(fakeSm);
+		assert.equal(branchCalls, 3);
+	});
+
+	it("invalidates settled metadata cache key past 32 rounds using monotonic settledMetaVersion", () => {
+		const tracker = new UsageTracker();
+		const t0 = 1796493600000;
+		const entries: SessionEntry[] = [];
+		let leafId = "";
+		const fakeSm = {
+			getEntries: () => entries,
+			getBranch: () => entries,
+			getSessionId: () => "sess-lru32",
+			getLeafId: () => leafId,
+		} as unknown as Parameters<UsageTracker["read"]>[0];
+
+		for (let i = 1; i <= 35; i++) {
+			const uId = `u${i}`;
+			const aId = `a${i}`;
+			const baseTs = t0 + i * 20_000;
+			entries.push(userEntry(uId, baseTs));
+			entries.push(
+				assistantEntry(aId, {
+					input: 500,
+					output: 100,
+					cost: 0.01,
+					durationMs: 1_000,
+					timestampMs: baseTs + 1_000,
+				}),
+			);
+			leafId = aId;
+
+			const startMono = i * 100_000;
+			tracker.onAgentStart(startMono, baseTs);
+			if (i >= 33) {
+				tracker.onProviderResponse(429, undefined, startMono + 100, baseTs + 100);
+				tracker.onProviderResponse(200, undefined, startMono + 600, baseTs + 600);
+			}
+			// Populate history cache BEFORE settling while entries.length and leafId already match post-settle state
+			tracker.read(fakeSm);
+
+			const settledDuration = 5_000 + i * 100;
+			tracker.onAgentSettled(entries, false, startMono + settledDuration);
+
+			const afterSettle = tracker.read(fakeSm);
+			assert.equal(
+				afterSettle.lastRound?.durationMs,
+				settledDuration,
+				`Round ${i} must reflect settled duration even after 32-entry LRU cap`,
+			);
+			if (i >= 33) {
+				assert.equal(afterSettle.lastRound?.retryCount, 1, `Round ${i} must reflect settled retryCount`);
+			}
+		}
+	});
 });

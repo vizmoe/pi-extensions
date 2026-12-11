@@ -7,13 +7,22 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { GitStatusMonitor } from "../extensions/statusline/git.ts";
+import {
+	computeAheadBehind,
+	type GitObjectReader,
+	GitObjectStore,
+	GitStatusMonitor,
+	parseGitIndexBuffer,
+	resolveGitRepo,
+} from "../extensions/statusline/git.ts";
 
 function runGit(cwd: string, ...args: string[]): string {
 	return execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", ...args], {
@@ -320,6 +329,219 @@ describe("pure-TS zero-subprocess GitStatusMonitor", () => {
 			}
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("detects same-second same-size modifications, racy-git entries, and Git-smudged index entries accurately", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-racy-"));
+		try {
+			runGit(dir, "init", "-b", "main");
+			const filePath = join(dir, "racy.txt");
+			const indexPath = join(dir, ".git", "index");
+
+			writeFileSync(filePath, "hello-world\n");
+			runGit(dir, "add", "racy.txt");
+			runGit(dir, "commit", "-m", "initial");
+
+			// 1. Immediate same-second, same-size overwrite (nanosecond mtime delta)
+			writeFileSync(filePath, "WORLD-HELLO\n");
+			const sSameSec = await scanOnce(dir);
+			assert.equal(sSameSec.unstaged, 1, "Same-second same-size modification must be detected");
+
+			// 2. True racy-git: identical coarse second mtime on both worktree file and .git/index
+			const coarseSec = Math.floor(Date.now() / 1000);
+			writeFileSync(filePath, "hello-world\n");
+			utimesSync(filePath, coarseSec, coarseSec);
+			runGit(dir, "add", "racy.txt");
+			runGit(dir, "commit", "--amend", "--no-edit");
+			utimesSync(indexPath, coarseSec, coarseSec);
+
+			const sRacyClean = await scanOnce(dir);
+			assert.equal(sRacyClean.unstaged, 0, "Unmodified racy-git file should verify clean");
+
+			writeFileSync(filePath, "12345678901\n"); // exact same 12-byte size
+			utimesSync(filePath, coarseSec, coarseSec);
+			const sRacyDirty = await scanOnce(dir);
+			assert.equal(sRacyDirty.unstaged, 1, "Racy-git file overwritten with identical mtime & size must detect dirty");
+
+			// 3. Real Git-smudged racy-clean index entry (`fileSize === 0` for non-empty file)
+			writeFileSync(filePath, "hello-world\n");
+			runGit(dir, "checkout", "--", "racy.txt");
+			const smudgePath = join(dir, "smudge.txt");
+			writeFileSync(smudgePath, "smudged-data\n");
+			runGit(dir, "add", "smudge.txt");
+			runGit(dir, "commit", "-m", "smudge");
+			const smudgeSt = statSync(smudgePath);
+			utimesSync(indexPath, smudgeSt.mtime, smudgeSt.mtime);
+			// Modify smudge.txt at the exact same mtime & size, then rewrite index via another file -> Git smudges fileSize=0
+			writeFileSync(smudgePath, "SMUDGED-EDIT\n");
+			utimesSync(smudgePath, smudgeSt.mtime, smudgeSt.mtime);
+			writeFileSync(join(dir, "trigger.txt"), "trigger\n");
+			runGit(dir, "add", "trigger.txt");
+
+			const parsed = parseGitIndexBuffer(readFileSync(indexPath));
+			const smudgeEntry = parsed.stage0.get("smudge.txt");
+			assert.ok(smudgeEntry);
+			assert.equal(smudgeEntry.fileSize, 0, "Git must smudge racy-dirty entry with fileSize=0");
+
+			const sSmudgeDirty = await scanOnce(dir);
+			assert.equal(sSmudgeDirty.unstaged, 1, "Modified Git-smudged entry must hash and report dirty");
+
+			// Revert content to match index OID while entry remains smudged (fileSize=0) -> must hash and report clean
+			writeFileSync(smudgePath, "smudged-data\n");
+			const sSmudgeClean = await scanOnce(dir);
+			assert.equal(sSmudgeClean.unstaged, 0, "Clean Git-smudged entry must hash and report clean (not false dirty)");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("hashes >8 MiB files via streaming blob hash for both dirty edits and reverted mtime changes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-large-"));
+		try {
+			runGit(dir, "init", "-b", "main");
+			const largePath = join(dir, "large.bin");
+			const sizeBytes = 9 * 1024 * 1024;
+			const buf = Buffer.alloc(sizeBytes, 0x41); // 9 MiB of 'A'
+			writeFileSync(largePath, buf);
+			runGit(dir, "add", "large.bin");
+			runGit(dir, "commit", "-m", "add 9MiB file");
+
+			const monitor = new GitStatusMonitor({
+				cwd: dir,
+				showAheadBehind: () => true,
+				showUntracked: () => true,
+				refreshIntervalMs: () => 60_000,
+				onChange: () => {},
+			});
+			try {
+				const sClean = await monitor.refresh();
+				assert.equal(sClean.unstaged, 0);
+
+				// Flip 1 byte in place (same 9 MiB size, bumped mtime) -> unstaged === 1
+				const baseSec = Math.floor(statSync(largePath).mtimeMs / 1000);
+				buf[5 * 1024 * 1024] = 0x42;
+				writeFileSync(largePath, buf);
+				utimesSync(largePath, baseSec + 5, baseSec + 5);
+
+				const sDirty = await monitor.refresh();
+				assert.equal(sDirty.unstaged, 1, "Same-size 1-byte edit in 9 MiB file must be detected via streaming hash");
+
+				// Revert content back while keeping a new mtime -> streaming hash verifies clean (unstaged === 0)
+				buf[5 * 1024 * 1024] = 0x41;
+				writeFileSync(largePath, buf);
+				utimesSync(largePath, baseSec + 10, baseSec + 10);
+
+				const sReverted = await monitor.refresh();
+				assert.equal(sReverted.unstaged, 0, "Reverted 9 MiB file with changed mtime must hash clean");
+
+				// Second scan with same mtime & size hits bounded blobHashCache cleanly
+				const sCached = await monitor.refresh();
+				assert.equal(sCached.unstaged, 0);
+			} finally {
+				monitor.dispose();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("computes exact 130-commit linear ahead/behind, handles clock skew, and propagates truncation without fabricating counts", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-ab130-"));
+		try {
+			runGit(dir, "init", "-b", "base");
+
+			// Build 131 real packed commits (base + 130 linear commits on feat) in one fast-import call
+			const stream: string[] = [];
+			const baseTs = 1_700_000_000;
+			stream.push(
+				`commit refs/heads/base\nmark :1\ncommitter Test <test@example.com> ${baseTs} +0000\ndata 4\nc000\nM 100644 inline file.txt\ndata 2\n0\n`,
+			);
+			for (let i = 1; i <= 130; i++) {
+				const msg = `c${String(i).padStart(3, "0")}`;
+				const body = `${i}\n`;
+				stream.push(
+					`commit refs/heads/feat\nmark :${i + 1}\ncommitter Test <test@example.com> ${baseTs + i} +0000\ndata ${msg.length}\n${msg}\nfrom :${i}\nM 100644 inline file.txt\ndata ${body.length}\n${body}`,
+				);
+			}
+			execFileSync("git", ["fast-import", "--quiet"], {
+				cwd: dir,
+				input: stream.join("\n"),
+				env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+			});
+			runGit(dir, "checkout", "feat");
+			runGit(dir, "branch", "--set-upstream-to=base", "feat");
+
+			const snap = await scanOnce(dir);
+			assert.equal(snap.branch, "feat");
+			assert.equal(snap.hasUpstream, true);
+			assert.equal(snap.ahead, 130);
+			assert.equal(snap.behind, 0);
+			assert.equal(snap.aheadBehindTruncated, false);
+
+			// Verify truncation propagation with small maxWalk never fabricates behind=1
+			const repo = resolveGitRepo(dir);
+			assert.ok(repo);
+			const store = new GitObjectStore(repo.commonDir, repo.oidLength);
+			const headOid = runGit(dir, "rev-parse", "HEAD");
+			const baseOid = runGit(dir, "rev-parse", "base");
+
+			const exact = computeAheadBehind(store, headOid, baseOid, 200);
+			assert.deepEqual(exact, { ahead: 130, behind: 0, truncated: false });
+
+			const truncated = computeAheadBehind(store, headOid, baseOid, 20);
+			assert.deepEqual(truncated, { ahead: 0, behind: 0, truncated: true });
+
+			// Verify clock-skewed commit graphs converge to exact ahead/behind counts
+			const makeCommitObj = (parents: string[], ts: number) => ({
+				type: "commit" as const,
+				data: Buffer.from(
+					[
+						"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+						...parents.map((p) => `parent ${p}`),
+						`author Test <t@e.com> ${ts} +0000`,
+						`committer Test <t@e.com> ${ts} +0000`,
+						"",
+						"msg",
+					].join("\n"),
+					"utf8",
+				),
+			});
+
+			// Direct skew: U(100) -> A(50) -> X(70) -> P(60), L(90) -> B(80) -> X(70)
+			const directSkewStore: GitObjectReader = {
+				readObject(oid) {
+					const map: Record<string, ReturnType<typeof makeCommitObj>> = {
+						L: makeCommitObj(["B"], 90),
+						B: makeCommitObj(["X"], 80),
+						U: makeCommitObj(["A"], 100),
+						A: makeCommitObj(["X"], 50),
+						X: makeCommitObj(["P"], 70),
+						P: makeCommitObj([], 60),
+					};
+					return map[oid];
+				},
+			};
+			assert.deepEqual(computeAheadBehind(directSkewStore, "L", "U"), { ahead: 2, behind: 2, truncated: false });
+
+			// Diamond skew: L(100) -> [M(90), B(80)], M -> J(5) -> K(4) -> C(10), B -> C(10), U(95) -> J(5)
+			const diamondSkewStore: GitObjectReader = {
+				readObject(oid) {
+					const map: Record<string, ReturnType<typeof makeCommitObj>> = {
+						L: makeCommitObj(["M", "B"], 100),
+						M: makeCommitObj(["J"], 90),
+						B: makeCommitObj(["C"], 80),
+						U: makeCommitObj(["J"], 95),
+						J: makeCommitObj(["K"], 5),
+						K: makeCommitObj(["C"], 4),
+						C: makeCommitObj([], 10),
+					};
+					return map[oid];
+				},
+			};
+			assert.deepEqual(computeAheadBehind(diamondSkewStore, "L", "U"), { ahead: 3, behind: 1, truncated: false });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });

@@ -309,7 +309,8 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			: g.linkedWorktreeCount > 0
 				? ` [${g.linkedWorktreeCount} wt]`
 				: "";
-		return `Git: ${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ↑${g.ahead} ↓${g.behind})`;
+		const abSummary = g.aheadBehindTruncated ? "↑? ↓?" : `↑${g.ahead} ↓${g.behind}`;
+		return `Git: ${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ${abSummary})`;
 	};
 
 	const showInfoNotification = (ctx: ExtensionContext): void => {

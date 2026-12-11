@@ -508,6 +508,7 @@ export function computeLastRoundUsage(branchEntries: readonly SessionEntry[]): R
 function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 	round: RoundUsageSnapshot | undefined;
 	userEntryId: string | undefined;
+	latestUserId: string | undefined;
 	userRounds: number;
 	compactionCount: number;
 } {
@@ -568,6 +569,7 @@ function computeLastRoundWithId(branchEntries: readonly SessionEntry[]): {
 	return {
 		round: finalizeRoundAccumulator(chosen),
 		userEntryId: chosen?.userEntryId,
+		latestUserId: current?.userEntryId,
 		userRounds,
 		compactionCount,
 	};
@@ -693,6 +695,16 @@ function parseRetryAfterMs(headers: Record<string, string> | undefined, nowEpoch
 	return undefined;
 }
 
+interface CachedUsageHistory {
+	baseRound: RoundUsageSnapshot | undefined;
+	userEntryId: string | undefined;
+	latestUserId: string | undefined;
+	userRounds: number;
+	compactionCount: number;
+	sessionTotal: SessionUsageSnapshot;
+	outputRate: OutputRateSnapshot | undefined;
+}
+
 /**
  * Tracks monotonic response timing, live TTFT/stalls, streaming context tokens,
  * and active agent-loop supervisory execution state (phases, turns, tool fan-out,
@@ -712,19 +724,11 @@ export class UsageTracker {
 	private activeRun: ActiveRunState | undefined;
 	private liveRoundActiveUserId: string | undefined;
 	private readonly settledRoundMeta = new Map<string, SettledRoundMeta>();
+	private settledMetaVersion = 0;
 	private liveRate: OutputRateSnapshot | undefined;
-	private cachedKey: string | undefined;
-	private cachedResult:
-		| {
-				sessionTotal: SessionUsageSnapshot;
-				lastRound: RoundUsageSnapshot | undefined;
-				outputRate: OutputRateSnapshot | undefined;
-				ttft: TtftSnapshot | undefined;
-				execution: ActiveExecutionSnapshot | undefined;
-				compactionCount: number;
-				liveStreamContextTokens: number | undefined;
-		  }
-		| undefined;
+	private liveRateVersion = 0;
+	private cachedHistoryKey: string | undefined;
+	private cachedHistory: CachedUsageHistory | undefined;
 
 	reset(): void {
 		this.activeStartMs = undefined;
@@ -733,8 +737,14 @@ export class UsageTracker {
 		this.liveTtft = undefined;
 		this.activeRun = undefined;
 		this.liveRoundActiveUserId = undefined;
-		this.settledRoundMeta.clear();
-		this.liveRate = undefined;
+		if (this.settledRoundMeta.size > 0) {
+			this.settledRoundMeta.clear();
+			this.settledMetaVersion += 1;
+		}
+		if (this.liveRate !== undefined) {
+			this.liveRate = undefined;
+			this.liveRateVersion += 1;
+		}
 		this.invalidate();
 	}
 
@@ -749,8 +759,8 @@ export class UsageTracker {
 	}
 
 	invalidate(): void {
-		this.cachedKey = undefined;
-		this.cachedResult = undefined;
+		this.cachedHistoryKey = undefined;
+		this.cachedHistory = undefined;
 	}
 
 	isRunning(): boolean {
@@ -781,7 +791,6 @@ export class UsageTracker {
 			queuedFollowUpCount: 0,
 		};
 		this.liveRoundActiveUserId = undefined;
-		this.invalidate();
 	}
 
 	onTurnStart(turnIndex = 0, nowMonoMs = performance.now(), nowEpochMs = Date.now()): void {
@@ -801,7 +810,6 @@ export class UsageTracker {
 				this.activeRun.phase = "prefill";
 			}
 		}
-		this.invalidate();
 	}
 
 	onTurnEnd(pendingMessageCount: number): void {
@@ -821,7 +829,6 @@ export class UsageTracker {
 				this.activeRun.queuedFollowUpCount = pendingMessageCount;
 			}
 		}
-		this.invalidate();
 	}
 
 	onQueuedInput(behavior: "steer" | "followUp"): boolean {
@@ -831,7 +838,6 @@ export class UsageTracker {
 		} else {
 			this.activeRun.queuedFollowUpCount += 1;
 		}
-		this.invalidate();
 		return true;
 	}
 
@@ -857,7 +863,6 @@ export class UsageTracker {
 		if (this.activeRun.phase !== "compacting" && this.activeRun.phase !== "awaiting_input") {
 			this.activeRun.phase = "tool_exec";
 		}
-		this.invalidate();
 		return true;
 	}
 
@@ -884,7 +889,6 @@ export class UsageTracker {
 			this.activeRun.toolErrorCount += 1;
 		}
 
-		this.invalidate();
 		return true;
 	}
 
@@ -905,7 +909,6 @@ export class UsageTracker {
 			if (this.activeRun.phase !== "compacting" && this.activeRun.phase !== "awaiting_input") {
 				this.activeRun.phase = "retrying";
 			}
-			this.invalidate();
 			return true;
 		}
 		if (status >= 200 && status < 300) {
@@ -917,7 +920,6 @@ export class UsageTracker {
 				this.activeRun.phase = "prefill";
 			}
 			if (wasRetrying) {
-				this.invalidate();
 				return true;
 			}
 		}
@@ -953,13 +955,11 @@ export class UsageTracker {
 				standaloneCompaction: true,
 			};
 		}
-		this.invalidate();
 		return true;
 	}
 
 	onCompactionEnd(): boolean {
 		if (!this.activeRun) {
-			this.invalidate();
 			return false;
 		}
 		if (this.activeRun.standaloneCompaction) {
@@ -969,7 +969,6 @@ export class UsageTracker {
 			this.activeRun.phaseBeforeCompaction = undefined;
 			this.activeRun.compactionReason = undefined;
 		}
-		this.invalidate();
 		return true;
 	}
 
@@ -984,7 +983,6 @@ export class UsageTracker {
 		if (this.activeRun.humanWaitStartMonoMs === undefined) {
 			this.activeRun.humanWaitStartMonoMs = nowMonoMs;
 		}
-		this.invalidate();
 		return true;
 	}
 
@@ -997,7 +995,6 @@ export class UsageTracker {
 			this.activeRun.phaseBeforePrompt = undefined;
 			this.activeRun.promptKind = undefined;
 		}
-		this.invalidate();
 		return true;
 	}
 
@@ -1007,7 +1004,6 @@ export class UsageTracker {
 		const run = this.activeRun;
 		this.activeRun = undefined;
 		if (!run || run.standaloneCompaction) {
-			this.invalidate();
 			return;
 		}
 
@@ -1033,7 +1029,6 @@ export class UsageTracker {
 				aborted,
 			});
 		}
-		this.invalidate();
 	}
 
 	onMessageStart(role: string, nowMs = performance.now()): void {
@@ -1144,9 +1139,6 @@ export class UsageTracker {
 			}
 		}
 
-		if (changed) {
-			this.invalidate();
-		}
 		return changed;
 	}
 
@@ -1182,8 +1174,8 @@ export class UsageTracker {
 		const rate = outputRateFromAssistantMessage(assistant, measuredDuration);
 		if (rate) {
 			this.liveRate = rate;
+			this.liveRateVersion += 1;
 		}
-		this.invalidate();
 		return true;
 	}
 
@@ -1202,74 +1194,87 @@ export class UsageTracker {
 		const entries = sessionManager.getEntries();
 		const sessionId = sessionManager.getSessionId();
 		const leafId = sessionManager.getLeafId() ?? "";
-		const liveSig = this.activeRun
-			? `run:${this.activeRun.phase}:${this.activeRun.turnNumber}:${this.activeRun.activeTools.size}:${this.activeRun.retryCount}:${this.activeRun.queuedSteerCount}:${this.activeRun.queuedFollowUpCount}`
-			: `settled:${this.settledRoundMeta.size}`;
-		const ttftSig = this.liveTtft
-			? `${this.liveTtft.ttftMs}:${this.liveTtft.stallCount}:${this.liveTtft.stallDurationMs}`
-			: "";
-		const streamCtxSig = this.liveStreamContextTokens ?? 0;
 		const subCostSig = subagentCostSignature(subagentCost);
-		const key = `${sessionId}|${leafId}|${entries.length}|${this.liveRate?.durationMs ?? 0}|${liveSig}|${ttftSig}|${streamCtxSig}|${subCostSig}`;
+		const historyKey = `${sessionId}|${leafId}|${entries.length}|${this.liveRateVersion}|${this.settledMetaVersion}|${subCostSig}`;
 
-		if (this.cachedResult && this.cachedKey === key && this.activeRun === undefined) {
-			return this.cachedResult;
+		let history = this.cachedHistory;
+		if (!history || this.cachedHistoryKey !== historyKey) {
+			const branch = sessionManager.getBranch();
+			const {
+				round: rawRound,
+				userEntryId,
+				latestUserId,
+				userRounds,
+				compactionCount,
+			} = computeLastRoundWithId(branch);
+			let baseRound = rawRound;
+			if (baseRound && userEntryId) {
+				const meta = this.settledRoundMeta.get(userEntryId);
+				if (meta) {
+					const dur =
+						meta.durationMs > 0
+							? baseRound.inferenceMs !== undefined
+								? Math.max(meta.durationMs, baseRound.inferenceMs)
+								: meta.durationMs
+							: baseRound.durationMs;
+					baseRound = {
+						...baseRound,
+						...(dur !== undefined && dur > 0 ? { durationMs: dur } : {}),
+						...(meta.toolWallMs > 0 ? { toolWallMs: meta.toolWallMs } : {}),
+						...(meta.waitMs > 0 ? { waitMs: meta.waitMs } : {}),
+						...(meta.toolCalls > 0 ? { toolCalls: Math.max(meta.toolCalls, baseRound.toolCalls ?? 0) } : {}),
+						...(meta.toolErrors > 0 ? { toolErrors: Math.max(meta.toolErrors, baseRound.toolErrors ?? 0) } : {}),
+						...(meta.retryCount > 0 ? { retryCount: meta.retryCount } : {}),
+						...(meta.aborted ? { outcome: "aborted" } : {}),
+					};
+				}
+			}
+
+			const baseSessionTotal = computeSessionUsage(entries);
+			const sessionTotal: SessionUsageSnapshot = {
+				...applySubagentCostOverlay(baseSessionTotal, branch, subagentCost, sessionId),
+				userRounds,
+			};
+
+			history = {
+				baseRound,
+				userEntryId,
+				latestUserId,
+				userRounds,
+				compactionCount,
+				sessionTotal,
+				outputRate: computeLatestOutputRate(branch, this.liveRate),
+			};
+			this.cachedHistoryKey = historyKey;
+			this.cachedHistory = history;
 		}
 
-		const branch = sessionManager.getBranch();
-		const { round: baseRound, userEntryId, userRounds, compactionCount } = computeLastRoundWithId(branch);
-		let lastRound = baseRound;
-		if (lastRound && userEntryId) {
-			const meta = this.settledRoundMeta.get(userEntryId);
-			if (meta) {
-				const dur =
-					meta.durationMs > 0
-						? lastRound.inferenceMs !== undefined
-							? Math.max(meta.durationMs, lastRound.inferenceMs)
-							: meta.durationMs
-						: lastRound.durationMs;
-				lastRound = {
-					...lastRound,
-					...(dur !== undefined && dur > 0 ? { durationMs: dur } : {}),
-					...(meta.toolWallMs > 0 ? { toolWallMs: meta.toolWallMs } : {}),
-					...(meta.waitMs > 0 ? { waitMs: meta.waitMs } : {}),
-					...(meta.toolCalls > 0 ? { toolCalls: Math.max(meta.toolCalls, lastRound.toolCalls ?? 0) } : {}),
-					...(meta.toolErrors > 0 ? { toolErrors: Math.max(meta.toolErrors, lastRound.toolErrors ?? 0) } : {}),
-					...(meta.retryCount > 0 ? { retryCount: meta.retryCount } : {}),
-					...(meta.aborted ? { outcome: "aborted" } : {}),
-				};
-			} else if (
-				this.activeRun &&
-				!this.activeRun.standaloneCompaction &&
-				userEntryId === this.findLatestUserEntryId(branch)
-			) {
-				this.liveRoundActiveUserId = userEntryId;
-				const liveElapsed = Math.max(0, Math.round(performance.now() - this.activeRun.startedAtMonoMs));
-				if (liveElapsed > 0) {
-					const dur = lastRound.inferenceMs !== undefined ? Math.max(liveElapsed, lastRound.inferenceMs) : liveElapsed;
-					lastRound = { ...lastRound, durationMs: dur };
-				}
+		let lastRound = history.baseRound;
+		if (
+			lastRound &&
+			history.userEntryId &&
+			!this.settledRoundMeta.has(history.userEntryId) &&
+			this.activeRun &&
+			!this.activeRun.standaloneCompaction &&
+			history.userEntryId === history.latestUserId
+		) {
+			this.liveRoundActiveUserId = history.userEntryId;
+			const liveElapsed = Math.max(0, Math.round(performance.now() - this.activeRun.startedAtMonoMs));
+			if (liveElapsed > 0) {
+				const dur = lastRound.inferenceMs !== undefined ? Math.max(liveElapsed, lastRound.inferenceMs) : liveElapsed;
+				lastRound = { ...lastRound, durationMs: dur };
 			}
 		}
 
-		const baseSessionTotal = computeSessionUsage(entries);
-		const sessionTotal: SessionUsageSnapshot = {
-			...applySubagentCostOverlay(baseSessionTotal, branch, subagentCost, sessionId),
-			userRounds,
-		};
-
-		const result = {
-			sessionTotal,
+		return {
+			sessionTotal: history.sessionTotal,
 			lastRound,
-			outputRate: computeLatestOutputRate(branch, this.liveRate),
+			outputRate: history.outputRate,
 			ttft: this.liveTtft,
 			execution: this.buildExecutionSnapshot(),
-			compactionCount,
+			compactionCount: history.compactionCount,
 			liveStreamContextTokens: this.liveStreamContextTokens,
 		};
-		this.cachedKey = key;
-		this.cachedResult = result;
-		return result;
 	}
 
 	private buildExecutionSnapshot(): ActiveExecutionSnapshot | undefined {
@@ -1346,10 +1351,12 @@ export class UsageTracker {
 	}
 
 	private recordSettledRoundMeta(userEntryId: string, meta: SettledRoundMeta): void {
+		this.settledRoundMeta.delete(userEntryId);
 		this.settledRoundMeta.set(userEntryId, meta);
 		if (this.settledRoundMeta.size > 32) {
 			const oldest = this.settledRoundMeta.keys().next().value;
 			if (oldest !== undefined) this.settledRoundMeta.delete(oldest);
 		}
+		this.settledMetaVersion += 1;
 	}
 }

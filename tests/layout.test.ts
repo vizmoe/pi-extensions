@@ -1328,4 +1328,65 @@ describe("responsive multi-line statusline layout", () => {
 		assert.ok(stripVTControlCharacters(noModelLine).includes("no-model"));
 		assert.equal(noModelLine.includes("\x1b[38;2;77;154;191m"), false);
 	});
+
+	it("renders subtle ahead/behind unknown indicator when aheadBehindTruncated is true with zero bold SGR and zero overflow", () => {
+		const truncatedSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			subagents: { activeCount: 0, attentionCount: 0, items: [] },
+			git: {
+				...RICH_SNAPSHOT.git,
+				staged: 0,
+				unstaged: 0,
+				untracked: 0,
+				conflicted: 0,
+				ahead: 0,
+				behind: 0,
+				aheadBehindTruncated: true,
+				hasUpstream: true,
+			},
+		};
+
+		const wideLines = renderStatusline(DARK_THEME, truncatedSnap, DEFAULT_CONFIG, 140);
+		for (const line of wideLines) {
+			assert.equal(/\x1b\[1m/.test(line), false, "Truncated git indicator must never emit bold SGR");
+			assert.ok(visibleWidth(line) <= 140);
+		}
+		const row3 = stripVTControlCharacters(wideLines[2]!);
+		assert.match(row3, /\uE725 main {2}\uF062 \? {2}\uF063 \?/);
+
+		// Compact & narrow widths degrade cleanly with zero overflow and zero bold SGR
+		for (const width of [90, 64, 48, 32]) {
+			const compactLines = renderStatusline(
+				DARK_THEME,
+				truncatedSnap,
+				{ ...DEFAULT_CONFIG, layout: "compact", maxLines: 1 },
+				width,
+			);
+			for (const line of compactLines) {
+				assert.equal(/\x1b\[1m/.test(line), false);
+				assert.ok(visibleWidth(line) <= width, `Overflow at width=${width}: ${stripVTControlCharacters(line)}`);
+			}
+		}
+
+		// When showAheadBehind is disabled, truncated indicator is suppressed cleanly
+		const hiddenLines = renderStatusline(
+			DARK_THEME,
+			truncatedSnap,
+			{ ...DEFAULT_CONFIG, git: { ...DEFAULT_CONFIG.git, showAheadBehind: false } },
+			140,
+		);
+		const hiddenRow3 = stripVTControlCharacters(hiddenLines[2]!);
+		assert.doesNotMatch(hiddenRow3, /\uF062 \?/);
+		assert.match(hiddenRow3, /\uE725 main \uF00C/);
+
+		// Explicit `aheadBehindTruncated: false` renders byte-identically to omitted/undefined
+		const withFalse = renderStatusline(
+			DARK_THEME,
+			{ ...RICH_SNAPSHOT, shimmerPhaseMs: 0, git: { ...RICH_SNAPSHOT.git, aheadBehindTruncated: false } },
+			DEFAULT_CONFIG,
+			160,
+		);
+		const withUndefined = renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, shimmerPhaseMs: 0 }, DEFAULT_CONFIG, 160);
+		assert.deepEqual(withFalse, withUndefined);
+	});
 });
