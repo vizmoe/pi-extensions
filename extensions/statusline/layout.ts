@@ -794,9 +794,14 @@ function buildGitFullFlags(theme: Theme, g: StatusSnapshot["git"], cfg: Statusli
 	if (cfg.showUntracked && g.untracked > 0) {
 		flags.push(theme.fg("muted", iconLabel(ICONS.untracked, String(g.untracked))));
 	}
-	if (cfg.showAheadBehind && g.ahead > 0) flags.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
-	if (cfg.showAheadBehind && g.behind > 0) {
-		flags.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
+	if (cfg.showAheadBehind && g.aheadBehindTruncated) {
+		flags.push(theme.fg("dim", iconLabel(ICONS.ahead, "?")));
+		flags.push(theme.fg("dim", iconLabel(ICONS.behind, "?")));
+	} else {
+		if (cfg.showAheadBehind && g.ahead > 0) flags.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
+		if (cfg.showAheadBehind && g.behind > 0) {
+			flags.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
+		}
 	}
 	if (flags.length > 0) return `  ${flags.join("  ")}`;
 	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
@@ -811,9 +816,14 @@ function buildGitCompactSuffix(
 	const parts: string[] = [];
 	if (g.conflicted > 0) parts.push(theme.fg("error", iconLabel(ICONS.warning, String(g.conflicted))));
 	else if (dirtyTotal > 0) parts.push(paintTone(theme, "amber", iconLabel(ICONS.unstaged, String(dirtyTotal))));
-	if (cfg.showAheadBehind && g.ahead > 0) parts.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
-	if (cfg.showAheadBehind && g.behind > 0) {
-		parts.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
+	if (cfg.showAheadBehind && g.aheadBehindTruncated) {
+		parts.push(theme.fg("dim", iconLabel(ICONS.ahead, "?")));
+		parts.push(theme.fg("dim", iconLabel(ICONS.behind, "?")));
+	} else {
+		if (cfg.showAheadBehind && g.ahead > 0) parts.push(theme.fg("mdLink", iconLabel(ICONS.ahead, String(g.ahead))));
+		if (cfg.showAheadBehind && g.behind > 0) {
+			parts.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
+		}
 	}
 	if (parts.length > 0) return ` ${parts.join(" ")}`;
 	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
