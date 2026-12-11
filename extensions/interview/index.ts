@@ -179,9 +179,27 @@ export function buildDemoInterviewRequest(): InterviewRequest {
 	});
 }
 
+function safeNotify(
+	ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+	message: string,
+	type: "info" | "warning" | "error",
+): void {
+	if (!ctx.hasUI) return;
+	try {
+		ctx.ui.notify(message, type);
+	} catch {
+		// Ignore stale ExtensionContext errors after session shutdown/disposal
+	}
+}
+
+function isSessionDisposedOutcome(outcome: InterviewOutcome, signal: AbortSignal): boolean {
+	return signal.aborted || (outcome.action === "cancel" && outcome.reason === "Interview UI disposed");
+}
+
 export default function interviewExtension(pi: ExtensionAPI): void {
 	let config: InterviewConfig = { ...DEFAULT_INTERVIEW_CONFIG };
 	const queue = new InterviewQueue();
+	let sessionAbortController = new AbortController();
 	let lastCancelled: SavedCancelledInterview | undefined;
 	const draftsByFingerprint = new Map<string, SavedCancelledInterview>();
 
@@ -211,8 +229,16 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		if (!sessionAbortController.signal.aborted) {
+			sessionAbortController.abort();
+		}
+		sessionAbortController = new AbortController();
 		const cwd = ctx.sessionManager.getCwd() || ctx.cwd;
 		config = loadInterviewConfig(cwd, ctx.isProjectTrusted());
+	});
+
+	pi.on("session_shutdown", () => {
+		sessionAbortController.abort();
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
@@ -258,18 +284,22 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 
 			const cwd = ctx.sessionManager.getCwd() || ctx.cwd;
 			const matchingSaved = draftsByFingerprint.get(requestFingerprint(request));
+			const sessionSignal = sessionAbortController.signal;
+			const runSignal = signal ? AbortSignal.any([signal, sessionSignal]) : sessionSignal;
 			const outcome = await runInterview(request, ctx, {
 				config,
 				cwd,
-				signal,
+				projectTrusted: ctx.isProjectTrusted(),
+				signal: runSignal,
 				queue,
 				initialDraft: matchingSaved?.snapshot,
 				onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "tool"),
 				onDraftCleared: (req) => clearSavedDraft(req),
 			});
 
-			if (outcome.action === "cancel" && ctx.hasUI) {
-				ctx.ui.notify(
+			if (outcome.action === "cancel" && !isSessionDisposedOutcome(outcome, runSignal)) {
+				safeNotify(
+					ctx,
 					`Interview cancelled (${outcome.reason ?? "Esc"}). Run /interview resume to reopen${lastCancelled?.hasContent ? " with your saved answers" : ""}.`,
 					"info",
 				);
@@ -414,17 +444,23 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 			if (sub === "resume") {
 				const saved = lastCancelled;
 				if (!saved) {
-					ctx.ui.notify("No cancelled interview to resume in this session.", "info");
+					safeNotify(ctx, "No cancelled interview to resume in this session.", "info");
 					return;
 				}
+				const sessionSignal = sessionAbortController.signal;
 				const outcome = await runInterview(saved.request, ctx, {
 					config,
 					cwd,
+					projectTrusted: ctx.isProjectTrusted(),
+					signal: sessionSignal,
 					queue,
 					initialDraft: saved.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, saved.origin),
 					onDraftCleared: (req) => clearSavedDraft(req),
 				});
+				if (isSessionDisposedOutcome(outcome, sessionSignal)) {
+					return;
+				}
 				const formatted = formatInterviewResultForModel(saved.request, outcome);
 				if (outcome.action === "accept" && saved.origin === "tool") {
 					const images = extractImageContentsFromOutcome(outcome);
@@ -432,51 +468,65 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 						images.length > 0 ? [{ type: "text", text: formatted }, ...images] : formatted,
 						ctx.isIdle() ? undefined : { deliverAs: "followUp" },
 					);
-					ctx.ui.notify(`Resumed interview submitted and sent to agent: ${saved.request.title}`, "info");
+					safeNotify(ctx, `Resumed interview submitted and sent to agent: ${saved.request.title}`, "info");
 					return;
 				}
 				if (outcome.action === "cancel") {
-					ctx.ui.notify(
+					safeNotify(
+						ctx,
 						`Interview cancelled again. Run /interview resume to reopen${lastCancelled?.hasContent ? " with saved draft" : ""}.`,
 						"warning",
 					);
 					return;
 				}
-				ctx.ui.notify(formatted, "info");
+				safeNotify(ctx, formatted, "info");
 				return;
 			}
 
 			if (sub === "demo") {
 				const demoReq = buildDemoInterviewRequest();
 				const matchingSaved = draftsByFingerprint.get(requestFingerprint(demoReq));
+				const sessionSignal = sessionAbortController.signal;
 				const outcome = await runInterview(demoReq, ctx, {
 					config,
 					cwd,
+					projectTrusted: ctx.isProjectTrusted(),
+					signal: sessionSignal,
 					queue,
 					initialDraft: matchingSaved?.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "demo"),
 					onDraftCleared: (req) => clearSavedDraft(req),
 				});
+				if (isSessionDisposedOutcome(outcome, sessionSignal)) {
+					return;
+				}
 				if (outcome.action === "cancel") {
-					ctx.ui.notify(
+					safeNotify(
+						ctx,
 						`${formatInterviewResultForModel(demoReq, outcome)} Run /interview resume to recover.`,
 						"warning",
 					);
 					return;
 				}
-				ctx.ui.notify(
+				safeNotify(
+					ctx,
 					formatInterviewResultForModel(demoReq, outcome),
 					outcome.action === "accept" ? "info" : "warning",
 				);
 				return;
 			}
 
+			const sessionSignal = sessionAbortController.signal;
 			const caps = await probeInterviewCapabilities({
 				mode: ctx.mode,
 				hasUI: ctx.hasUI,
 				config,
 				cwd,
+				projectTrusted: ctx.isProjectTrusted(),
 			});
+			if (sessionSignal.aborted) {
+				return;
+			}
 			const summary = [
 				`pi-interview (${config.enabled ? "enabled" : "disabled"})`,
 				`mode=${caps.mode} transport=${caps.recommendedTransport}`,
@@ -484,7 +534,7 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				`web=${config.web} port=${config.webPort}`,
 				`resumable=${lastCancelled ? `"${lastCancelled.request.title}"` : "none"}`,
 			].join(" | ");
-			ctx.ui.notify(summary, "info");
+			safeNotify(ctx, summary, "info");
 		},
 	});
 }

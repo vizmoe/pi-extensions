@@ -117,11 +117,20 @@ function sanitizeIncomingDraftForQuestion(
 				patch.singleSelected = rawDraft.singleSelected;
 			}
 		}
-		if (question.allowCustom && typeof rawDraft.customText === "string") {
-			const clamped = clampString(rawDraft.customText) ?? "";
-			patch.customText = clamped;
-			patch.customEnabled =
-				typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
+		if (typeof patch.singleSelected === "string" && rawDraft.customEnabled !== true) {
+			if (question.allowCustom) {
+				patch.customEnabled = false;
+			}
+		} else if (question.allowCustom) {
+			if (rawDraft.customEnabled === false) {
+				patch.customEnabled = false;
+				patch.customText = "";
+			} else if (typeof rawDraft.customText === "string") {
+				const clamped = clampString(rawDraft.customText) ?? "";
+				patch.customText = clamped;
+				patch.customEnabled =
+					typeof rawDraft.customEnabled === "boolean" ? rawDraft.customEnabled : clamped.trim().length > 0;
+			}
 		}
 	} else if (question.type === "multi") {
 		if (Array.isArray(rawDraft.multiSelected)) {
@@ -129,7 +138,7 @@ function sanitizeIncomingDraftForQuestion(
 			const filtered = [
 				...new Set(rawDraft.multiSelected.filter((v): v is string => typeof v === "string" && valid.has(v))),
 			];
-			patch.multiSelected = question.maxSelections !== undefined ? filtered.slice(0, question.maxSelections) : filtered;
+			patch.multiSelected = filtered;
 		}
 		if (question.allowCustom && typeof rawDraft.customText === "string") {
 			const clamped = clampString(rawDraft.customText) ?? "";
@@ -679,6 +688,10 @@ input[type="text"]:focus, textarea:focus {
   background: var(--success-bg);
   border-bottom: 1px solid var(--border);
 }
+.banner-error {
+  color: var(--error);
+  background: var(--error-bg);
+}
 footer {
   padding: 12px 18px;
   border-top: 1px solid var(--border);
@@ -731,6 +744,7 @@ footer {
     <span class="sync-pill">${escapeHtml(syncPillLabel)}</span>
   </header>
   <div id="settled-banner" class="banner" hidden></div>
+  <div id="sync-error-banner" class="banner banner-error" hidden></div>
   <main id="questions-root"></main>
   <footer>
     <div class="foot-left">
@@ -746,25 +760,131 @@ footer {
 (function () {
   "use strict";
   const RUNTIME = ${runtimeConfig};
+  const CLIENT_ID = (typeof crypto !== "undefined" && crypto && typeof crypto.randomUUID === "function")
+    ? crypto.randomUUID()
+    : ("tab-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10));
   let state = ${initialPayload};
   const noteOpen = Object.create(null);
   const mermaidSourceOpen = Object.create(null);
+  const pendingInputTimers = Object.create(null);
+  const syncedAttachmentIds = new Set();
+  const syncedAttachmentListKey = Object.create(null);
   let lastInteractedQid = null;
+  let isSettled = false;
+  let webPostChain = Promise.resolve();
 
-  function sendToHost(msg) {
-    if (RUNTIME.transport === "web") {
-      fetch("/api/message?token=" + encodeURIComponent(RUNTIME.webToken), {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Interview-Token": RUNTIME.webToken
-        },
-        body: JSON.stringify(msg)
-      }).catch(function () {});
+  function setSyncError(msg) {
+    if (isSettled) return;
+    const banner = document.getElementById("sync-error-banner");
+    if (!banner) return;
+    banner.textContent = msg || "";
+    banner.hidden = !msg;
+  }
+
+  function recordSyncedAttachmentsFromState(srcState) {
+    if (!srcState || !srcState.drafts || !srcState.request || !Array.isArray(srcState.request.questions)) return;
+    for (let i = 0; i < srcState.request.questions.length; i++) {
+      const q = srcState.request.questions[i];
+      const d = srcState.drafts[q.id];
+      const atts = d && Array.isArray(d.attachments) ? d.attachments : [];
+      const ids = [];
+      for (let j = 0; j < atts.length; j++) {
+        if (atts[j] && atts[j].id) {
+          syncedAttachmentIds.add(atts[j].id);
+          ids.push(atts[j].id);
+        }
+      }
+      syncedAttachmentListKey[q.id] = ids.join(",");
+    }
+  }
+  recordSyncedAttachmentsFromState(state);
+
+  function clearPendingInputTimers() {
+    const keys = Object.keys(pendingInputTimers);
+    for (let i = 0; i < keys.length; i++) {
+      const entry = pendingInputTimers[keys[i]];
+      if (entry && typeof clearTimeout === "function") clearTimeout(entry.timerId);
+      delete pendingInputTimers[keys[i]];
+    }
+  }
+
+  function flushPendingSyncs(skipKey) {
+    const keys = Object.keys(pendingInputTimers);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const entry = pendingInputTimers[k];
+      if (!entry) continue;
+      if (typeof clearTimeout === "function") clearTimeout(entry.timerId);
+      delete pendingInputTimers[k];
+      if (k !== skipKey && typeof entry.flush === "function") {
+        entry.flush();
+      }
+    }
+  }
+
+  function scheduleDebouncedSync(key, flushFn) {
+    if (pendingInputTimers[key] && typeof clearTimeout === "function") {
+      clearTimeout(pendingInputTimers[key].timerId);
+      delete pendingInputTimers[key];
+    }
+    if (typeof setTimeout !== "function") {
+      flushFn();
       return;
     }
+    pendingInputTimers[key] = {
+      flush: flushFn,
+      timerId: setTimeout(function () {
+        delete pendingInputTimers[key];
+        flushFn();
+      }, 120)
+    };
+  }
+
+  function sendToHost(msgOrBuilder, onOk) {
+    if (RUNTIME.transport === "web") {
+      const run = function () {
+        if (isSettled) return Promise.resolve();
+        const msg = typeof msgOrBuilder === "function" ? msgOrBuilder() : msgOrBuilder;
+        if (!msg) return Promise.resolve();
+        return fetch("/api/message?token=" + encodeURIComponent(RUNTIME.webToken), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Interview-Token": RUNTIME.webToken,
+            "X-Interview-Client-Id": CLIENT_ID
+          },
+          body: JSON.stringify(msg)
+        }).then(function (res) {
+          if (isSettled) return;
+          if (res && res.ok) {
+            setSyncError("");
+            if (typeof onOk === "function") onOk(msg);
+            return;
+          }
+          const statusText = res ? ("HTTP " + res.status) : "Sync failed";
+          if (res && typeof res.json === "function") {
+            return res.json().then(function (body) {
+              const detail = body && typeof body.error === "string" && body.error ? body.error : statusText;
+              setSyncError("Sync failed: " + detail);
+            }).catch(function () {
+              setSyncError("Sync failed: " + statusText);
+            });
+          }
+          setSyncError("Sync failed: " + statusText);
+        }).catch(function (err) {
+          if (isSettled) return;
+          const detail = err && err.message ? err.message : "network error";
+          setSyncError("Sync failed: " + detail);
+        });
+      };
+      webPostChain = webPostChain.then(run, run);
+      return;
+    }
+    const msg = typeof msgOrBuilder === "function" ? msgOrBuilder() : msgOrBuilder;
+    if (!msg) return;
     if (window.glimpse && typeof window.glimpse.send === "function") {
       window.glimpse.send(msg);
+      if (typeof onOk === "function") onOk(msg);
     }
   }
 
@@ -787,13 +907,104 @@ footer {
     return state.drafts[q.id];
   }
 
-  function syncToHost() {
+  function pickNonAttachmentDraft(q, d) {
+    const patch = { note: d.note || "" };
+    if (q.type === "single") {
+      patch.singleSelected = d.singleSelected;
+      if (q.allowCustom) {
+        patch.customEnabled = Boolean(d.customEnabled);
+        patch.customText = d.customText || "";
+      }
+    } else if (q.type === "multi") {
+      patch.multiSelected = Array.isArray(d.multiSelected) ? d.multiSelected.slice() : [];
+      if (q.allowCustom) {
+        patch.customEnabled = Boolean(d.customEnabled);
+        patch.customText = d.customText || "";
+      }
+    } else if (q.type === "text") {
+      patch.textValue = d.textValue || "";
+    } else if (q.type === "confirm") {
+      patch.confirmed = d.confirmed;
+      if (q.allowCustom) {
+        patch.customEnabled = Boolean(d.customEnabled);
+        patch.customText = d.customText || "";
+      }
+    }
+    return patch;
+  }
+
+  function syncQuestionToHost(qid, includeActiveTab) {
+    const q = state.request.questions.find(function (x) { return x.id === qid; });
+    if (!q) return;
+    const d = ensureDraft(q);
+    const drafts = {};
+    drafts[qid] = pickNonAttachmentDraft(q, d);
+    const msg = { v: 1, type: "sync", drafts: drafts };
+    if (includeActiveTab) msg.activeTab = state.activeTab;
+    sendToHost(msg);
+  }
+
+  function syncGlobalNoteToHost() {
     sendToHost({
       v: 1,
       type: "sync",
-      drafts: state.drafts,
-      globalNote: state.globalNote,
-      activeTab: state.activeTab
+      drafts: {},
+      globalNote: state.globalNote
+    });
+  }
+
+  function syncAttachmentsToHost(qid) {
+    const q = state.request.questions.find(function (x) { return x.id === qid; });
+    if (!q) return;
+    const d = ensureDraft(q);
+    const snapshotAtts = d.attachments.map(function (a) { return Object.assign({}, a); });
+    const sentIds = snapshotAtts.map(function (a) { return a.id; });
+    const drafts = {};
+    drafts[qid] = { attachments: snapshotAtts };
+    sendToHost(
+      { v: 1, type: "sync", drafts: drafts },
+      function () {
+        for (let i = 0; i < sentIds.length; i++) {
+          syncedAttachmentIds.add(sentIds[i]);
+        }
+        syncedAttachmentListKey[qid] = sentIds.join(",");
+      }
+    );
+  }
+
+  function sendSubmitToHost() {
+    flushPendingSyncs();
+    const capturedGlobalNote = state.globalNote;
+    const capturedByQid = Object.create(null);
+    for (let i = 0; i < state.request.questions.length; i++) {
+      const q = state.request.questions[i];
+      const d = ensureDraft(q);
+      capturedByQid[q.id] = {
+        base: pickNonAttachmentDraft(q, d),
+        attachments: d.attachments.map(function (a) { return Object.assign({}, a); })
+      };
+    }
+    sendToHost(function () {
+      const drafts = {};
+      for (let i = 0; i < state.request.questions.length; i++) {
+        const q = state.request.questions[i];
+        const entry = capturedByQid[q.id];
+        if (!entry) continue;
+        const patch = Object.assign({}, entry.base);
+        if (q.allowAttachments) {
+          const ids = entry.attachments.map(function (a) { return a.id; });
+          const allSynced =
+            syncedAttachmentListKey[q.id] === ids.join(",") &&
+            ids.every(function (id) { return syncedAttachmentIds.has(id); });
+          if (!allSynced) {
+            patch.attachments = entry.attachments;
+          }
+        }
+        drafts[q.id] = patch;
+      }
+      const msg = { v: 1, type: "submit", drafts: drafts };
+      if (state.request.allowGlobalNote) msg.globalNote = capturedGlobalNote;
+      return msg;
     });
   }
 
@@ -1138,7 +1349,8 @@ footer {
       });
       if (state.validationErrors) delete state.validationErrors[qid];
       render();
-      syncToHost();
+      flushPendingSyncs();
+      syncAttachmentsToHost(qid);
     };
     reader.readAsDataURL(file);
   }
@@ -1430,7 +1642,8 @@ footer {
       const d = ensureDraft(q);
       d.attachments = d.attachments.filter(function (a) { return a.id !== target.dataset.attid; });
       render();
-      syncToHost();
+      flushPendingSyncs();
+      syncAttachmentsToHost(qid);
       return;
     }
 
@@ -1439,12 +1652,14 @@ footer {
       if (qIdx < 0) return;
       const q = state.request.questions[qIdx];
       const d = ensureDraft(q);
+      flushPendingSyncs("q:" + qid);
       d.singleSelected = val;
       d.customEnabled = false;
+      d.customText = "";
       if (state.validationErrors) delete state.validationErrors[qid];
       state.activeTab = Math.min(state.request.questions.length, qIdx + 1);
       render();
-      syncToHost();
+      syncQuestionToHost(qid, true);
       focusActiveQuestionCard(true);
       return;
     }
@@ -1455,12 +1670,25 @@ footer {
       const q = state.request.questions[qIdx];
       const d = ensureDraft(q);
       const idx = d.multiSelected.indexOf(val);
-      if (idx >= 0) d.multiSelected.splice(idx, 1);
-      else d.multiSelected.push(val);
-      if (state.validationErrors) delete state.validationErrors[qid];
+      if (idx >= 0) {
+        d.multiSelected.splice(idx, 1);
+        if (state.validationErrors) delete state.validationErrors[qid];
+      } else {
+        const customCount = q.allowCustom && String(d.customText || "").trim().length > 0 ? 1 : 0;
+        if (typeof q.maxSelections === "number" && d.multiSelected.length + customCount >= q.maxSelections) {
+          if (!state.validationErrors) state.validationErrors = {};
+          state.validationErrors[qid] = "Select at most " + q.maxSelections + " option(s).";
+          state.activeTab = qIdx;
+          render();
+          return;
+        }
+        d.multiSelected.push(val);
+        if (state.validationErrors) delete state.validationErrors[qid];
+      }
+      flushPendingSyncs("q:" + qid);
       state.activeTab = qIdx;
       render();
-      syncToHost();
+      syncQuestionToHost(qid, true);
       return;
     }
 
@@ -1469,11 +1697,12 @@ footer {
       if (qIdx < 0) return;
       const q = state.request.questions[qIdx];
       const d = ensureDraft(q);
+      flushPendingSyncs("q:" + qid);
       d.confirmed = val === "true";
       if (state.validationErrors) delete state.validationErrors[qid];
       state.activeTab = Math.min(state.request.questions.length, qIdx + 1);
       render();
-      syncToHost();
+      syncQuestionToHost(qid, true);
       focusActiveQuestionCard(true);
       return;
     }
@@ -1485,17 +1714,13 @@ footer {
     }
 
     if (action === "cancel") {
+      flushPendingSyncs();
       sendToHost({ v: 1, type: "cancel", reason: RUNTIME.transport === "web" ? "Cancelled in Web UI" : "Cancelled in Glimpse window" });
       return;
     }
 
     if (action === "submit") {
-      sendToHost({
-        v: 1,
-        type: "submit",
-        drafts: state.drafts,
-        globalNote: state.globalNote
-      });
+      sendSubmitToHost();
     }
   });
 
@@ -1561,7 +1786,7 @@ footer {
 
     if (field === "global_note") {
       state.globalNote = target.value;
-      syncToHost();
+      scheduleDebouncedSync("__global_note__", syncGlobalNoteToHost);
       return;
     }
     if (!qid) return;
@@ -1572,16 +1797,22 @@ footer {
     if (field === "text") {
       d.textValue = target.value;
     } else if (field === "custom") {
+      const prevSelected = d.singleSelected;
       d.customText = target.value;
       d.customEnabled = target.value.trim().length > 0;
       if (q.type === "single" && d.customEnabled) {
         d.singleSelected = null;
       }
+      if (q.type === "single" && prevSelected !== d.singleSelected) {
+        render();
+      }
     } else if (field === "note") {
       d.note = target.value;
     }
     if (state.validationErrors) delete state.validationErrors[qid];
-    syncToHost();
+    scheduleDebouncedSync("q:" + qid, function () {
+      syncQuestionToHost(qid, false);
+    });
   });
 
   document.addEventListener("keydown", function (ev) {
@@ -1595,18 +1826,39 @@ footer {
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
       ev.preventDefault();
-      sendToHost({
-        v: 1,
-        type: "submit",
-        drafts: state.drafts,
-        globalNote: state.globalNote
-      });
+      sendSubmitToHost();
     }
   }, true);
 
   window.__piInterviewApplyState = function (nextPayload) {
     if (!nextPayload || nextPayload.version !== 1) return;
+    const prevState = state;
     const tabChanged = nextPayload.activeTab !== state.activeTab;
+    recordSyncedAttachmentsFromState(nextPayload);
+    if (prevState && prevState.drafts && nextPayload.drafts) {
+      const pendingKeys = Object.keys(pendingInputTimers);
+      for (let i = 0; i < pendingKeys.length; i++) {
+        const key = pendingKeys[i];
+        if (key === "__global_note__") {
+          nextPayload.globalNote = prevState.globalNote;
+        } else if (key.startsWith("q:")) {
+          const qid = key.slice(2);
+          const localDraft = prevState.drafts[qid];
+          const hostDraft = nextPayload.drafts[qid];
+          if (localDraft && hostDraft) {
+            nextPayload.drafts[qid] = Object.assign({}, hostDraft, {
+              singleSelected: localDraft.singleSelected,
+              multiSelected: localDraft.multiSelected,
+              textValue: localDraft.textValue,
+              confirmed: localDraft.confirmed,
+              customEnabled: localDraft.customEnabled,
+              customText: localDraft.customText,
+              note: localDraft.note
+            });
+          }
+        }
+      }
+    }
     state = nextPayload;
     render();
     if (tabChanged) {
@@ -1615,13 +1867,22 @@ footer {
   };
 
   if (RUNTIME.transport === "web" && typeof EventSource === "function") {
-    const es = new EventSource("/api/events?token=" + encodeURIComponent(RUNTIME.webToken));
+    const es = new EventSource(
+      "/api/events?token=" + encodeURIComponent(RUNTIME.webToken) + "&clientId=" + encodeURIComponent(CLIENT_ID)
+    );
     es.addEventListener("state", function (ev) {
       try {
         window.__piInterviewApplyState(JSON.parse(ev.data));
       } catch (_) {}
     });
     es.addEventListener("settled", function (ev) {
+      isSettled = true;
+      clearPendingInputTimers();
+      const errBanner = document.getElementById("sync-error-banner");
+      if (errBanner) {
+        errBanner.textContent = "";
+        errBanner.hidden = true;
+      }
       const b = document.getElementById("settled-banner");
       if (b) {
         b.textContent = "Interview completed (" + ev.data + "). You may close this tab.";

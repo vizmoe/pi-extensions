@@ -281,6 +281,7 @@ function applySinglePatch(
 	next: QuestionDraft,
 	patch: Partial<QuestionDraft>,
 ): void {
+	let selectedFixed = false;
 	if (patch.singleSelected === null) {
 		next.singleSelected = null;
 	} else if (
@@ -288,6 +289,17 @@ function applySinglePatch(
 		question.options.some((o) => o.value === patch.singleSelected)
 	) {
 		next.singleSelected = patch.singleSelected;
+		selectedFixed = true;
+	}
+	if (selectedFixed && patch.customEnabled !== true) {
+		next.customEnabled = false;
+		next.customText = "";
+		return;
+	}
+	if (patch.customEnabled === false) {
+		next.customEnabled = false;
+		next.customText = "";
+		return;
 	}
 	applyCustomTextPatch(question.allowCustom, next, patch, true);
 }
@@ -300,7 +312,7 @@ function applyMultiPatch(
 	if (Array.isArray(patch.multiSelected)) {
 		const valid = new Set(question.options.map((o) => o.value));
 		const deduped = [...new Set(patch.multiSelected.filter((v) => typeof v === "string" && valid.has(v)))];
-		next.multiSelected = question.maxSelections !== undefined ? deduped.slice(0, question.maxSelections) : deduped;
+		next.multiSelected = deduped;
 	}
 	applyCustomTextPatch(question.allowCustom, next, patch, false);
 }
@@ -464,6 +476,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				...prev,
 				singleSelected: msg.value,
 				customEnabled: msg.value === null ? prev.customEnabled : false,
+				customText: msg.value === null ? prev.customText : "",
 			};
 			const nextTab =
 				msg.advance && model.activeTab === qIdx ? Math.min(submitTabIndex(model.request), qIdx + 1) : model.activeTab;

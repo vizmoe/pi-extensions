@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -42,7 +43,7 @@ import {
 	reduceInterview,
 } from "../extensions/interview/state.ts";
 import { InterviewTuiComponent } from "../extensions/interview/tui-surface.ts";
-import { LoopbackWebSurface } from "../extensions/interview/web-surface.ts";
+import { isLoopbackHostHeader, LoopbackWebSurface, MAX_POST_BODY_BYTES } from "../extensions/interview/web-surface.ts";
 
 // Minimal valid 1x1 transparent PNG
 const TINY_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
@@ -501,5 +502,345 @@ describe("Pure-Node loopback HTTP/SSE Web surface and remote SSH tunnel support"
 		assert.ok(notes.some((n) => n.includes("floating -> off")));
 		assert.ok(notes.some((n) => n.includes("noDock -> off")));
 		assert.ok(notes.some((n) => n.includes("web mode -> auto")));
+	});
+
+	it("rejects out-of-range Host ports, whitespace-padded Hosts, malformed request URLs, and oversized POSTs cleanly", async () => {
+		// Direct unit checks for strict isLoopbackHostHeader
+		assert.equal(isLoopbackHostHeader("127.0.0.1"), true);
+		assert.equal(isLoopbackHostHeader("127.0.0.1:1"), true);
+		assert.equal(isLoopbackHostHeader("localhost:65535"), true);
+		assert.equal(isLoopbackHostHeader("127.0.0.1:0"), false);
+		assert.equal(isLoopbackHostHeader("127.0.0.1:65536"), false);
+		assert.equal(isLoopbackHostHeader("127.0.0.1:99999"), false);
+		assert.equal(isLoopbackHostHeader(" 127.0.0.1:8377"), false);
+		assert.equal(isLoopbackHostHeader("127.0.0.1:8377 "), false);
+		assert.equal(isLoopbackHostHeader("127.0.0.1 :8377"), false);
+		assert.equal(isLoopbackHostHeader(undefined), false);
+
+		const req = normalizeInterviewRequest({
+			title: "Hardening Check",
+			questions: [{ id: "q1", type: "text", question: "Input?" }],
+		});
+		const model = createInitialModel(req, { webAvailable: true });
+		const serverErrors: string[] = [];
+		const web = new LoopbackWebSurface({
+			preferredPort: 0,
+			callbacks: {
+				onGuestMessage() {},
+				onError(err) {
+					serverErrors.push(err);
+				},
+			},
+		});
+
+		const rawTcpExchange = (port: number, payload: string): Promise<string> =>
+			new Promise((resolve, reject) => {
+				const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+					sock.write(payload);
+				});
+				const chunks: Buffer[] = [];
+				sock.on("data", (c: Buffer) => chunks.push(c));
+				sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+				sock.on("error", reject);
+			});
+
+		try {
+			const info = await web.start(model);
+
+			// 1. Out-of-range Host port -> 403
+			const badPort = await rawHttpRequest({
+				port: info.port,
+				path: `/?token=${info.token}`,
+				headers: { Host: "127.0.0.1:99999" },
+			});
+			assert.equal(badPort.status, 403);
+
+			// 2. Whitespace-padded Host -> 403
+			const paddedHost = await rawTcpExchange(
+				info.port,
+				`GET /?token=${info.token} HTTP/1.1\r\nHost: 127.0.0.1 :${info.port}\r\nConnection: close\r\n\r\n`,
+			);
+			assert.match(paddedHost, /^HTTP\/1\.1 403 /);
+
+			// 3. Malformed request targets -> 400 Bad Request before token check
+			const badUrl1 = await rawTcpExchange(
+				info.port,
+				`GET //evil:99999/ HTTP/1.1\r\nHost: 127.0.0.1:${info.port}\r\nConnection: close\r\n\r\n`,
+			);
+			assert.match(badUrl1, /^HTTP\/1\.1 400 /);
+			assert.match(badUrl1, /Invalid request URL/);
+
+			const badUrl2 = await rawTcpExchange(
+				info.port,
+				`GET http://[invalid HTTP/1.1\r\nHost: 127.0.0.1:${info.port}\r\nConnection: close\r\n\r\n`,
+			);
+			assert.match(badUrl2, /^HTTP\/1\.1 400 /);
+			assert.match(badUrl2, /Invalid request URL/);
+
+			// 4. Oversized POST (> MAX_POST_BODY_BYTES) -> clean 413 JSON response via real fetch() without socket reset before headers
+			const hugeBody = `{"v":1,"type":"sync","drafts":{"q1":{"textValue":"${"a".repeat(MAX_POST_BODY_BYTES + 64 * 1024)}"}}}`;
+			const fetchRes413 = await fetch(`http://127.0.0.1:${info.port}/api/message?token=${info.token}`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Interview-Token": info.token,
+				},
+				body: hugeBody,
+			});
+			assert.equal(fetchRes413.status, 413);
+			assert.deepEqual(await fetchRes413.json(), { ok: false, error: "Payload too large" });
+
+			// 5. Server remains healthy and serves valid requests with zero unhandled errors
+			const healthy = await rawHttpRequest({
+				port: info.port,
+				path: `/?token=${info.token}`,
+				headers: { Host: `127.0.0.1:${info.port}` },
+			});
+			assert.equal(healthy.status, 200);
+			assert.deepEqual(serverErrors, []);
+		} finally {
+			web.dispose();
+		}
+
+		// 6. Unexpected async error inside handleRequest returns 500 JSON and reports via onError without crashing
+		const boomErrors: string[] = [];
+		const boomWeb = new LoopbackWebSurface({
+			preferredPort: 0,
+			callbacks: {
+				onGuestMessage() {
+					throw new Error("boom in callback");
+				},
+				onError(err) {
+					boomErrors.push(err);
+				},
+			},
+		});
+		try {
+			const boomInfo = await boomWeb.start(model);
+			const res500 = await rawHttpRequest({
+				port: boomInfo.port,
+				path: `/api/message?token=${boomInfo.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${boomInfo.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": boomInfo.token,
+				},
+				body: JSON.stringify({ v: 1, type: "sync", drafts: { q1: { textValue: "trigger" } } }),
+			});
+			assert.equal(res500.status, 500);
+			assert.deepEqual(JSON.parse(res500.body), { ok: false, error: "Internal server error" });
+			assert.ok(boomErrors.some((e) => e.includes("boom in callback")));
+		} finally {
+			boomWeb.dispose();
+		}
+	});
+
+	it("synchronizes multiple Web SSE tabs without self-echo or sibling clobber and supports >12 MiB multi-question attachments", async () => {
+		const req = normalizeInterviewRequest({
+			title: "Multi-Tab & Large Attachments",
+			questions: [
+				{ id: "q1", type: "text", label: "Q1", question: "First?" },
+				{ id: "q2", type: "text", label: "Q2", question: "Second?" },
+			],
+		});
+
+		let webInfo: { port: number; url: string; token: string } | undefined;
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 100, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+		const fakeCtx = {
+			mode: "tui" as const,
+			hasUI: true,
+			ui: {
+				theme: DARK_THEME,
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+				): Promise<T> {
+					return new Promise<T>((resolve) => {
+						const mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+							mounted.dispose?.();
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as Pick<ExtensionContext, "mode" | "hasUI" | "ui">;
+
+		const interviewPromise = runInterview(req, fakeCtx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "off", web: "always", webPort: 0, emitBell: false },
+			onWebStarted: (info) => {
+				webInfo = info;
+			},
+		});
+
+		for (let i = 0; i < 40 && !webInfo; i++) {
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		assert.ok(webInfo);
+
+		const openSseClient = (clientId: string) =>
+			new Promise<{ events: Array<{ event: string; data: string }>; close: () => void }>((resolve, reject) => {
+				const events: Array<{ event: string; data: string }> = [];
+				let buf = "";
+				let settledInit = false;
+				const clientReq = http.get(
+					{
+						hostname: "127.0.0.1",
+						port: webInfo!.port,
+						path: `/api/events?token=${webInfo!.token}&clientId=${clientId}`,
+						headers: { Host: `127.0.0.1:${webInfo!.port}` },
+					},
+					(res) => {
+						res.on("data", (chunk: Buffer) => {
+							buf += chunk.toString("utf8");
+							while (buf.includes("\n\n")) {
+								const idx = buf.indexOf("\n\n");
+								const rawFrame = buf.slice(0, idx);
+								buf = buf.slice(idx + 2);
+								let event = "message";
+								let data = "";
+								for (const line of rawFrame.split("\n")) {
+									if (line.startsWith("event: ")) event = line.slice(7);
+									else if (line.startsWith("data: ")) data = line.slice(6);
+								}
+								events.push({ event, data });
+							}
+							if (!settledInit && events.length >= 1) {
+								settledInit = true;
+								resolve({ events, close: () => clientReq.destroy() });
+							}
+						});
+					},
+				);
+				clientReq.on("error", (err) => {
+					if (!settledInit) reject(err);
+				});
+			});
+
+		const tab1 = await openSseClient("tab-1");
+		const tab2 = await openSseClient("tab-2");
+		try {
+			const tab1InitCount = tab1.events.length;
+			const tab2InitCount = tab2.events.length;
+
+			// 1. tab-1 edits q1 -> tab-2 gets state broadcast, tab-1 gets NO self-echo
+			const r1 = await rawHttpRequest({
+				port: webInfo.port,
+				path: `/api/message?token=${webInfo.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${webInfo.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": webInfo.token,
+					"X-Interview-Client-Id": "tab-1",
+				},
+				body: JSON.stringify({ v: 1, type: "sync", drafts: { q1: { textValue: "from-tab-1" } } }),
+			});
+			assert.equal(r1.status, 200);
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(tab1.events.length, tab1InitCount, "Originating tab-1 must not receive self-echo");
+			assert.equal(tab2.events.length, tab2InitCount + 1, "Peer tab-2 must receive q1 update");
+			const tab2State1 = JSON.parse(tab2.events.at(-1)!.data) as { drafts: Record<string, { textValue: string }> };
+			assert.equal(tab2State1.drafts.q1?.textValue, "from-tab-1");
+
+			// 2. tab-2 edits q2 -> tab-1 gets state broadcast preserving BOTH q1 and q2, tab-2 gets NO self-echo
+			const r2 = await rawHttpRequest({
+				port: webInfo.port,
+				path: `/api/message?token=${webInfo.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${webInfo.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": webInfo.token,
+					"X-Interview-Client-Id": "tab-2",
+				},
+				body: JSON.stringify({ v: 1, type: "sync", drafts: { q2: { textValue: "from-tab-2" } } }),
+			});
+			assert.equal(r2.status, 200);
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(tab2.events.length, tab2InitCount + 1, "Originating tab-2 must not receive self-echo");
+			assert.equal(tab1.events.length, tab1InitCount + 1, "Peer tab-1 must receive q2 update");
+			const tab1State2 = JSON.parse(tab1.events.at(-1)!.data) as { drafts: Record<string, { textValue: string }> };
+			assert.equal(tab1State2.drafts.q1?.textValue, "from-tab-1");
+			assert.equal(tab1State2.drafts.q2?.textValue, "from-tab-2");
+
+			// 3. Per-question attachment sync totaling >12 MiB across q1 + q2, followed by attachment-elided submit
+			// Each attachment is ~1.5 MiB raw (~2 MiB base64); 4 per question = ~8 MiB per POST, >16 MiB combined!
+			const chunkB64 = Buffer.alloc(1500 * 1024, 0x42).toString("base64");
+			const makeAtts = (prefix: string) =>
+				[1, 2, 3, 4].map((n) => ({
+					id: `${prefix}-${n}`,
+					name: `${prefix}-${n}.png`,
+					mimeType: "image/png",
+					dataBase64: chunkB64,
+					bytes: 1500 * 1024,
+				}));
+
+			const attRes1 = await rawHttpRequest({
+				port: webInfo.port,
+				path: `/api/message?token=${webInfo.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${webInfo.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": webInfo.token,
+					"X-Interview-Client-Id": "tab-1",
+				},
+				body: JSON.stringify({ v: 1, type: "sync", drafts: { q1: { attachments: makeAtts("q1") } } }),
+			});
+			assert.equal(attRes1.status, 200);
+
+			const attRes2 = await rawHttpRequest({
+				port: webInfo.port,
+				path: `/api/message?token=${webInfo.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${webInfo.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": webInfo.token,
+					"X-Interview-Client-Id": "tab-2",
+				},
+				body: JSON.stringify({ v: 1, type: "sync", drafts: { q2: { attachments: makeAtts("q2") } } }),
+			});
+			assert.equal(attRes2.status, 200);
+
+			// Submit omits already-synced attachments -> tiny payload succeeds and preserves all 8 images!
+			const submitRes = await rawHttpRequest({
+				port: webInfo.port,
+				path: `/api/message?token=${webInfo.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${webInfo.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": webInfo.token,
+					"X-Interview-Client-Id": "tab-1",
+				},
+				body: JSON.stringify({
+					v: 1,
+					type: "submit",
+					drafts: {
+						q1: { textValue: "from-tab-1" },
+						q2: { textValue: "from-tab-2" },
+					},
+				}),
+			});
+			assert.equal(submitRes.status, 200);
+
+			const outcome = await interviewPromise;
+			assert.equal(outcome.action, "accept");
+			assert.equal(outcome.surface, "web");
+			if (outcome.action === "accept") {
+				assert.equal(outcome.answers.q1?.type === "text" && outcome.answers.q1.value, "from-tab-1");
+				assert.equal(outcome.answers.q2?.type === "text" && outcome.answers.q2.value, "from-tab-2");
+				assert.equal(outcome.answers.q1?.type === "text" ? outcome.answers.q1.attachments?.length : 0, 4);
+				assert.equal(outcome.answers.q2?.type === "text" ? outcome.answers.q2.attachments?.length : 0, 4);
+			}
+		} finally {
+			tab1.close();
+			tab2.close();
+		}
 	});
 });

@@ -10,7 +10,7 @@ import {
 import type { InterviewModel } from "./state.ts";
 
 export interface WebSurfaceCallbacks {
-	onGuestMessage: (msg: GlimpseGuestMessage) => void;
+	onGuestMessage: (msg: GlimpseGuestMessage, clientId?: string) => void;
 	onError: (errorMessage: string) => void;
 }
 
@@ -21,11 +21,18 @@ export interface WebSurfaceStartInfo {
 	sshHint?: string;
 }
 
-const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
-const MAX_POST_BODY_BYTES = 12 * 1024 * 1024; // Accommodates up to 4x 2MiB base64 image attachments
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?$/i;
+export const MAX_POST_BODY_BYTES = 16 * 1024 * 1024; // Headroom for single question's 4x 2MiB base64 image attachments
 
-function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
-	return typeof hostHeader === "string" && LOOPBACK_HOST_RE.test(hostHeader.trim());
+export function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+	if (typeof hostHeader !== "string") return false;
+	const match = LOOPBACK_HOST_RE.exec(hostHeader);
+	if (!match) return false;
+	if (match[1] !== undefined) {
+		const port = Number(match[1]);
+		if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+	}
+	return true;
 }
 
 function buildSshTunnelHint(port: number, env: NodeJS.ProcessEnv = process.env): string {
@@ -62,28 +69,66 @@ function listenOnPort(server: Server, port: number): Promise<number> {
 	});
 }
 
+class BodyTooLargeError extends Error {
+	constructor() {
+		super("Payload too large");
+		this.name = "BodyTooLargeError";
+	}
+}
+
 function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
 		let total = 0;
-		req.on("data", (chunk: Buffer) => {
+		let tooLarge = false;
+		let settled = false;
+
+		const cleanup = () => {
+			req.off("data", onData);
+			req.off("end", onEnd);
+			req.off("error", onError);
+		};
+
+		const onData = (chunk: Buffer) => {
+			if (tooLarge) return;
 			total += chunk.length;
 			if (total > maxBytes) {
-				reject(new Error("Payload too large"));
-				req.destroy();
+				tooLarge = true;
+				chunks.length = 0;
+				req.pause();
+				if (!settled) {
+					settled = true;
+					cleanup();
+					req.on("error", () => {});
+					reject(new BodyTooLargeError());
+				}
 				return;
 			}
 			chunks.push(chunk);
-		});
-		req.on("end", () => {
+		};
+
+		const onEnd = () => {
+			if (settled) return;
+			settled = true;
+			cleanup();
 			try {
 				const raw = Buffer.concat(chunks).toString("utf8");
 				resolve(raw ? JSON.parse(raw) : undefined);
 			} catch (err) {
 				reject(err);
 			}
-		});
-		req.on("error", reject);
+		};
+
+		const onError = (err: Error) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(err);
+		};
+
+		req.on("data", onData);
+		req.on("end", onEnd);
+		req.on("error", onError);
 	});
 }
 
@@ -102,7 +147,7 @@ export class LoopbackWebSurface {
 	private currentModel: InterviewModel | undefined;
 	private lastPushedRevision = -1;
 	private readonly token: string;
-	private readonly sseClients = new Set<ServerResponse>();
+	private readonly sseClients = new Map<ServerResponse, string | undefined>();
 	private readonly callbacks: WebSurfaceCallbacks;
 	private readonly appearance: "dark" | "light";
 	private readonly preferredPort: number;
@@ -134,7 +179,22 @@ export class LoopbackWebSurface {
 		this.lastPushedRevision = initialModel.revision;
 
 		const server = createServer((req, res) => {
-			void this.handleRequest(req, res);
+			void this.handleRequest(req, res).catch((err) => {
+				const msg = err instanceof Error ? err.message : String(err);
+				if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+					try {
+						res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+						res.end(JSON.stringify({ ok: false, error: "Internal server error" }));
+					} catch {
+						res.destroy();
+					}
+				} else if (!res.destroyed) {
+					res.destroy();
+				}
+				if (!this.disposed) {
+					this.callbacks.onError(`HTTP request error: ${msg}`);
+				}
+			});
 		});
 		this.server = server;
 
@@ -178,7 +238,7 @@ export class LoopbackWebSurface {
 		return this.startInfo;
 	}
 
-	pushModel(model: InterviewModel, force = false): void {
+	pushModel(model: InterviewModel, force = false, excludeClientId?: string): void {
 		if (this.disposed) return;
 		this.currentModel = model;
 		if (!force && model.revision === this.lastPushedRevision) return;
@@ -186,7 +246,8 @@ export class LoopbackWebSurface {
 
 		const payload = JSON.stringify(buildGlimpseHostPayload(model));
 		const frame = `event: state\ndata: ${payload}\n\n`;
-		for (const client of this.sseClients) {
+		for (const [client, clientId] of this.sseClients) {
+			if (excludeClientId && clientId === excludeClientId) continue;
 			try {
 				client.write(frame);
 			} catch {
@@ -195,14 +256,9 @@ export class LoopbackWebSurface {
 		}
 	}
 
-	markExternalRevision(revision: number, model: InterviewModel): void {
-		this.currentModel = model;
-		this.lastPushedRevision = revision;
-	}
-
 	notifySettled(action: string): void {
 		const frame = `event: settled\ndata: ${action}\n\n`;
-		for (const client of this.sseClients) {
+		for (const client of this.sseClients.keys()) {
 			try {
 				client.write(frame);
 				client.end();
@@ -226,7 +282,20 @@ export class LoopbackWebSurface {
 			return;
 		}
 
-		const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
+		let parsedUrl: URL;
+		try {
+			parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
+		} catch {
+			res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+			res.end("Bad Request: Invalid request URL.");
+			return;
+		}
+		if (parsedUrl.hostname !== "127.0.0.1" && parsedUrl.hostname !== "localhost") {
+			res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+			res.end("Bad Request: Invalid request URL.");
+			return;
+		}
+
 		const providedToken =
 			(typeof req.headers["x-interview-token"] === "string" ? req.headers["x-interview-token"] : undefined) ??
 			parsedUrl.searchParams.get("token") ??
@@ -255,13 +324,15 @@ export class LoopbackWebSurface {
 		}
 
 		if (req.method === "GET" && parsedUrl.pathname === "/api/events") {
+			const rawClientId = parsedUrl.searchParams.get("clientId")?.trim();
+			const clientId = rawClientId ? rawClientId.slice(0, 64) : undefined;
 			res.writeHead(200, {
 				"Content-Type": "text/event-stream; charset=utf-8",
 				"Cache-Control": "no-cache, no-transform",
 				Connection: "keep-alive",
 			});
 			res.write(`event: state\ndata: ${JSON.stringify(buildGlimpseHostPayload(this.currentModel))}\n\n`);
-			this.sseClients.add(res);
+			this.sseClients.set(res, clientId);
 			req.on("close", () => {
 				this.sseClients.delete(res);
 			});
@@ -269,31 +340,58 @@ export class LoopbackWebSurface {
 		}
 
 		if (req.method === "POST" && parsedUrl.pathname === "/api/message") {
+			let raw: unknown;
 			try {
-				const raw = await readJsonBody(req, MAX_POST_BODY_BYTES);
-				const parsed = parseGlimpseGuestMessage(raw, this.currentModel.request);
-				if (!parsed) {
-					res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-					res.end(JSON.stringify({ ok: false, error: "Invalid message payload" }));
-					return;
-				}
-				const isTerminal = parsed.type === "submit" || parsed.type === "cancel" || parsed.type === "decline";
-				res.writeHead(200, {
+				raw = await readJsonBody(req, MAX_POST_BODY_BYTES);
+			} catch (err) {
+				const isTooLarge = err instanceof BodyTooLargeError;
+				const msg = err instanceof Error ? err.message : "Bad request";
+				const sock = res.socket ?? req.socket;
+				res.writeHead(isTooLarge ? 413 : 400, {
 					"Content-Type": "application/json; charset=utf-8",
-					...(isTerminal ? { Connection: "close" } : {}),
+					...(isTooLarge ? { Connection: "close" } : {}),
 				});
-				res.end(JSON.stringify({ ok: true }), () => {
-					if (parsed.type !== "ready" && !this.disposed) {
-						this.callbacks.onGuestMessage(parsed);
+				res.end(JSON.stringify({ ok: false, error: msg }), () => {
+					if (isTooLarge && sock && !sock.destroyed) {
+						sock.destroy();
 					}
 				});
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : "Bad request";
-				res.writeHead(msg === "Payload too large" ? 413 : 400, {
-					"Content-Type": "application/json; charset=utf-8",
-				});
-				res.end(JSON.stringify({ ok: false, error: msg }));
+				return;
 			}
+
+			const parsed = parseGlimpseGuestMessage(raw, this.currentModel.request);
+			if (!parsed) {
+				res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+				res.end(JSON.stringify({ ok: false, error: "Invalid message payload" }));
+				return;
+			}
+
+			const rawOrigin =
+				typeof req.headers["x-interview-client-id"] === "string"
+					? req.headers["x-interview-client-id"].trim()
+					: undefined;
+			const originClientId = rawOrigin ? rawOrigin.slice(0, 64) : undefined;
+			const isTerminal = parsed.type === "submit" || parsed.type === "cancel" || parsed.type === "decline";
+
+			if (!isTerminal && parsed.type !== "ready" && !this.disposed) {
+				this.callbacks.onGuestMessage(parsed, originClientId);
+			}
+
+			res.writeHead(200, {
+				"Content-Type": "application/json; charset=utf-8",
+				...(isTerminal ? { Connection: "close" } : {}),
+			});
+			res.end(JSON.stringify({ ok: true }), () => {
+				if (isTerminal && !this.disposed) {
+					try {
+						this.callbacks.onGuestMessage(parsed, originClientId);
+					} catch (err) {
+						if (!this.disposed) {
+							this.callbacks.onError(`HTTP callback error: ${err instanceof Error ? err.message : String(err)}`);
+						}
+					}
+				}
+			});
 			return;
 		}
 
@@ -304,7 +402,7 @@ export class LoopbackWebSurface {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
-		for (const client of this.sseClients) {
+		for (const client of this.sseClients.keys()) {
 			try {
 				client.end();
 			} catch {
