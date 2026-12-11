@@ -103,6 +103,7 @@ interface BreakerRecord {
 	openCount: number;
 	reopensAtMs: number;
 	halfOpenInFlight: boolean;
+	halfOpenToken: number;
 	lastFailureKind?: QuotaFailureKind;
 }
 
@@ -122,17 +123,43 @@ export class QuotaCircuitBreaker {
 		this.failureThreshold = Math.max(1, failureThreshold);
 	}
 
-	canAttempt(partitionKey: string, nowMs = Date.now(), forceProbe = false): boolean {
+	/** Non-mutating check indicating whether a probe is currently permitted for `partitionKey`. */
+	isAttemptAllowed(partitionKey: string, nowMs = Date.now(), forceProbe = false): boolean {
 		const rec = this.records.get(partitionKey);
 		if (!rec || rec.reopensAtMs <= 0) return true;
-		if (forceProbe) {
-			rec.halfOpenInFlight = true;
-			return true;
-		}
+		if (forceProbe) return true;
 		if (nowMs < rec.reopensAtMs) return false;
-		if (rec.halfOpenInFlight) return false;
+		return !rec.halfOpenInFlight;
+	}
+
+	/**
+	 * Claim an active probe slot for `partitionKey`.
+	 * Returns an idempotent `cancel()` callback that releases `halfOpenInFlight` if the probe exits
+	 * without calling `recordSuccess` or `recordFailure`, guarded by a monotonic token so an aborted
+	 * probe's `finally` cannot clear a newer force-probe's in-flight flag.
+	 */
+	acquireAttempt(partitionKey: string, nowMs = Date.now(), forceProbe = false): (() => void) | undefined {
+		const rec = this.records.get(partitionKey);
+		if (!rec || rec.reopensAtMs <= 0) return () => {};
+		if (!forceProbe && (nowMs < rec.reopensAtMs || rec.halfOpenInFlight)) {
+			return undefined;
+		}
 		rec.halfOpenInFlight = true;
-		return true;
+		rec.halfOpenToken += 1;
+		const myToken = rec.halfOpenToken;
+		let cancelled = false;
+		return () => {
+			if (cancelled) return;
+			cancelled = true;
+			const current = this.records.get(partitionKey);
+			if (current && current.reopensAtMs > 0 && current.halfOpenToken === myToken) {
+				current.halfOpenInFlight = false;
+			}
+		};
+	}
+
+	canAttempt(partitionKey: string, nowMs = Date.now(), forceProbe = false): boolean {
+		return this.acquireAttempt(partitionKey, nowMs, forceProbe) !== undefined;
 	}
 
 	recordSuccess(partitionKey: string): void {
@@ -145,10 +172,12 @@ export class QuotaCircuitBreaker {
 			openCount: 0,
 			reopensAtMs: 0,
 			halfOpenInFlight: false,
+			halfOpenToken: 0,
 		};
 
 		const wasHalfOpen = existing.halfOpenInFlight && existing.reopensAtMs > 0;
 		existing.halfOpenInFlight = false;
+		existing.halfOpenToken += 1;
 		existing.consecutiveFailures += 1;
 		existing.lastFailureKind = kind;
 

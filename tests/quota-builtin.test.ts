@@ -332,6 +332,68 @@ describe("Pi 1.9.0 built-in provider ACL active parsers", () => {
 			globalThis.fetch = origFetch;
 		}
 	});
+
+	it("parallelizes mistral subscription and optional budget fetches via Promise.all", async () => {
+		const origFetch = globalThis.fetch;
+		const mistralModel = {
+			provider: "mistral",
+			id: "mistral-large-latest",
+			baseUrl: "https://api.mistral.ai/v1",
+		} as unknown as Model<Api>;
+		const mistralReg = {
+			isUsingOAuth: () => false,
+			getApiKeyAndHeaders: async () => ({
+				ok: true as const,
+				apiKey: "mistral-test-key",
+				headers: {},
+				baseUrl: mistralModel.baseUrl,
+			}),
+		} as unknown as ModelRegistry;
+
+		try {
+			// Verify both requests are dispatched concurrently BEFORE either resolves
+			const seenUrls: string[] = [];
+			const pendingResolvers: Array<(res: Response) => void> = [];
+			globalThis.fetch = (async (input: string | URL | Request) => {
+				const url = String(input);
+				seenUrls.push(url);
+				return await new Promise<Response>((resolve) => {
+					pendingResolvers.push(resolve);
+					if (pendingResolvers.length === 2) {
+						pendingResolvers[0]!(
+							new Response(JSON.stringify({ current_period_end: "2027-01-01T00:00:00Z" }), { status: 200 }),
+						);
+						pendingResolvers[1]!(
+							new Response(JSON.stringify({ monthly_limit: 50, current_usage: 10 }), { status: 200 }),
+						);
+					}
+				});
+			}) as typeof fetch;
+
+			const outcome = await fetchBuiltinProviderQuotaDetailed(mistralReg, mistralModel, AbortSignal.timeout(2_000), {
+				nowMs: NOW,
+			});
+			assert.equal(seenUrls.length, 2, "Both mistral endpoints must be started concurrently");
+			assert.equal(outcome.status, "ok");
+			if (outcome.status === "ok") {
+				assert.equal(outcome.snapshot.windows[0]?.remainingPercent, 80);
+				assert.equal(outcome.snapshot.balance, "$40.00");
+			}
+
+			// Optional budget failure (404) is absorbed cleanly without unhandled rejection
+			globalThis.fetch = (async (input: string | URL | Request) => {
+				const url = String(input);
+				if (url.endsWith("/budget")) return new Response("not found", { status: 404 });
+				return new Response(JSON.stringify({ current_period_end: "2027-01-01T00:00:00Z" }), { status: 200 });
+			}) as typeof fetch;
+			const noBudget = await fetchBuiltinProviderQuotaDetailed(mistralReg, mistralModel, AbortSignal.timeout(2_000), {
+				nowMs: NOW,
+			});
+			assert.equal(noBudget.status, "schema_drift");
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
 });
 
 describe("Passive in-band telemetry parser & Active/Passive reconciliation", () => {

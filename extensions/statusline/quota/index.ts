@@ -22,7 +22,7 @@ import {
 } from "./magpie.ts";
 import { parsePassiveResponseQuota, reconcileQuotaSnapshots } from "./passive.ts";
 import { buildPartitionKey, computeNegativeCacheTtlMs, QuotaCircuitBreaker } from "./resilience.ts";
-import { SharedQuotaCache } from "./shared-cache.ts";
+import { DEFAULT_FETCH_LEASE_TTL_MS, SharedQuotaCache } from "./shared-cache.ts";
 
 const POST_TURN_COOLDOWN_MS = 12_000;
 const FOCUS_REVALIDATE_STALE_MS = 15_000;
@@ -629,25 +629,35 @@ export class QuotaManager {
 			if (neg) {
 				return this.snapshot;
 			}
-			if (!this.circuitBreaker.canAttempt(partitionKey, nowMs, false)) {
+			if (!this.circuitBreaker.isAttemptAllowed(partitionKey, nowMs, false)) {
 				return this.snapshot;
 			}
 		} else {
 			this.sharedCache.clearNegative(partitionKey);
-			this.circuitBreaker.canAttempt(partitionKey, nowMs, true);
 		}
 
-		const releaseLease = bypassLease ? () => {} : this.sharedCache.tryAcquireLease(partitionKey, 10_000, nowMs);
+		const releaseLease = bypassLease
+			? () => {}
+			: this.sharedCache.tryAcquireLease(partitionKey, DEFAULT_FETCH_LEASE_TTL_MS, nowMs);
 		if (!releaseLease) {
 			return this.snapshot;
 		}
 
-		this.abortInFlight();
-		const controller = new AbortController();
-		this.inFlightController = controller;
-		this.lastFetchAtMs = nowMs;
+		const cancelAttempt = this.circuitBreaker.acquireAttempt(partitionKey, nowMs, bypassLease);
+		if (!cancelAttempt) {
+			releaseLease();
+			return this.snapshot;
+		}
+
+		let breakerSettled = false;
+		let controller: AbortController | undefined;
 
 		try {
+			this.abortInFlight();
+			controller = new AbortController();
+			this.inFlightController = controller;
+			this.lastFetchAtMs = nowMs;
+
 			const outcome = await fetchBuiltinProviderQuotaDetailed(modelRegistry, model, controller.signal, {
 				nowMs: Date.now(),
 				allowPrivateEndpoints: cfg.allowPrivateEndpoints,
@@ -661,6 +671,7 @@ export class QuotaManager {
 			const doneMs = Date.now();
 			if (outcome.status === "ok") {
 				this.circuitBreaker.recordSuccess(partitionKey);
+				breakerSettled = true;
 				this.sharedCache.clearNegative(partitionKey);
 				const reconciled = reconcileQuotaSnapshots(this.snapshot, outcome.snapshot);
 				const accepted = this.sharedCache.writeEntry(partitionKey, reconciled, doneMs, true);
@@ -680,6 +691,7 @@ export class QuotaManager {
 			if (outcome.status === "schema_drift") {
 				this.lastSchemaDriftAt.set(partitionKey, doneMs);
 				this.circuitBreaker.recordFailure(partitionKey, "schema_drift", doneMs);
+				breakerSettled = true;
 				this.sharedCache.writeNegative(partitionKey, {
 					kind: "schema_drift",
 					recordedAtMs: doneMs,
@@ -699,6 +711,7 @@ export class QuotaManager {
 
 			if (outcome.status === "error") {
 				this.circuitBreaker.recordFailure(partitionKey, outcome.kind, doneMs);
+				breakerSettled = true;
 				this.sharedCache.writeNegative(partitionKey, {
 					kind: outcome.kind,
 					recordedAtMs: doneMs,
@@ -719,6 +732,7 @@ export class QuotaManager {
 			return this.snapshot;
 		} catch {
 			if (
+				controller &&
 				!controller.signal.aborted &&
 				!this.disposed &&
 				this.snapshot &&
@@ -729,8 +743,11 @@ export class QuotaManager {
 			}
 			return this.snapshot;
 		} finally {
+			if (!breakerSettled) {
+				cancelAttempt();
+			}
 			releaseLease();
-			if (this.inFlightController === controller) {
+			if (controller && this.inFlightController === controller) {
 				this.inFlightController = undefined;
 			}
 		}
