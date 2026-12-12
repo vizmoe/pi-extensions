@@ -20,6 +20,7 @@ import type { ParentCacheWarmthStatus } from "./session-runtime.ts";
 import {
 	type BtwConfig,
 	type BtwDriftStatus,
+	type BtwExchangeEntry,
 	type BtwLayoutMode,
 	type BtwSearchResult,
 	type BtwThreadRecord,
@@ -264,6 +265,15 @@ export class BtwWorkspacePane implements Component, Focusable {
 	private drawerResults: BtwSearchResult[] = [];
 	private renameTargetId: string | undefined;
 	private renameDraft = "";
+	private committedLineCache:
+		| {
+				threadId: string;
+				innerWidth: number;
+				availableProviderCount: number;
+				entries: Array<{ id: string; ref: BtwExchangeEntry; lines: string[] }>;
+				flatLines: string[];
+		  }
+		| undefined;
 
 	constructor(options: {
 		tui: TUI;
@@ -322,6 +332,33 @@ export class BtwWorkspacePane implements Component, Focusable {
 		}
 		if (this.panelMode === "threads") {
 			this.refreshDrawerResults();
+		}
+		this.tui.requestRender();
+	}
+
+	updateStreamingPreview(partial: {
+		streaming?: boolean;
+		streamingText?: string;
+		streamingTools?: readonly BtwToolActivity[];
+	}): void {
+		const nextStreaming = partial.streaming ?? this.state.streaming;
+		const nextText = partial.streamingText ?? this.state.streamingText;
+		const nextTools = partial.streamingTools ?? this.state.streamingTools;
+		if (
+			nextStreaming === this.state.streaming &&
+			nextText === this.state.streamingText &&
+			nextTools === this.state.streamingTools
+		) {
+			return;
+		}
+		this.state = {
+			...this.state,
+			streaming: nextStreaming,
+			streamingText: nextText,
+			streamingTools: nextTools,
+		};
+		if (this.followEnd) {
+			this.scrollOffset = Number.MAX_SAFE_INTEGER;
 		}
 		this.tui.requestRender();
 	}
@@ -389,7 +426,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 	}
 
 	invalidate(): void {
-		// Stateless per-frame rendering
+		this.committedLineCache = undefined;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -719,90 +756,151 @@ export class BtwWorkspacePane implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
-	private buildTranscriptLines(innerWidth: number): string[] {
+	private renderCommittedExchangeLines(ex: BtwExchangeEntry, contentWidth: number): string[] {
 		const t = this.theme;
-		const contentWidth = Math.max(8, innerWidth - 2);
 		const lines: string[] = [];
-
-		if (this.state.thread.exchanges.length === 0 && !this.state.streaming) {
-			lines.push(t.fg("dim", "Read-only BTW sidechain anchored to parent session."));
-			lines.push(t.fg("dim", "Same-model follow-ups reuse the parent prompt cache prefix."));
-			lines.push(t.fg("dim", "Press Esc to close (draft & thread kept); <-/-> on empty prompt cycles BTW history."));
+		if (ex.role === "user") {
+			const wrapped = wrapMultiline(ex.text, Math.max(6, contentWidth - 2));
+			for (let i = 0; i < wrapped.length; i++) {
+				const prefix = i === 0 ? t.fg("accent", "> ") : "  ";
+				lines.push(`${prefix}${t.fg("text", wrapped[i]!)}`);
+			}
 			lines.push("");
-			lines.push(t.fg("muted", "Slash Commands:"));
-			lines.push(t.fg("dim", "  /btw:inject [last|summary|all]  stage reply into main editor & close"));
-			lines.push(t.fg("dim", "  /btw:copy [last|summary|all]    copy reply to clipboard"));
-			lines.push(t.fg("dim", "  /btw:promote [agent] [goal]     hand off with full tools via pi-subagents"));
-			lines.push(t.fg("dim", "  /btw:debate [m1,m2] <topic>     multi-model critique"));
-			lines.push(t.fg("dim", "  /btw:list · /btw:search · /btw:name · /btw:sync · /btw:layout · /btw:new"));
 			return lines;
 		}
 
-		for (const ex of this.state.thread.exchanges) {
-			if (ex.role === "user") {
-				const wrapped = wrapMultiline(ex.text, Math.max(6, contentWidth - 2));
-				for (let i = 0; i < wrapped.length; i++) {
-					const prefix = i === 0 ? t.fg("accent", "> ") : "  ";
-					lines.push(`${prefix}${t.fg("text", wrapped[i]!)}`);
-				}
-				lines.push("");
-				continue;
-			}
-
-			if (ex.role === "system_note") {
-				for (const wl of wrapMultiline(ex.text, contentWidth)) {
-					lines.push(t.fg("dim", wl));
-				}
-				lines.push("");
-				continue;
-			}
-
-			const sep = renderSep(t);
-			const metaParts: string[] = [];
-			if (ex.role === "debate_round") {
-				metaParts.push(t.fg("warning", `R${ex.debateRound ?? 1} ${ex.debateSpeaker ?? ex.model ?? "model"}`));
-			} else {
-				const displayModel = ex.model
-					? formatModelName(ex.provider ?? "", ex.model, this.state.availableProviderCount, "full")
-					: "assistant";
-				metaParts.push(t.fg("muted", truncateAscii(displayModel, 32)));
-			}
-			if (ex.cacheHitRatio !== undefined) {
-				const pctText = `${Math.round(ex.cacheHitRatio * 100)}%`;
-				const ratioTone = cacheHitRatioTone(ex.cacheHitRatio);
-				metaParts.push(`${styledIcon(t, ICONS.cacheRead, ratioTone)}${paintTone(t, ratioTone, pctText)}`);
-			}
-			if (ex.viaSubagentRunId) {
-				metaParts.push(`${styledIcon(t, ICONS.subagent, "success")}${t.fg("dim", ex.viaSubagentRunId.slice(0, 8))}`);
-			}
-			lines.push(metaParts.join(sep));
-
-			if (ex.toolCalls && ex.toolCalls.length > 0) {
-				const pillTokens = ex.toolCalls.map((tc) => this.renderToolPill(tc, false));
-				lines.push(...wrapStyledTokens(pillTokens, sep, contentWidth));
-			}
-
+		if (ex.role === "system_note") {
 			for (const wl of wrapMultiline(ex.text, contentWidth)) {
-				lines.push(t.fg("text", wl));
+				lines.push(t.fg("dim", wl));
 			}
 			lines.push("");
+			return lines;
 		}
 
-		if (this.state.streaming) {
-			lines.push(`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming... (Esc abort)")}`);
-			if (this.state.streamingTools.length > 0) {
-				const sep = renderSep(t);
-				const pillTokens = this.state.streamingTools.map((tc) => this.renderToolPill(tc, true));
-				lines.push(...wrapStyledTokens(pillTokens, sep, contentWidth));
-			}
-			if (this.state.streamingText) {
-				for (const wl of wrapMultiline(this.state.streamingText, contentWidth)) {
-					lines.push(t.fg("text", wl));
-				}
-			}
+		const sep = renderSep(t);
+		const metaParts: string[] = [];
+		if (ex.role === "debate_round") {
+			metaParts.push(t.fg("warning", `R${ex.debateRound ?? 1} ${ex.debateSpeaker ?? ex.model ?? "model"}`));
+		} else {
+			const displayModel = ex.model
+				? formatModelName(ex.provider ?? "", ex.model, this.state.availableProviderCount, "full")
+				: "assistant";
+			metaParts.push(t.fg("muted", truncateAscii(displayModel, 32)));
+		}
+		if (ex.cacheHitRatio !== undefined) {
+			const pctText = `${Math.round(ex.cacheHitRatio * 100)}%`;
+			const ratioTone = cacheHitRatioTone(ex.cacheHitRatio);
+			metaParts.push(`${styledIcon(t, ICONS.cacheRead, ratioTone)}${paintTone(t, ratioTone, pctText)}`);
+		}
+		if (ex.viaSubagentRunId) {
+			metaParts.push(`${styledIcon(t, ICONS.subagent, "success")}${t.fg("dim", ex.viaSubagentRunId.slice(0, 8))}`);
+		}
+		lines.push(metaParts.join(sep));
+
+		if (ex.toolCalls && ex.toolCalls.length > 0) {
+			const pillTokens = ex.toolCalls.map((tc) => this.renderToolPill(tc, false));
+			lines.push(...wrapStyledTokens(pillTokens, sep, contentWidth));
 		}
 
+		for (const wl of wrapMultiline(ex.text, contentWidth)) {
+			lines.push(t.fg("text", wl));
+		}
+		lines.push("");
 		return lines;
+	}
+
+	private getCommittedTranscriptLines(innerWidth: number, contentWidth: number): readonly string[] {
+		const threadId = this.state.thread.id;
+		const availableProviderCount = this.state.availableProviderCount;
+		const exchanges = this.state.thread.exchanges;
+
+		let cache = this.committedLineCache;
+		if (
+			!cache ||
+			cache.threadId !== threadId ||
+			cache.innerWidth !== innerWidth ||
+			cache.availableProviderCount !== availableProviderCount
+		) {
+			cache = {
+				threadId,
+				innerWidth,
+				availableProviderCount,
+				entries: [],
+				flatLines: [],
+			};
+			this.committedLineCache = cache;
+		}
+
+		let matchLen = 0;
+		const maxCheck = Math.min(cache.entries.length, exchanges.length);
+		while (matchLen < maxCheck) {
+			const cached = cache.entries[matchLen]!;
+			const current = exchanges[matchLen]!;
+			if (cached.id !== current.id || cached.ref !== current) break;
+			matchLen += 1;
+		}
+
+		if (matchLen === exchanges.length && matchLen === cache.entries.length) {
+			return cache.flatLines;
+		}
+
+		if (matchLen < cache.entries.length) {
+			cache.entries.length = matchLen;
+			cache.flatLines = [];
+			for (const entry of cache.entries) {
+				for (const line of entry.lines) cache.flatLines.push(line);
+			}
+		}
+
+		for (let i = matchLen; i < exchanges.length; i++) {
+			const ex = exchanges[i]!;
+			const exLines = this.renderCommittedExchangeLines(ex, contentWidth);
+			cache.entries.push({ id: ex.id, ref: ex, lines: exLines });
+			for (const line of exLines) cache.flatLines.push(line);
+		}
+
+		return cache.flatLines;
+	}
+
+	private buildTranscriptLines(innerWidth: number): readonly string[] {
+		const t = this.theme;
+		const contentWidth = Math.max(8, innerWidth - 2);
+
+		if (this.state.thread.exchanges.length === 0 && !this.state.streaming) {
+			return [
+				t.fg("dim", "Read-only BTW sidechain anchored to parent session."),
+				t.fg("dim", "Same-model follow-ups reuse the parent prompt cache prefix."),
+				t.fg("dim", "Press Esc to close (draft & thread kept); <-/-> on empty prompt cycles BTW history."),
+				"",
+				t.fg("muted", "Slash Commands:"),
+				t.fg("dim", "  /btw:inject [last|summary|all]  stage reply into main editor & close"),
+				t.fg("dim", "  /btw:copy [last|summary|all]    copy reply to clipboard"),
+				t.fg("dim", "  /btw:promote [agent] [goal]     hand off with full tools via pi-subagents"),
+				t.fg("dim", "  /btw:debate [m1,m2] <topic>     multi-model critique"),
+				t.fg("dim", "  /btw:list · /btw:search · /btw:name · /btw:sync · /btw:layout · /btw:new"),
+			];
+		}
+
+		const committed = this.getCommittedTranscriptLines(innerWidth, contentWidth);
+		if (!this.state.streaming) {
+			return committed;
+		}
+
+		const streamingLines: string[] = [
+			`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming... (Esc abort)")}`,
+		];
+		if (this.state.streamingTools.length > 0) {
+			const sep = renderSep(t);
+			const pillTokens = this.state.streamingTools.map((tc) => this.renderToolPill(tc, true));
+			streamingLines.push(...wrapStyledTokens(pillTokens, sep, contentWidth));
+		}
+		if (this.state.streamingText) {
+			for (const wl of wrapMultiline(this.state.streamingText, contentWidth)) {
+				streamingLines.push(t.fg("text", wl));
+			}
+		}
+
+		return committed.length === 0 ? streamingLines : [...committed, ...streamingLines];
 	}
 
 	private renderToolPill(tc: { name: string; summary?: string; status: string }, streaming: boolean): string {

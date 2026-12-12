@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -227,6 +227,153 @@ describe("BtwThreadStore tree anchoring, search, drift, and incremental updates"
 		// Orphaned after /tree jump to alternate branch without a1
 		const orphaned = computeAnchorDrift(thread, makeSm("alt-leaf", [entries[0]!]));
 		assert.equal(orphaned.state, "orphaned");
+
+		// Cross-session extractIncrementalParentUpdates must refuse to import another session's turns
+		const crossSessionThread = {
+			anchor: {
+				parentSessionId: "sess-other",
+				parentSessionFile: null,
+				anchorLeafId: null,
+				forkedAtMs: 10,
+				parentMessageCount: 0,
+			},
+		};
+		assert.equal(extractIncrementalParentUpdates(crossSessionThread, makeSm("a2", entries)), undefined);
+	});
+
+	it("B04: preserves cross-instance index updates via lock-protected merge, reclaims stale locks, and reconciles orphaned/corrupt indexes", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-store-b04-"));
+		try {
+			const storeA = new BtwThreadStore({ rootDir: dir, persistEphemeral: true });
+			const storeB = new BtwThreadStore({ rootDir: dir, persistEphemeral: true });
+
+			const tA = storeA.createThread({
+				id: "btw-alpha",
+				title: "alpha",
+				cwd: "/repo",
+				nowMs: 1_000,
+				anchor: {
+					parentSessionId: "sess-a",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-a",
+					forkedAtMs: 1_000,
+					parentMessageCount: 1,
+				},
+			});
+			// Populate storeB's index cache, then persist thread B
+			assert.equal(storeB.listThreads({ includeAllSessions: true }).length, 1);
+			const tB = storeB.createThread({
+				id: "btw-beta",
+				title: "beta",
+				cwd: "/repo",
+				nowMs: 2_000,
+				anchor: {
+					parentSessionId: "sess-b",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-b",
+					forkedAtMs: 2_000,
+					parentMessageCount: 2,
+				},
+			});
+
+			// Now storeA (whose cache only had alpha) persists a new thread gamma -> must NOT clobber beta!
+			const tC = storeA.createThread({
+				id: "btw-gamma",
+				title: "gamma",
+				cwd: "/repo",
+				nowMs: 3_000,
+				anchor: {
+					parentSessionId: "sess-a",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-c",
+					forkedAtMs: 3_000,
+					parentMessageCount: 3,
+				},
+			});
+
+			// Both storeA (invalidated by stat signature) and a fresh store see alpha, beta, AND gamma
+			const idsFromA = new Set(storeA.listThreads({ includeAllSessions: true }).map((s) => s.id));
+			assert.deepEqual(idsFromA, new Set([tA.id, tB.id, tC.id]));
+			const freshStore1 = new BtwThreadStore({ rootDir: dir, persistEphemeral: true });
+			const idsFromFresh = new Set(freshStore1.listThreads({ includeAllSessions: true }).map((s) => s.id));
+			assert.deepEqual(idsFromFresh, new Set([tA.id, tB.id, tC.id]));
+
+			// Stale expired index.lock is reclaimed cleanly and unlinked on release
+			const lockPath = join(dir, "index.lock");
+			writeFileSync(
+				lockPath,
+				JSON.stringify({ pid: 999_999, token: "deadbeef12345678", expiresAtMs: Date.now() - 1_000 }),
+				"utf8",
+			);
+			storeA.appendExchange(tA.id, { id: "u-stale-lock", timestamp: 3_500, role: "user", text: "after stale lock" });
+			assert.equal(existsSync(lockPath), false, "index.lock must be released after mutation");
+
+			// Missing index.json triggers automatic orphan reconciliation
+			const indexPath = join(dir, "index.json");
+			unlinkSync(indexPath);
+			const freshStore2 = new BtwThreadStore({ rootDir: dir, persistEphemeral: true });
+			assert.deepEqual(
+				new Set(freshStore2.listThreads({ includeAllSessions: true }).map((s) => s.id)),
+				new Set([tA.id, tB.id, tC.id]),
+			);
+			assert.equal(existsSync(indexPath), true, "Reconciliation must rebuild index.json");
+
+			// Corrupt index.json triggers automatic reconciliation
+			writeFileSync(indexPath, "{corrupt json", "utf8");
+			const freshStore3 = new BtwThreadStore({ rootDir: dir, persistEphemeral: true });
+			assert.deepEqual(
+				new Set(freshStore3.listThreads({ includeAllSessions: true }).map((s) => s.id)),
+				new Set([tA.id, tB.id, tC.id]),
+			);
+
+			// Orphaned thread file on disk (plus an ignored *.tmp file) is discovered via getThread miss & listThreads
+			const orphanDir = join(dir, "sess-orphan");
+			mkdirSync(orphanDir, { recursive: true });
+			writeFileSync(
+				join(orphanDir, "btw-orphan.json"),
+				JSON.stringify({
+					version: 1,
+					id: "btw-orphan",
+					title: "recovered-orphan",
+					lifecycle: "saved",
+					mode: "readonly",
+					cwd: "/repo",
+					createdAtMs: 4_000,
+					updatedAtMs: 4_000,
+					anchor: {
+						parentSessionId: "sess-orphan",
+						parentSessionFile: null,
+						anchorLeafId: "leaf-o",
+						forkedAtMs: 4_000,
+						parentMessageCount: 1,
+					},
+					localUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+					exchanges: [{ id: "eo1", timestamp: 4_100, role: "user", text: "orphan prompt" }],
+					sessionEntries: [
+						{ type: "session", version: 3, id: "orphan-sm", timestamp: "2026-12-06T00:00:00Z", cwd: "/repo" },
+					],
+				}),
+				"utf8",
+			);
+			writeFileSync(join(orphanDir, "btw-temp.json.123.tmp"), "{not-committed", "utf8");
+
+			// Stale index.json overwritten without orphan -> getThread(id) miss must still reconcile and find it
+			writeFileSync(indexPath, JSON.stringify({ version: 1, threads: {} }), "utf8");
+			const recovered = freshStore3.getThread("btw-orphan");
+			assert.ok(recovered, "getThread miss must reconcile orphaned thread file from disk");
+			assert.equal(recovered.title, "recovered-orphan");
+
+			const allIds = new Set(freshStore3.listThreads({ includeAllSessions: true }).map((s) => s.id));
+			assert.deepEqual(allIds, new Set([tA.id, tB.id, tC.id, "btw-orphan"]));
+
+			// Verify index.json summaries NEVER include sessionEntries
+			const rawIndex = JSON.parse(readFileSync(indexPath, "utf8")) as {
+				threads: Record<string, Record<string, unknown>>;
+			};
+			assert.equal("sessionEntries" in rawIndex.threads["btw-orphan"]!, false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 

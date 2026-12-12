@@ -1,5 +1,18 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+	closeSync,
+	existsSync,
+	linkSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import type { TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -26,6 +39,27 @@ interface StoreIndexFile {
 	threads: Record<string, BtwThreadSummary>;
 }
 
+interface IndexLockPayload {
+	pid: number;
+	token: string;
+	expiresAtMs: number;
+}
+
+interface FileStatSignature {
+	sig: string;
+	mtimeNs: bigint;
+}
+
+const INDEX_LOCK_TTL_MS = 5_000;
+const INDEX_LOCK_ACQUIRE_TIMEOUT_MS = 6_500;
+const SLEEP_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(delayMs: number): void {
+	if (delayMs > 0) {
+		Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, delayMs);
+	}
+}
+
 function sanitizeSegment(raw: string): string {
 	const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, "_");
 	return cleaned.length > 0 ? cleaned.slice(0, 96) : "default";
@@ -35,8 +69,17 @@ function atomicWriteJson(filePath: string, data: unknown): void {
 	const dir = dirname(filePath);
 	mkdirSync(dir, { recursive: true });
 	const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-	renameSync(tmpPath, filePath);
+	try {
+		writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+		renameSync(tmpPath, filePath);
+	} catch (error) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Ignore cleanup failure
+		}
+		throw error;
+	}
 }
 
 function readJsonSafe<T>(filePath: string): T | undefined {
@@ -45,6 +88,208 @@ function readJsonSafe<T>(filePath: string): T | undefined {
 		return JSON.parse(readFileSync(filePath, "utf8")) as T;
 	} catch {
 		return undefined;
+	}
+}
+
+function statSignature(filePath: string): FileStatSignature | undefined {
+	try {
+		const st = statSync(filePath, { bigint: true });
+		return {
+			sig: `${st.mtimeNs}:${st.size}:${st.ino}`,
+			mtimeNs: st.mtimeNs,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function collectSubdirMtimes(rootDir: string): Map<string, bigint> {
+	const result = new Map<string, bigint>();
+	try {
+		for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const st = statSignature(join(rootDir, entry.name));
+			if (st) result.set(entry.name, st.mtimeNs);
+		}
+	} catch {
+		// Directory unreadable or absent
+	}
+	return result;
+}
+
+function isValidIndexFile(raw: unknown): raw is StoreIndexFile {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+	const rec = raw as Record<string, unknown>;
+	return rec.version === 1 && rec.threads !== null && typeof rec.threads === "object" && !Array.isArray(rec.threads);
+}
+
+function isValidThreadRecord(raw: unknown): raw is BtwThreadRecord {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+	const rec = raw as Record<string, unknown>;
+	const anchor = rec.anchor as Record<string, unknown> | undefined;
+	return (
+		rec.version === 1 &&
+		typeof rec.id === "string" &&
+		rec.id.length > 0 &&
+		anchor !== null &&
+		typeof anchor === "object" &&
+		typeof anchor.parentSessionId === "string" &&
+		Array.isArray(rec.exchanges)
+	);
+}
+
+function readLockPayload(lockPath: string): IndexLockPayload | undefined {
+	const parsed = readJsonSafe<Partial<IndexLockPayload>>(lockPath);
+	if (
+		parsed &&
+		typeof parsed.pid === "number" &&
+		typeof parsed.token === "string" &&
+		parsed.token.length > 0 &&
+		typeof parsed.expiresAtMs === "number" &&
+		Number.isFinite(parsed.expiresAtMs)
+	) {
+		return parsed as IndexLockPayload;
+	}
+	return undefined;
+}
+
+function getErrnoCode(error: unknown): string | undefined {
+	return error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : undefined;
+}
+
+function tryAcquireLockFile(lockPath: string, payload: IndexLockPayload): boolean {
+	const serialized = `${JSON.stringify(payload)}\n`;
+	const tmpPath = `${lockPath}.${process.pid}.${payload.token}.tmp`;
+	let fallbackToExclusiveOpen = false;
+	try {
+		writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+		linkSync(tmpPath, lockPath);
+		return true;
+	} catch (error) {
+		const code = getErrnoCode(error);
+		if (code === "EEXIST") return false;
+		if (code === "EPERM" || code === "EXDEV" || code === "ENOTSUP" || code === "ENOSYS" || code === "EACCES") {
+			fallbackToExclusiveOpen = true;
+		} else {
+			throw error;
+		}
+	} finally {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Ignore tmp cleanup error
+		}
+	}
+
+	if (!fallbackToExclusiveOpen) return false;
+	let fd: number | undefined;
+	try {
+		fd = openSync(lockPath, "wx", 0o600);
+		writeFileSync(fd, serialized, "utf8");
+		return true;
+	} catch (error) {
+		if (getErrnoCode(error) === "EEXIST") return false;
+		throw error;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Ignore close error
+			}
+		}
+	}
+}
+
+function tryReclaimStaleLock(lockPath: string, nowMs: number): boolean {
+	const observed = readLockPayload(lockPath);
+	let observedIno: bigint | undefined;
+	let observedMtimeNs: bigint | undefined;
+	if (observed) {
+		if (nowMs <= observed.expiresAtMs) return false;
+	} else {
+		try {
+			const st = statSync(lockPath, { bigint: true });
+			const mtimeMs = Number(st.mtimeNs / 1_000_000n);
+			if (nowMs - mtimeMs <= INDEX_LOCK_TTL_MS) return false;
+			observedIno = st.ino;
+			observedMtimeNs = st.mtimeNs;
+		} catch {
+			// Lock file disappeared between attempts
+			return true;
+		}
+	}
+
+	const reclaimPath = `${lockPath}.reclaim`;
+	let reclaimFd: number | undefined;
+	try {
+		reclaimFd = openSync(reclaimPath, "wx", 0o600);
+		writeFileSync(reclaimFd, `${process.pid}\n`, "utf8");
+	} catch (error) {
+		if (getErrnoCode(error) === "EEXIST") {
+			try {
+				const st = statSync(reclaimPath);
+				if (nowMs - st.mtimeMs > INDEX_LOCK_TTL_MS) {
+					unlinkSync(reclaimPath);
+				}
+			} catch {
+				// Ignore race on reclaim lock
+			}
+		}
+		return false;
+	} finally {
+		if (reclaimFd !== undefined) {
+			try {
+				closeSync(reclaimFd);
+			} catch {
+				// Ignore close error
+			}
+		}
+	}
+
+	try {
+		const current = readLockPayload(lockPath);
+		if (observed) {
+			if (current && current.token === observed.token && Date.now() > current.expiresAtMs) {
+				try {
+					unlinkSync(lockPath);
+				} catch {
+					// Already unlinked
+				}
+				return true;
+			}
+			return false;
+		}
+		if (!current && observedIno !== undefined && observedMtimeNs !== undefined) {
+			try {
+				const st = statSync(lockPath, { bigint: true });
+				const mtimeMs = Number(st.mtimeNs / 1_000_000n);
+				if (st.ino === observedIno && st.mtimeNs === observedMtimeNs && Date.now() - mtimeMs > INDEX_LOCK_TTL_MS) {
+					unlinkSync(lockPath);
+					return true;
+				}
+			} catch {
+				return true;
+			}
+		}
+		return false;
+	} finally {
+		try {
+			unlinkSync(reclaimPath);
+		} catch {
+			// Ignore reclaim cleanup error
+		}
+	}
+}
+
+function releaseLockFile(lockPath: string, expectedToken: string): void {
+	try {
+		const current = readLockPayload(lockPath);
+		if (current?.token === expectedToken) {
+			unlinkSync(lockPath);
+		}
+	} catch {
+		// Ignore release error
 	}
 }
 
@@ -81,6 +326,8 @@ export class BtwThreadStore {
 	private readonly persistEphemeral: boolean;
 	private readonly memory = new Map<string, BtwThreadRecord>();
 	private indexCache: StoreIndexFile | undefined;
+	private indexStatSig: string | undefined;
+	private lastReconciledSubdirMtimes: Map<string, bigint> | undefined;
 	private lastCreatedAtMs = 0;
 
 	constructor(options: { rootDir?: string; persistEphemeral?: boolean } = {}) {
@@ -92,24 +339,164 @@ export class BtwThreadStore {
 		return join(this.rootDir, "index.json");
 	}
 
+	private indexLockPath(): string {
+		return join(this.rootDir, "index.lock");
+	}
+
 	private threadFilePath(parentSessionId: string, threadId: string): string {
 		return join(this.rootDir, sanitizeSegment(parentSessionId), `${sanitizeSegment(threadId)}.json`);
 	}
 
-	private loadIndex(): StoreIndexFile {
-		if (this.indexCache) return this.indexCache;
-		const raw = readJsonSafe<StoreIndexFile>(this.indexPath());
-		if (raw && raw.version === 1 && raw.threads && typeof raw.threads === "object") {
-			this.indexCache = { version: 1, threads: { ...raw.threads } };
-		} else {
-			this.indexCache = { version: 1, threads: {} };
+	private withIndexLock<T>(fn: () => T): T {
+		mkdirSync(this.rootDir, { recursive: true });
+		const lockPath = this.indexLockPath();
+		const token = randomBytes(8).toString("hex");
+		const deadline = Date.now() + INDEX_LOCK_ACQUIRE_TIMEOUT_MS;
+		let delayMs = 5;
+
+		while (true) {
+			const now = Date.now();
+			const payload: IndexLockPayload = {
+				pid: process.pid,
+				token,
+				expiresAtMs: now + INDEX_LOCK_TTL_MS,
+			};
+			if (tryAcquireLockFile(lockPath, payload)) {
+				break;
+			}
+			if (tryReclaimStaleLock(lockPath, now)) {
+				continue;
+			}
+			if (Date.now() >= deadline) {
+				throw new Error(`Timed out acquiring BTW store index lock: ${lockPath}`);
+			}
+			sleepSync(Math.min(delayMs, Math.max(1, deadline - Date.now())));
+			delayMs = Math.min(80, Math.round(delayMs * 1.5) + 2);
 		}
-		return this.indexCache;
+
+		try {
+			return fn();
+		} finally {
+			releaseLockFile(lockPath, token);
+		}
 	}
 
-	private flushIndex(index: StoreIndexFile): void {
+	private scanDiskThreads(): StoreIndexFile {
+		const threads: Record<string, BtwThreadSummary> = {};
+		if (!existsSync(this.rootDir)) {
+			return { version: 1, threads };
+		}
+		try {
+			for (const sessionEntry of readdirSync(this.rootDir, { withFileTypes: true })) {
+				if (!sessionEntry.isDirectory()) continue;
+				const sessionDir = join(this.rootDir, sessionEntry.name);
+				let files: Array<{ isFile(): boolean; name: string }>;
+				try {
+					files = readdirSync(sessionDir, { withFileTypes: true });
+				} catch {
+					continue;
+				}
+				for (const fileEntry of files) {
+					if (!fileEntry.isFile()) continue;
+					const name = fileEntry.name;
+					if (!name.endsWith(".json") || name.endsWith(".tmp")) continue;
+					const loaded = readJsonSafe<unknown>(join(sessionDir, name));
+					if (isValidThreadRecord(loaded)) {
+						threads[loaded.id] = summarizeThread(loaded);
+					}
+				}
+			}
+		} catch {
+			// Ignore scan errors if directory disappears
+		}
+		return { version: 1, threads };
+	}
+
+	private readFreshIndexFromDisk(): StoreIndexFile {
+		const raw = readJsonSafe<unknown>(this.indexPath());
+		if (isValidIndexFile(raw)) {
+			return { version: 1, threads: { ...raw.threads } };
+		}
+		return this.scanDiskThreads();
+	}
+
+	private updateCacheState(index: StoreIndexFile): void {
 		this.indexCache = index;
-		atomicWriteJson(this.indexPath(), index);
+		this.indexStatSig = statSignature(this.indexPath())?.sig;
+		this.lastReconciledSubdirMtimes = collectSubdirMtimes(this.rootDir);
+	}
+
+	reconcileIndex(): BtwThreadSummary[] {
+		if (!existsSync(this.rootDir)) {
+			this.indexCache = undefined;
+			this.indexStatSig = undefined;
+			this.lastReconciledSubdirMtimes = undefined;
+			return [];
+		}
+		return this.withIndexLock(() => {
+			const rebuilt = this.scanDiskThreads();
+			if (Object.keys(rebuilt.threads).length > 0 || existsSync(this.indexPath())) {
+				atomicWriteJson(this.indexPath(), rebuilt);
+			}
+			this.updateCacheState(rebuilt);
+			return Object.values(rebuilt.threads);
+		});
+	}
+
+	private hasSubdirNewerThanIndex(subdirMtimes: Map<string, bigint>, indexMtimeNs: bigint): boolean {
+		for (const [dirName, mtimeNs] of subdirMtimes) {
+			const lastKnown = this.lastReconciledSubdirMtimes?.get(dirName);
+			if (mtimeNs > indexMtimeNs && (lastKnown === undefined || mtimeNs > lastKnown)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private loadIndex(): StoreIndexFile {
+		if (!existsSync(this.rootDir)) {
+			this.indexCache = undefined;
+			this.indexStatSig = undefined;
+			this.lastReconciledSubdirMtimes = undefined;
+			return { version: 1, threads: {} };
+		}
+
+		const idxPath = this.indexPath();
+		const idxStat = statSignature(idxPath);
+		const subdirMtimes = collectSubdirMtimes(this.rootDir);
+
+		if (!idxStat) {
+			if (subdirMtimes.size > 0) {
+				this.reconcileIndex();
+				return this.indexCache ?? { version: 1, threads: {} };
+			}
+			const empty: StoreIndexFile = { version: 1, threads: {} };
+			this.indexCache = empty;
+			this.indexStatSig = undefined;
+			this.lastReconciledSubdirMtimes = subdirMtimes;
+			return empty;
+		}
+
+		if (this.hasSubdirNewerThanIndex(subdirMtimes, idxStat.mtimeNs)) {
+			this.reconcileIndex();
+			return this.indexCache ?? { version: 1, threads: {} };
+		}
+
+		if (this.indexCache && this.indexStatSig === idxStat.sig) {
+			return this.indexCache;
+		}
+
+		const raw = readJsonSafe<unknown>(idxPath);
+		if (isValidIndexFile(raw)) {
+			const loaded: StoreIndexFile = { version: 1, threads: { ...raw.threads } };
+			this.indexCache = loaded;
+			this.indexStatSig = idxStat.sig;
+			this.lastReconciledSubdirMtimes = subdirMtimes;
+			return loaded;
+		}
+
+		this.reconcileIndex();
+		return this.indexCache ?? { version: 1, threads: {} };
 	}
 
 	private shouldPersist(thread: BtwThreadRecord): boolean {
@@ -157,9 +544,12 @@ export class BtwThreadStore {
 		if (!this.shouldPersist(thread)) return;
 		const filePath = this.threadFilePath(thread.anchor.parentSessionId, thread.id);
 		atomicWriteJson(filePath, thread);
-		const index = this.loadIndex();
-		index.threads[thread.id] = summarizeThread(thread);
-		this.flushIndex(index);
+		this.withIndexLock(() => {
+			const index = this.readFreshIndexFromDisk();
+			index.threads[thread.id] = summarizeThread(thread);
+			atomicWriteJson(this.indexPath(), index);
+			this.updateCacheState(index);
+		});
 	}
 
 	saveThread(threadId: string): BtwThreadRecord | undefined {
@@ -219,14 +609,21 @@ export class BtwThreadStore {
 	getThread(threadId: string): BtwThreadRecord | undefined {
 		const inMem = this.memory.get(threadId);
 		if (inMem) return inMem;
-		const index = this.loadIndex();
-		const summary = index.threads[threadId];
+		let index = this.loadIndex();
+		let summary = index.threads[threadId];
+		if (!summary && existsSync(this.rootDir)) {
+			this.reconcileIndex();
+			index = this.indexCache ?? { version: 1, threads: {} };
+			summary = index.threads[threadId];
+		}
 		if (!summary) return undefined;
-		const loaded = readJsonSafe<BtwThreadRecord>(this.threadFilePath(summary.parentSessionId, threadId));
-		if (loaded && loaded.version === 1) {
+		const loaded = readJsonSafe<unknown>(this.threadFilePath(summary.parentSessionId, threadId));
+		if (isValidThreadRecord(loaded)) {
 			this.memory.set(loaded.id, loaded);
 			return loaded;
 		}
+		// Thread file vanished or corrupted on disk; reconcile index so stale entry is pruned
+		this.reconcileIndex();
 		return undefined;
 	}
 
@@ -389,27 +786,36 @@ export class BtwThreadStore {
 
 	deleteThread(threadId: string): boolean {
 		const existingMem = this.memory.get(threadId);
-		const index = this.loadIndex();
-		const existingIdx = index.threads[threadId];
-		if (!existingMem && !existingIdx) return false;
-
-		const parentSessionId = existingMem?.anchor.parentSessionId ?? existingIdx?.parentSessionId;
 		this.memory.delete(threadId);
-
-		if (parentSessionId) {
-			const filePath = this.threadFilePath(parentSessionId, threadId);
-			try {
-				if (existsSync(filePath)) unlinkSync(filePath);
-			} catch {
-				// Ignore unlink error
+		if (!existsSync(this.rootDir)) {
+			return Boolean(existingMem);
+		}
+		return this.withIndexLock(() => {
+			let index = this.readFreshIndexFromDisk();
+			let existingIdx = index.threads[threadId];
+			if (!existingIdx && !existingMem) {
+				index = this.scanDiskThreads();
+				existingIdx = index.threads[threadId];
 			}
-		}
+			if (!existingMem && !existingIdx) return false;
 
-		if (existingIdx) {
-			delete index.threads[threadId];
-			this.flushIndex(index);
-		}
-		return true;
+			const parentSessionId = existingMem?.anchor.parentSessionId ?? existingIdx?.parentSessionId;
+			if (parentSessionId) {
+				const filePath = this.threadFilePath(parentSessionId, threadId);
+				try {
+					if (existsSync(filePath)) unlinkSync(filePath);
+				} catch {
+					// Ignore unlink error
+				}
+			}
+
+			if (existingIdx) {
+				delete index.threads[threadId];
+				atomicWriteJson(this.indexPath(), index);
+				this.updateCacheState(index);
+			}
+			return true;
+		});
 	}
 
 	pruneEphemeral(maxAgeMs: number, nowMs = Date.now()): number {
@@ -447,6 +853,8 @@ export class BtwThreadStore {
 	disposeForTests(): void {
 		this.memory.clear();
 		this.indexCache = undefined;
+		this.indexStatSig = undefined;
+		this.lastReconciledSubdirMtimes = undefined;
 		rmSync(this.rootDir, { recursive: true, force: true });
 	}
 }
@@ -569,9 +977,12 @@ export function computeAnchorDrift(
  */
 export function extractIncrementalParentUpdates(
 	thread: Pick<BtwThreadRecord, "anchor">,
-	sessionManager: Pick<SessionReader, "getLeafId" | "getBranch">,
+	sessionManager: Pick<SessionReader, "getLeafId" | "getBranch"> & Partial<Pick<SessionReader, "getSessionId">>,
 	maxChars = 8_000,
 ): { text: string; fromLeafId: string | null; toLeafId: string | null; count: number } | undefined {
+	if (sessionManager.getSessionId && thread.anchor.parentSessionId !== sessionManager.getSessionId()) {
+		return undefined;
+	}
 	const toLeafId = sessionManager.getLeafId();
 	const fromLeafId = thread.anchor.lastImportedLeafId ?? thread.anchor.anchorLeafId;
 	if (toLeafId === fromLeafId) return undefined;

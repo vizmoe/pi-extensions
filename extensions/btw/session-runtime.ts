@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, SystemMessage, TextContent, Usage } from "@earendil-works/pi-ai";
@@ -10,8 +11,12 @@ import {
 	DefaultResourceLoader,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type FileEntry,
 	getAgentDir,
 	ModelRuntime,
+	migrateSessionEntries,
+	parseSessionEntries,
+	type SessionEntry,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -45,6 +50,7 @@ export interface BtwRuntimeCallbacks {
 	onThinkingDelta?: (accumulatedThinking: string) => void;
 	onToolActivity?: (activities: readonly BtwToolActivity[]) => void;
 	onTurnComplete?: (exchange: BtwExchangeEntry) => void;
+	onSessionEntriesChange?: (entries: FileEntry[]) => void;
 	onError?: (message: string) => void;
 }
 
@@ -119,12 +125,17 @@ function summarizeToolArgs(args: unknown): string | undefined {
 }
 
 /**
- * Create a child `ModelRuntime` inheriting all extension-registered providers (such as Magpie)
- * from the parent `ExtensionContext.modelRegistry`, without making any network calls.
+ * Create a child `ModelRuntime` inheriting all extension-registered providers, in-memory runtime API keys,
+ * and request-time streaming/auth delegation from the parent `ExtensionContext.modelRegistry`,
+ * without making any network calls or mutating `session.agent.streamFunction`.
  */
 export async function createInheritedModelRuntime(
 	ctx: Pick<ExtensionContext, "modelRegistry">,
 	agentDir = getAgentDir(),
+	options?: {
+		targetProvider?: string;
+		childCacheRetention?: "short" | "inherit";
+	},
 ): Promise<ModelRuntime> {
 	const runtime = await ModelRuntime.create({
 		authPath: join(agentDir, "auth.json"),
@@ -133,56 +144,327 @@ export async function createInheritedModelRuntime(
 		refreshOnCreate: false,
 	});
 
-	let registeredAny = false;
+	const parentRegistry = ctx.modelRegistry;
+	const providerIds = new Set<string>();
+	if (options?.targetProvider) {
+		providerIds.add(options.targetProvider);
+	}
+
 	try {
-		const providerIds = ctx.modelRegistry.getRegisteredProviderIds();
-		for (const providerId of new Set(providerIds)) {
-			const native = ctx.modelRegistry.getRegisteredNativeProvider(providerId);
+		const registeredIds = parentRegistry?.getRegisteredProviderIds?.() ?? [];
+		for (const providerId of new Set(registeredIds)) {
+			providerIds.add(providerId);
+			const native = parentRegistry.getRegisteredNativeProvider?.(providerId);
 			if (native) {
 				runtime.registerNativeProvider(native);
-				registeredAny = true;
 				continue;
 			}
-			const cfg = ctx.modelRegistry.getRegisteredProviderConfig(providerId);
+			const cfg = parentRegistry.getRegisteredProviderConfig?.(providerId);
 			if (cfg) {
 				runtime.registerProvider(providerId, cfg);
-				registeredAny = true;
 			}
 		}
 	} catch {
 		// Fallback gracefully to static/configured providers if enumeration fails
 	}
 
-	if (registeredAny) {
-		await runtime.refresh({ allowNetwork: false });
+	try {
+		for (const m of parentRegistry?.getAll?.() ?? []) {
+			if (m?.provider) providerIds.add(m.provider);
+		}
+	} catch {
+		// Ignore enumeration failure
 	}
+	try {
+		for (const m of parentRegistry?.getAvailable?.() ?? []) {
+			if (m?.provider) providerIds.add(m.provider);
+		}
+	} catch {
+		// Ignore enumeration failure
+	}
+
+	// Always refresh offline catalog/models.json/stored credentials before installing runtime overrides
+	await runtime.refresh({ allowNetwork: false });
+
+	// Inherit in-memory runtime API keys (e.g. --api-key) strictly in memory without touching auth.json
+	for (const pid of providerIds) {
+		try {
+			const status = parentRegistry?.getProviderAuthStatus?.(pid);
+			if (status?.source === "runtime") {
+				const key = await parentRegistry.getApiKeyForProvider?.(pid);
+				if (typeof key === "string" && key.length > 0) {
+					await runtime.setRuntimeApiKey(pid, key);
+				}
+			}
+		} catch {
+			// Continue inheriting remaining providers if one fails
+		}
+	}
+
+	const findParentSampleModel = (providerId: string): Model<Api> | undefined => {
+		try {
+			const fromAll = parentRegistry?.getAll?.().find((m) => m.provider === providerId);
+			if (fromAll) return fromAll;
+		} catch {
+			// Ignore
+		}
+		try {
+			return parentRegistry?.getAvailable?.().find((m) => m.provider === providerId);
+		} catch {
+			return undefined;
+		}
+	};
+
+	// Delegate auth checks to parent registry when parent has auth that disk lacks
+	const baseHasConfiguredAuth = runtime.hasConfiguredAuth.bind(runtime);
+	runtime.hasConfiguredAuth = (providerId: string): boolean => {
+		if (baseHasConfiguredAuth(providerId)) return true;
+		try {
+			const status = parentRegistry?.getProviderAuthStatus?.(providerId);
+			if (status?.configured) return true;
+			const sample = findParentSampleModel(providerId);
+			if (sample && typeof parentRegistry?.hasConfiguredAuth === "function") {
+				return parentRegistry.hasConfiguredAuth(sample);
+			}
+		} catch {
+			// Fall through
+		}
+		return false;
+	};
+
+	const baseCheckAuth = runtime.checkAuth.bind(runtime);
+	runtime.checkAuth = async (providerId, authOptions) => {
+		const local = await baseCheckAuth(providerId, authOptions);
+		if (local !== undefined) return local;
+		try {
+			const status = parentRegistry?.getProviderAuthStatus?.(providerId);
+			if (status?.configured) {
+				const sample = findParentSampleModel(providerId);
+				const isOAuth =
+					sample && typeof parentRegistry?.isUsingOAuth === "function" ? parentRegistry.isUsingOAuth(sample) : false;
+				return {
+					type: isOAuth ? "oauth" : "api_key",
+					source: status.source === "environment" && status.label ? status.label : (status.source ?? "runtime"),
+				};
+			}
+			const parentAuth = await parentRegistry?.getProviderAuth?.(providerId);
+			if (parentAuth) {
+				return {
+					type: "api_key",
+					source: parentAuth.source ?? "runtime",
+				};
+			}
+		} catch {
+			// Fall through
+		}
+		return undefined;
+	};
+
+	const baseIsUsingOAuth = runtime.isUsingOAuth.bind(runtime);
+	runtime.isUsingOAuth = (providerId: string): boolean => {
+		if (baseIsUsingOAuth(providerId)) return true;
+		try {
+			const sample = findParentSampleModel(providerId);
+			if (sample && typeof parentRegistry?.isUsingOAuth === "function") {
+				return parentRegistry.isUsingOAuth(sample);
+			}
+		} catch {
+			// Fall through
+		}
+		return false;
+	};
+
+	// Wrap runtime.streamSimple BEFORE createAgentSession so session.agent.streamFunction preserves its SDK WeakMap identity
+	const baseStreamSimple = runtime.streamSimple.bind(runtime);
+	const parentStreamSimple =
+		typeof parentRegistry?.streamSimple === "function" ? parentRegistry.streamSimple.bind(parentRegistry) : undefined;
+	const childCacheRetention = options?.childCacheRetention ?? "inherit";
+
+	runtime.streamSimple = (streamModel, context, streamOpts) => {
+		const nextOpts =
+			childCacheRetention === "short"
+				? {
+						...streamOpts,
+						cacheRetention: streamOpts?.cacheRetention ?? "short",
+						env: { ...streamOpts?.env, PI_CACHE_RETENTION: "short" },
+					}
+				: streamOpts;
+		if (parentStreamSimple) {
+			return parentStreamSimple(streamModel, context, nextOpts);
+		}
+		return baseStreamSimple(streamModel, context, nextOpts);
+	};
+
 	return runtime;
 }
 
-function pinChildCacheRetention(session: AgentSession, retention: "short" | "inherit"): void {
-	if (retention !== "short") return;
-	const agent = session.agent as { streamFunction?: (...args: unknown[]) => unknown } | undefined;
-	if (!agent?.streamFunction) return;
-	const base = agent.streamFunction;
-	agent.streamFunction = (model: unknown, context: unknown, options: unknown) => {
-		const optRec = options && typeof options === "object" ? (options as Record<string, unknown>) : {};
-		const prevEnv = optRec.env && typeof optRec.env === "object" ? (optRec.env as Record<string, string>) : {};
-		return base(model, context, {
-			...optRec,
-			env: { ...prevEnv, PI_CACHE_RETENTION: "short" },
-		});
-	};
+function exchangeToSeedMessage(
+	ex: BtwExchangeEntry,
+	index: number,
+	thread: BtwThreadRecord,
+	ctx: Pick<ExtensionContext, "model">,
+): AgentMessage | undefined {
+	const forkedAtMs = thread.anchor.forkedAtMs;
+	const targetModel = thread.modelOverride;
+	const ts = Math.max(forkedAtMs + index + 1, ex.timestamp);
+	if (ex.role === "user" || ex.role === "system_note") {
+		return { role: "user", content: ex.text, timestamp: ts };
+	}
+	if (ex.role === "assistant" || ex.role === "debate_round") {
+		const header = ex.debateSpeaker ? `[${ex.debateSpeaker}]\n` : "";
+		return {
+			role: "assistant",
+			content: [{ type: "text", text: `${header}${ex.text}` }],
+			api: (targetModel?.api ?? ctx.model?.api ?? "openai-responses") as Api,
+			provider: ex.provider ?? targetModel?.provider ?? ctx.model?.provider ?? "unknown",
+			model: ex.model ?? targetModel?.id ?? ctx.model?.id ?? "unknown",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: ts,
+		};
+	}
+	return undefined;
 }
 
-function buildSeedMessagesForThread(ctx: ExtensionContext, thread: BtwThreadRecord): AgentMessage[] {
-	const entries = ctx.sessionManager.getEntries();
+function appendSeedMessage(sessionManager: SessionManager, msg: AgentMessage): void {
+	if (
+		msg.role === "user" ||
+		msg.role === "assistant" ||
+		msg.role === "toolResult" ||
+		msg.role === "custom" ||
+		msg.role === "bashExecution"
+	) {
+		sessionManager.appendMessage(msg);
+	} else if (msg.role === "compactionSummary" || msg.role === "branchSummary") {
+		const summary = (msg as { summary?: string }).summary;
+		if (summary) {
+			sessionManager.appendMessage({
+				role: "user",
+				content: summary,
+				timestamp: msg.timestamp,
+			});
+		}
+	}
+}
+
+function loadOriginalParentMessagesFromFile(parentSessionFile: string | null, anchorId: string | null): AgentMessage[] {
+	if (!parentSessionFile || !existsSync(parentSessionFile)) return [];
+	try {
+		const raw = readFileSync(parentSessionFile, "utf8");
+		const parsed = parseSessionEntries(raw);
+		if (parsed.length === 0) return [];
+		migrateSessionEntries(parsed);
+		const sessionEntries = parsed.filter((e): e is SessionEntry => e.type !== "session");
+		if (sessionEntries.length === 0) return [];
+		if (anchorId !== null) {
+			if (!sessionEntries.some((e) => e.id === anchorId)) return [];
+			return buildSessionContext(sessionEntries, anchorId).messages;
+		}
+		return [];
+	} catch {
+		return [];
+	}
+}
+
+function extractEntryRoleAndText(entry: FileEntry): { role: "user" | "assistant"; text: string } | undefined {
+	if (entry.type !== "message") return undefined;
+	const msg = entry.message;
+	if (msg.role === "user") {
+		if (typeof msg.content === "string") return { role: "user", text: msg.content.trim() };
+		if (Array.isArray(msg.content)) {
+			const text = msg.content
+				.filter((b): b is TextContent => b.type === "text")
+				.map((b) => b.text)
+				.join("\n")
+				.trim();
+			return { role: "user", text };
+		}
+		return undefined;
+	}
+	if (msg.role === "assistant" && Array.isArray(msg.content)) {
+		return { role: "assistant", text: assistantPlainText(msg as AssistantMessage) };
+	}
+	return undefined;
+}
+
+function buildOutOfBandExchangeMessages(
+	ctx: Pick<ExtensionContext, "model">,
+	thread: BtwThreadRecord,
+	sessionEntries: readonly FileEntry[],
+	excludeExchangeIds?: ReadonlySet<string>,
+): AgentMessage[] {
+	const forkedAtMs = thread.anchor.forkedAtMs;
+	const sessionOwnMsgs: Array<{ role: "user" | "assistant"; text: string }> = [];
+	for (const entry of sessionEntries) {
+		if (entry.type !== "message") continue;
+		const ts = (entry.message as { timestamp?: unknown }).timestamp;
+		if (typeof ts === "number" && ts < forkedAtMs) continue;
+		const extracted = extractEntryRoleAndText(entry);
+		if (extracted) sessionOwnMsgs.push(extracted);
+	}
+
+	const outOfBand: AgentMessage[] = [];
+	let cursor = 0;
+	for (let i = 0; i < thread.exchanges.length; i++) {
+		const ex = thread.exchanges[i]!;
+		if (excludeExchangeIds?.has(ex.id)) continue;
+		if (ex.role === "system_note" && ex.id.startsWith("btw-err-")) continue;
+
+		const expectedRole: "user" | "assistant" = ex.role === "user" || ex.role === "system_note" ? "user" : "assistant";
+		const expectedText =
+			ex.role === "debate_round"
+				? `${ex.debateSpeaker ? `[${ex.debateSpeaker}]\n` : ""}${ex.text}`.trim()
+				: ex.text.trim();
+
+		let matchedIdx = -1;
+		for (let k = cursor; k < sessionOwnMsgs.length; k++) {
+			const candidate = sessionOwnMsgs[k]!;
+			if (candidate.role !== expectedRole) continue;
+			if (
+				candidate.text === expectedText ||
+				(expectedRole === "assistant" &&
+					candidate.text === "" &&
+					(ex.text === "(empty response)" || ex.text === "[aborted]" || ex.text.startsWith("Error: ")))
+			) {
+				matchedIdx = k;
+				break;
+			}
+		}
+		if (matchedIdx !== -1) {
+			cursor = matchedIdx + 1;
+			continue;
+		}
+		const seed = exchangeToSeedMessage(ex, i, thread, ctx);
+		if (seed) outOfBand.push(seed);
+	}
+	return outOfBand;
+}
+
+export function buildSeedMessagesForThread(
+	ctx: Pick<ExtensionContext, "sessionManager" | "model">,
+	thread: BtwThreadRecord,
+	excludeExchangeIds?: ReadonlySet<string>,
+): AgentMessage[] {
+	const isSameParentSession = thread.anchor.parentSessionId === ctx.sessionManager.getSessionId();
 	const anchorId = thread.anchor.anchorLeafId;
 	let parentMessages: AgentMessage[] = [];
 
-	if (anchorId !== null && ctx.sessionManager.getEntry(anchorId)) {
-		parentMessages = buildSessionContext(entries, anchorId).messages;
-	} else if (thread.anchor.parentSessionId === ctx.sessionManager.getSessionId()) {
-		parentMessages = buildSessionContext(entries, ctx.sessionManager.getLeafId()).messages;
+	if (isSameParentSession) {
+		const entries = ctx.sessionManager.getEntries();
+		if (anchorId !== null && ctx.sessionManager.getEntry(anchorId)) {
+			parentMessages = buildSessionContext(entries, anchorId).messages;
+		} else {
+			parentMessages = buildSessionContext(entries, ctx.sessionManager.getLeafId()).messages;
+		}
+	} else {
+		parentMessages = loadOriginalParentMessagesFromFile(thread.anchor.parentSessionFile, anchorId);
 	}
 
 	// Ensure all inherited parent messages have timestamps strictly before `forkedAtMs`
@@ -196,34 +478,13 @@ function buildSeedMessagesForThread(ctx: ExtensionContext, thread: BtwThreadReco
 	// Apply tail-only Fork Surgery in case the parent anchor was mid-tool-execution
 	const repaired = forkSurgery(normalizedParent, Math.max(1, forkedAtMs - 1));
 
-	// Re-hydrate prior BTW exchanges (for /btw:resume) strictly AFTER `forkedAtMs`
+	// Re-hydrate prior committed BTW exchanges strictly AFTER `forkedAtMs`, excluding pending input by ID
 	const ownMessages: AgentMessage[] = [];
-	const targetModel = thread.modelOverride;
 	for (let i = 0; i < thread.exchanges.length; i++) {
 		const ex = thread.exchanges[i]!;
-		const ts = Math.max(forkedAtMs + i + 1, ex.timestamp);
-		if (ex.role === "user" || ex.role === "system_note") {
-			ownMessages.push({ role: "user", content: ex.text, timestamp: ts });
-		} else if (ex.role === "assistant" || ex.role === "debate_round") {
-			const header = ex.debateSpeaker ? `[${ex.debateSpeaker}]\n` : "";
-			ownMessages.push({
-				role: "assistant",
-				content: [{ type: "text", text: `${header}${ex.text}` }],
-				api: (targetModel?.api ?? ctx.model?.api ?? "openai-responses") as Api,
-				provider: ex.provider ?? targetModel?.provider ?? ctx.model?.provider ?? "unknown",
-				model: ex.model ?? targetModel?.id ?? ctx.model?.id ?? "unknown",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "stop",
-				timestamp: ts,
-			});
-		}
+		if (excludeExchangeIds?.has(ex.id)) continue;
+		const seed = exchangeToSeedMessage(ex, i, thread, ctx);
+		if (seed) ownMessages.push(seed);
 	}
 
 	return [...repaired, ...ownMessages];
@@ -239,9 +500,12 @@ export class BtwChildSessionRuntime {
 	private readonly session: AgentSession;
 	private readonly unsubEvents: () => void;
 	private streaming = false;
+	private startingRun = false;
 	private currentText = "";
 	private currentThinking = "";
 	private currentTools: BtwToolActivity[] = [];
+	private pendingPrompts: string[] = [];
+	private pendingErrorExchange: BtwExchangeEntry | undefined;
 	private callbacks: BtwRuntimeCallbacks;
 	private disposed = false;
 
@@ -260,10 +524,15 @@ export class BtwChildSessionRuntime {
 		model: Model<Api>;
 		thinkingLevel: ThinkingLevel;
 		callbacks: BtwRuntimeCallbacks;
+		excludeExchangeIds?: ReadonlySet<string>;
 	}): Promise<BtwChildSessionRuntime> {
-		const { ctx, thread, config, parentPrefix, model, thinkingLevel, callbacks } = options;
+		const { ctx, thread, config, parentPrefix, model, thinkingLevel, callbacks, excludeExchangeIds } = options;
+		const cwd = thread.cwd || ctx.cwd;
 		const agentDir = getAgentDir();
-		const modelRuntime = await createInheritedModelRuntime(ctx, agentDir);
+		const modelRuntime = await createInheritedModelRuntime(ctx, agentDir, {
+			targetProvider: model.provider,
+			childCacheRetention: config.childCacheRetention,
+		});
 		const settingsManager = SettingsManager.inMemory({
 			compaction: { enabled: true },
 			retry: { enabled: true },
@@ -315,7 +584,7 @@ export class BtwChildSessionRuntime {
 		};
 
 		const loader = new DefaultResourceLoader({
-			cwd: thread.cwd || ctx.cwd,
+			cwd,
 			agentDir,
 			settingsManager,
 			noExtensions: true,
@@ -327,32 +596,25 @@ export class BtwChildSessionRuntime {
 		});
 		await loader.reload();
 
-		const sessionManager = SessionManager.inMemory(thread.cwd || ctx.cwd);
-		const seedMessages = buildSeedMessagesForThread(ctx, thread);
-		for (const msg of seedMessages) {
-			if (
-				msg.role === "user" ||
-				msg.role === "assistant" ||
-				msg.role === "toolResult" ||
-				msg.role === "custom" ||
-				msg.role === "bashExecution"
-			) {
-				sessionManager.appendMessage(msg);
-			} else if (msg.role === "compactionSummary" || msg.role === "branchSummary") {
-				const summary = (msg as { summary?: string }).summary;
-				if (summary) {
-					sessionManager.appendMessage({
-						role: "user",
-						content: summary,
-						timestamp: msg.timestamp,
-					});
-				}
+		let sessionManager: SessionManager;
+		if (thread.sessionEntries && thread.sessionEntries.length > 0) {
+			// Clone before passing to SessionManager.inMemory because Pi 1.9.0 assigns the array without copying
+			sessionManager = SessionManager.inMemory(cwd, undefined, structuredClone(thread.sessionEntries));
+			const outOfBand = buildOutOfBandExchangeMessages(ctx, thread, thread.sessionEntries, excludeExchangeIds);
+			for (const msg of outOfBand) {
+				appendSeedMessage(sessionManager, msg);
+			}
+		} else {
+			sessionManager = SessionManager.inMemory(cwd);
+			const seedMessages = buildSeedMessagesForThread(ctx, thread, excludeExchangeIds);
+			for (const msg of seedMessages) {
+				appendSeedMessage(sessionManager, msg);
 			}
 		}
 
 		// Register read-only tools cleanly in the child executor; declared tools stay parent-identical via context_with_system
 		const { session } = await createAgentSession({
-			cwd: thread.cwd || ctx.cwd,
+			cwd,
 			agentDir,
 			modelRuntime,
 			model,
@@ -364,13 +626,27 @@ export class BtwChildSessionRuntime {
 			sessionStartEvent: { type: "session_start", reason: "startup" },
 		});
 
-		pinChildCacheRetention(session, config.childCacheRetention);
-
 		return new BtwChildSessionRuntime(thread, session, callbacks);
 	}
 
+	getSession(): AgentSession {
+		return this.session;
+	}
+
+	exportSessionEntries(): FileEntry[] {
+		const header = this.session.sessionManager.getHeader();
+		const entries = this.session.sessionManager.getEntries();
+		return structuredClone([...(header ? [header] : []), ...entries]);
+	}
+
+	private syncSessionEntries(): void {
+		const entries = this.exportSessionEntries();
+		this.thread.sessionEntries = entries;
+		this.callbacks.onSessionEntriesChange?.(entries);
+	}
+
 	isStreaming(): boolean {
-		return this.streaming;
+		return !this.disposed && (this.streaming || this.session.isStreaming || !this.session.isIdle);
 	}
 
 	getStreamingPreview(): { text: string; thinking: string; tools: readonly BtwToolActivity[] } {
@@ -397,37 +673,110 @@ export class BtwChildSessionRuntime {
 	private finishStreaming(): void {
 		const wasStreaming = this.streaming;
 		this.streaming = false;
+		this.startingRun = false;
 		this.currentText = "";
 		this.currentThinking = "";
 		this.currentTools = [];
+		this.pendingErrorExchange = undefined;
 		if (wasStreaming) {
 			this.callbacks.onStreamEnd?.();
 		}
 	}
 
-	async prompt(text: string): Promise<void> {
-		if (this.disposed) throw new Error("BTW runtime has been disposed.");
+	private async drainPendingPromptsToActiveRun(): Promise<void> {
+		while (!this.disposed && this.session.isStreaming && this.pendingPrompts.length > 0) {
+			const next = this.pendingPrompts.shift()!;
+			try {
+				await this.session.prompt(next, { streamingBehavior: "followUp" });
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				this.callbacks.onError?.(msg);
+				if (!this.disposed && this.session.isIdle && !this.session.isStreaming && !this.startingRun) {
+					this.finishStreaming();
+				}
+				return;
+			}
+		}
+	}
+
+	private async startIdlePrompt(text: string, emitStart: boolean): Promise<void> {
+		if (this.disposed) return;
 		this.streaming = true;
+		this.startingRun = true;
 		this.currentText = "";
 		this.currentThinking = "";
 		this.currentTools = [];
-		this.callbacks.onStreamStart?.();
+		this.pendingErrorExchange = undefined;
+		if (emitStart) {
+			this.callbacks.onStreamStart?.();
+		}
+		let started = false;
 		try {
-			await this.session.prompt(text);
+			await this.session.prompt(text, {
+				streamingBehavior: "followUp",
+				preflightResult: (disposition) => {
+					this.startingRun = false;
+					if (disposition === "started") {
+						started = true;
+						void this.drainPendingPromptsToActiveRun();
+					}
+				},
+			});
 		} catch (error) {
+			this.startingRun = false;
 			const msg = error instanceof Error ? error.message : String(error);
 			this.callbacks.onError?.(msg);
-		} finally {
+			if (!this.disposed && this.session.isIdle && !this.session.isStreaming) {
+				if (!started) {
+					this.pendingPrompts = [];
+				}
+				this.finishStreaming();
+			}
+			return;
+		}
+		this.startingRun = false;
+		if (!started && !this.disposed && this.session.isIdle && !this.session.isStreaming) {
 			this.finishStreaming();
 		}
 	}
 
+	async prompt(text: string): Promise<void> {
+		if (this.disposed) throw new Error("BTW runtime has been disposed.");
+
+		// Active run in Pi: queue cleanly as followUp without disturbing live streaming state/preview
+		if (this.session.isStreaming) {
+			try {
+				await this.session.prompt(text, { streamingBehavior: "followUp" });
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				this.callbacks.onError?.(msg);
+				if (!this.disposed && this.session.isIdle && !this.session.isStreaming && !this.startingRun) {
+					this.finishStreaming();
+				}
+			}
+			return;
+		}
+
+		// Preflight in progress or non-idle session (e.g. manual compaction): buffer locally and drain on settlement
+		if (this.startingRun || !this.session.isIdle) {
+			this.pendingPrompts.push(text);
+			return;
+		}
+
+		await this.startIdlePrompt(text, true);
+	}
+
 	async abort(): Promise<void> {
-		if (!this.streaming) return;
+		if (this.disposed) return;
+		this.pendingPrompts = [];
 		try {
 			await this.session.abort();
 		} catch {
 			// Ignore abort error
+		} finally {
+			if (!this.disposed && this.session.isIdle && !this.session.isStreaming) {
+				this.finishStreaming();
+			}
 		}
 	}
 
@@ -482,11 +831,34 @@ export class BtwChildSessionRuntime {
 			const assistant = ev.message as AssistantMessage;
 			const usage = usageFromAssistant(assistant);
 			const ratio = computeCacheHitRatio(usage);
+			const text = assistantPlainText(assistant) || this.currentText.trim();
+
+			// Defer committing error assistant messages until agent_settled so auto-retry / overflow compaction can recover cleanly
+			if (assistant.stopReason === "error") {
+				const errText = text || (assistant.errorMessage ? `Error: ${assistant.errorMessage}` : "(error)");
+				this.pendingErrorExchange = {
+					id: `btw-a-${randomUUID().slice(0, 8)}`,
+					timestamp: assistant.timestamp || Date.now(),
+					role: "assistant",
+					text: errText,
+					...(this.currentThinking.trim() ? { thinking: this.currentThinking.trim() } : {}),
+					model: assistant.model,
+					provider: assistant.provider,
+					usage,
+					...(ratio !== undefined ? { cacheHitRatio: ratio } : {}),
+					...(this.currentTools.length > 0 ? { toolCalls: [...this.currentTools] } : {}),
+				};
+				this.currentText = "";
+				this.currentThinking = "";
+				this.currentTools = [];
+				return;
+			}
+
+			this.pendingErrorExchange = undefined;
 			addBtwUsage(this.thread.localUsage, usage);
 			if (ratio !== undefined) {
 				this.thread.lastCacheHitRatio = ratio;
 			}
-			const text = assistantPlainText(assistant) || this.currentText.trim();
 			// Skip emitting pure intermediate tool-call-only assistant turns as final text replies unless they carry text
 			if (assistant.stopReason === "toolUse" && !text) {
 				return;
@@ -511,14 +883,72 @@ export class BtwChildSessionRuntime {
 			return;
 		}
 
-		if (ev.type === "agent_end") {
+		if (ev.type === "turn_end") {
+			this.syncSessionEntries();
+			return;
+		}
+
+		if (ev.type === "compaction_end") {
+			this.syncSessionEntries();
+			if (
+				!this.disposed &&
+				!ev.aborted &&
+				!ev.willRetry &&
+				this.session.isIdle &&
+				!this.session.isStreaming &&
+				this.pendingPrompts.length > 0
+			) {
+				const next = this.pendingPrompts.shift()!;
+				queueMicrotask(() => {
+					if (this.disposed) return;
+					void this.startIdlePrompt(next, !this.streaming);
+				});
+			}
+			return;
+		}
+
+		if (ev.type === "agent_settled") {
+			if (this.pendingErrorExchange) {
+				const errEx = this.pendingErrorExchange;
+				this.pendingErrorExchange = undefined;
+				if (errEx.usage) {
+					addBtwUsage(this.thread.localUsage, errEx.usage);
+				}
+				if (errEx.cacheHitRatio !== undefined) {
+					this.thread.lastCacheHitRatio = errEx.cacheHitRatio;
+				}
+				this.callbacks.onTurnComplete?.(errEx);
+			}
+			this.syncSessionEntries();
+			if (ev.aborted) {
+				this.pendingPrompts = [];
+				this.finishStreaming();
+				return;
+			}
+			if (!this.disposed && this.pendingPrompts.length > 0) {
+				const next = this.pendingPrompts.shift()!;
+				queueMicrotask(() => {
+					if (this.disposed) return;
+					void this.startIdlePrompt(next, false);
+				});
+				return;
+			}
 			this.finishStreaming();
 		}
 	}
 
-	dispose(): void {
+	dispose(options?: { skipSnapshot?: boolean }): void {
 		if (this.disposed) return;
+		if (!options?.skipSnapshot) {
+			try {
+				this.syncSessionEntries();
+			} catch {
+				// Ignore snapshot error on disposal
+			}
+		}
 		this.disposed = true;
+		this.pendingPrompts = [];
+		this.pendingErrorExchange = undefined;
 		try {
 			this.unsubEvents();
 		} catch {
