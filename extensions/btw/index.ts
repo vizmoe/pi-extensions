@@ -100,6 +100,19 @@ function resolveModelSpec(ctx: ExtensionContext, spec: string): Model<Api> | und
 	return all.find((m) => m.id.toLowerCase().includes(lower) || `${m.provider}/${m.id}`.toLowerCase().includes(lower));
 }
 
+class RuntimeInitCancelledError extends Error {
+	constructor() {
+		super("BTW runtime initialization cancelled.");
+		this.name = "RuntimeInitCancelledError";
+	}
+}
+
+interface QueuedFollowUp {
+	exchangeId: string;
+	text: string;
+	resolve: () => void;
+}
+
 export default function btwExtension(pi: ExtensionAPI): void {
 	let activeCtx: ExtensionContext | undefined;
 	let config: BtwConfig = loadBtwConfig(process.cwd(), false);
@@ -111,6 +124,11 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	let parentPrefixSnapshot: BtwParentPrefixSnapshot | undefined;
 	let activeThread: BtwThreadRecord | undefined;
 	const runtimesByThreadId = new Map<string, BtwChildSessionRuntime>();
+	const pendingRuntimeInits = new Map<string, Promise<BtwChildSessionRuntime>>();
+	const runtimeGeneration = new Map<string, number>();
+	let globalRuntimeGeneration = 0;
+	const pendingFollowUpsByThreadId = new Map<string, QueuedFollowUp[]>();
+	const pendingSubmitExchangeIds = new Map<string, Set<string>>();
 	const draftsByThreadId = new Map<string, string>();
 	let activeDebate:
 		| {
@@ -126,6 +144,31 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	let statusMessage: string | undefined;
 	let statusTimer: ReturnType<typeof setTimeout> | undefined;
 	const unreadThreadIds = new Set<string>();
+
+	const ensureEnabled = (ctx: ExtensionContext): boolean => {
+		if (config.enabled) return true;
+		ctx.ui.notify("pi-btw is disabled by configuration.", "warning");
+		return false;
+	};
+
+	const getRuntimeGeneration = (threadId: string): number => runtimeGeneration.get(threadId) ?? 0;
+
+	const bumpRuntimeGeneration = (threadId: string): number => {
+		const next = (runtimeGeneration.get(threadId) ?? 0) + 1;
+		runtimeGeneration.set(threadId, next);
+		return next;
+	};
+
+	const clearPendingFollowUps = (threadId: string): void => {
+		const queued = pendingFollowUpsByThreadId.get(threadId);
+		if (queued) {
+			pendingFollowUpsByThreadId.delete(threadId);
+			for (const item of queued) {
+				item.resolve();
+			}
+		}
+		pendingSubmitExchangeIds.delete(threadId);
+	};
 
 	const getThreadDraft = (threadId: string | undefined): string => {
 		return threadId ? (draftsByThreadId.get(threadId) ?? "") : "";
@@ -161,7 +204,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			if (!rec) continue;
 			const threadRuntime = runtimesByThreadId.get(rec.id);
 			const isThreadDebating = activeDebate?.threadId === rec.id;
-			const isActiveStreaming = Boolean(threadRuntime?.isStreaming()) || isThreadDebating;
+			const isActiveStreaming =
+				Boolean(threadRuntime?.isStreaming()) || pendingRuntimeInits.has(rec.id) || isThreadDebating;
 			const isUnread = (!visible || activeThread?.id !== rec.id) && unreadThreadIds.has(rec.id);
 			const draftText =
 				visible && activeThread?.id === rec.id && activePane ? activePane.getDraft() : getThreadDraft(rec.id);
@@ -190,7 +234,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	};
 
 	const emitLedgerChanged = (ctx: ExtensionContext | undefined = activeCtx): void => {
-		if (!ctx) return;
+		if (!config.enabled || !ctx) return;
 		const snapshot = buildLedgerSnapshot(ctx.sessionManager.getSessionId());
 		pi.events.emit(BTW_LEDGER_CHANGED_EVENT, snapshot);
 	};
@@ -244,13 +288,17 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const threadRuntime = runtimesByThreadId.get(thread.id);
 		const threadDebate = activeDebate?.threadId === thread.id ? activeDebate : undefined;
 		const preview = threadRuntime?.getStreamingPreview();
-		const streaming = Boolean(threadDebate) || Boolean(threadRuntime?.isStreaming());
+		const streaming =
+			Boolean(threadDebate) || Boolean(threadRuntime?.isStreaming()) || pendingRuntimeInits.has(thread.id);
 		const streamingText = threadDebate ? threadDebate.streamingText : (preview?.text ?? "");
 		const streamingTools: readonly BtwToolActivity[] = threadDebate ? [] : (preview?.tools ?? []);
 		const orderedThreads = resolveSessionThreadOrdering(ctx, thread);
 		const idx0 = orderedThreads.findIndex((s) => s.id === thread.id);
 		const sessionThreadCount = orderedThreads.length;
 		const sessionThreadIndex = idx0 >= 0 ? idx0 + 1 : Math.max(1, sessionThreadCount);
+		const availableModels = ctx.modelRegistry.getAvailable();
+		const availableProviderCount =
+			availableModels.length > 0 ? new Set(availableModels.map((m) => m.provider)).size : 1;
 
 		return {
 			thread,
@@ -263,10 +311,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			layoutMode,
 			modelProvider: model?.provider ?? "",
 			modelId: model?.id ?? "no model",
-			availableProviderCount:
-				ctx.modelRegistry.getAvailable().length > 0
-					? new Set(ctx.modelRegistry.getAvailable().map((m) => m.provider)).size
-					: 1,
+			availableProviderCount,
 			sameModelCache,
 			sessionThreadIndex,
 			sessionThreadCount,
@@ -278,8 +323,23 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		activePane.setState(buildViewState(activeCtx, activeThread));
 	};
 
+	const refreshStreamingPreview = (threadId: string): void => {
+		if (!activePane || activeThread?.id !== threadId) return;
+		const threadDebate = activeDebate?.threadId === threadId ? activeDebate : undefined;
+		const threadRuntime = runtimesByThreadId.get(threadId);
+		const preview = threadRuntime?.getStreamingPreview();
+		activePane.updateStreamingPreview({
+			streaming: Boolean(threadDebate) || Boolean(threadRuntime?.isStreaming()) || pendingRuntimeInits.has(threadId),
+			streamingText: threadDebate ? threadDebate.streamingText : (preview?.text ?? ""),
+			streamingTools: threadDebate ? [] : (preview?.tools ?? []),
+		});
+	};
+
 	const disposeThreadRuntime = (threadId: string | undefined): void => {
 		if (!threadId) return;
+		bumpRuntimeGeneration(threadId);
+		pendingRuntimeInits.delete(threadId);
+		clearPendingFollowUps(threadId);
 		const rt = runtimesByThreadId.get(threadId);
 		if (rt) {
 			runtimesByThreadId.delete(threadId);
@@ -289,14 +349,30 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	const pruneIdleRuntimes = (keepThreadId?: string): void => {
 		for (const [id, rt] of [...runtimesByThreadId.entries()]) {
-			if (id !== keepThreadId && !rt.isStreaming()) {
-				runtimesByThreadId.delete(id);
-				rt.dispose();
+			if (
+				id !== keepThreadId &&
+				!rt.isStreaming() &&
+				!pendingRuntimeInits.has(id) &&
+				!pendingFollowUpsByThreadId.has(id)
+			) {
+				disposeThreadRuntime(id);
 			}
 		}
 	};
 
 	const disposeAllRuntimes = (): void => {
+		globalRuntimeGeneration += 1;
+		for (const id of new Set([
+			...runtimesByThreadId.keys(),
+			...pendingRuntimeInits.keys(),
+			...pendingFollowUpsByThreadId.keys(),
+		])) {
+			bumpRuntimeGeneration(id);
+			clearPendingFollowUps(id);
+		}
+		pendingRuntimeInits.clear();
+		pendingFollowUpsByThreadId.clear();
+		pendingSubmitExchangeIds.clear();
 		for (const rt of runtimesByThreadId.values()) {
 			rt.dispose();
 		}
@@ -368,7 +444,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	const ensureThread = (ctx: ExtensionContext, forceNew = false): BtwThreadRecord => {
 		const sessionId = ctx.sessionManager.getSessionId();
-		if (!forceNew && activeThread && activeThread.anchor.parentSessionId === sessionId) {
+		if (!forceNew && activeThread) {
 			return activeThread;
 		}
 		captureActivePaneDraft();
@@ -406,73 +482,130 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	const ensureChildRuntime = async (
 		ctx: ExtensionContext,
 		thread: BtwThreadRecord,
+		excludeExchangeIds?: ReadonlySet<string>,
 	): Promise<BtwChildSessionRuntime> => {
 		const existing = runtimesByThreadId.get(thread.id);
 		if (existing) {
 			return existing;
 		}
-		pruneIdleRuntimes(thread.id);
-		const model = resolveThreadModel(ctx, thread);
-		if (!model) {
-			throw new Error("No active model available for BTW. Configure a model first.");
+		const inFlight = pendingRuntimeInits.get(thread.id);
+		if (inFlight) {
+			return inFlight;
 		}
-		const thinkingLevel = resolveThreadThinking(ctx, thread);
-		const prefixForSession =
-			parentPrefixSnapshot && parentPrefixSnapshot.sessionId === thread.anchor.parentSessionId
-				? parentPrefixSnapshot
-				: undefined;
 
-		const runtime = await BtwChildSessionRuntime.create({
-			ctx,
-			thread,
-			config,
-			parentPrefix: prefixForSession,
-			model,
-			thinkingLevel,
-			callbacks: {
-				onStreamStart: () => {
-					emitLedgerChanged(ctx);
-					refreshPane();
+		const startThreadGen = getRuntimeGeneration(thread.id);
+		const startGlobalGen = globalRuntimeGeneration;
+
+		const initPromise = (async () => {
+			pruneIdleRuntimes(thread.id);
+			const model = resolveThreadModel(ctx, thread);
+			if (!model) {
+				throw new Error("No active model available for BTW. Configure a model first.");
+			}
+			const thinkingLevel = resolveThreadThinking(ctx, thread);
+			const prefixForSession =
+				parentPrefixSnapshot && parentPrefixSnapshot.sessionId === thread.anchor.parentSessionId
+					? parentPrefixSnapshot
+					: undefined;
+
+			const runtime = await BtwChildSessionRuntime.create({
+				ctx,
+				thread,
+				config,
+				parentPrefix: prefixForSession,
+				model,
+				thinkingLevel,
+				excludeExchangeIds: excludeExchangeIds ?? pendingSubmitExchangeIds.get(thread.id),
+				callbacks: {
+					onStreamStart: () => {
+						emitLedgerChanged(ctx);
+						refreshPane();
+					},
+					onStreamEnd: () => {
+						if (activeThread?.id !== thread.id && !pendingFollowUpsByThreadId.has(thread.id)) {
+							disposeThreadRuntime(thread.id);
+						}
+						emitLedgerChanged(ctx);
+						refreshPane();
+					},
+					onTextDelta: () => {
+						refreshStreamingPreview(thread.id);
+					},
+					onThinkingDelta: () => {
+						refreshStreamingPreview(thread.id);
+					},
+					onToolActivity: () => {
+						refreshStreamingPreview(thread.id);
+					},
+					onTurnComplete: (exchange) => {
+						store.appendExchange(thread.id, exchange);
+						if (!isPaneVisible() || activeThread?.id !== thread.id) {
+							unreadThreadIds.add(thread.id);
+						}
+						emitSessionUsage(ctx, thread);
+						refreshPane();
+					},
+					onSessionEntriesChange: (entries) => {
+						thread.sessionEntries = entries;
+						store.persistThread(thread);
+					},
+					onError: (errMsg) => {
+						store.appendExchange(thread.id, {
+							id: `btw-err-${randomUUID().slice(0, 8)}`,
+							timestamp: Date.now(),
+							role: "system_note",
+							text: `BTW error: ${errMsg}`,
+						});
+						emitLedgerChanged(ctx);
+						setTransientStatus(`Error: ${errMsg}`, 6_000);
+						refreshPane();
+					},
 				},
-				onStreamEnd: () => {
-					if (activeThread?.id !== thread.id) {
-						disposeThreadRuntime(thread.id);
-					}
-					emitLedgerChanged(ctx);
-					refreshPane();
-				},
-				onTextDelta: () => {
-					if (activeThread?.id === thread.id) refreshPane();
-				},
-				onThinkingDelta: () => {
-					if (activeThread?.id === thread.id) refreshPane();
-				},
-				onToolActivity: () => {
-					if (activeThread?.id === thread.id) refreshPane();
-				},
-				onTurnComplete: (exchange) => {
-					store.appendExchange(thread.id, exchange);
-					if (!isPaneVisible() || activeThread?.id !== thread.id) {
-						unreadThreadIds.add(thread.id);
-					}
-					emitSessionUsage(ctx, thread);
-					refreshPane();
-				},
-				onError: (errMsg) => {
-					store.appendExchange(thread.id, {
-						id: `btw-err-${randomUUID().slice(0, 8)}`,
-						timestamp: Date.now(),
-						role: "system_note",
-						text: `BTW error: ${errMsg}`,
-					});
-					emitLedgerChanged(ctx);
-					setTransientStatus(`Error: ${errMsg}`, 6_000);
-					refreshPane();
-				},
-			},
-		});
-		runtimesByThreadId.set(thread.id, runtime);
-		return runtime;
+			});
+
+			if (
+				getRuntimeGeneration(thread.id) !== startThreadGen ||
+				globalRuntimeGeneration !== startGlobalGen ||
+				!config.enabled
+			) {
+				runtime.dispose({ skipSnapshot: true });
+				throw new RuntimeInitCancelledError();
+			}
+
+			runtimesByThreadId.set(thread.id, runtime);
+			return runtime;
+		})();
+
+		pendingRuntimeInits.set(thread.id, initPromise);
+		void initPromise
+			.catch(() => {})
+			.finally(() => {
+				if (pendingRuntimeInits.get(thread.id) === initPromise) {
+					pendingRuntimeInits.delete(thread.id);
+				}
+			});
+		return initPromise;
+	};
+
+	const drainPendingFollowUps = (thread: BtwThreadRecord, runtime: BtwChildSessionRuntime): void => {
+		while (true) {
+			const queue = pendingFollowUpsByThreadId.get(thread.id);
+			const item = queue?.shift();
+			if (!item) {
+				if (queue && queue.length === 0) pendingFollowUpsByThreadId.delete(thread.id);
+				return;
+			}
+			const pendingIds = pendingSubmitExchangeIds.get(thread.id);
+			pendingIds?.delete(item.exchangeId);
+			if (pendingIds && pendingIds.size === 0) {
+				pendingSubmitExchangeIds.delete(thread.id);
+			}
+			if (runtimesByThreadId.get(thread.id) !== runtime) {
+				item.resolve();
+				continue;
+			}
+			void runtime.prompt(item.text).finally(item.resolve);
+		}
 	};
 
 	const sendFollowUp = async (ctx: ExtensionContext, text: string): Promise<void> => {
@@ -484,6 +617,8 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			await dispatchInlineBtwCommand(ctx, trimmed);
 			return;
 		}
+
+		if (!ensureEnabled(ctx)) return;
 
 		const thread = ensureThread(ctx);
 		const userEntry: BtwExchangeEntry = {
@@ -530,8 +665,58 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
-		const runtime = await ensureChildRuntime(ctx, thread);
-		await runtime.prompt(trimmed);
+		const existingRuntime = runtimesByThreadId.get(thread.id);
+		if (existingRuntime) {
+			await existingRuntime.prompt(trimmed);
+			return;
+		}
+
+		let pendingIds = pendingSubmitExchangeIds.get(thread.id);
+		if (!pendingIds) {
+			pendingIds = new Set<string>();
+			pendingSubmitExchangeIds.set(thread.id, pendingIds);
+		}
+		pendingIds.add(userEntry.id);
+
+		let resolveItem!: () => void;
+		const itemDone = new Promise<void>((resolve) => {
+			resolveItem = resolve;
+		});
+		let queue = pendingFollowUpsByThreadId.get(thread.id);
+		if (!queue) {
+			queue = [];
+			pendingFollowUpsByThreadId.set(thread.id, queue);
+		}
+		queue.push({ exchangeId: userEntry.id, text: trimmed, resolve: resolveItem });
+
+		if (pendingRuntimeInits.has(thread.id)) {
+			await itemDone;
+			return;
+		}
+
+		const initPromise = ensureChildRuntime(ctx, thread, pendingIds);
+		emitLedgerChanged(ctx);
+		refreshPane();
+
+		try {
+			const runtime = await initPromise;
+			drainPendingFollowUps(thread, runtime);
+		} catch (error) {
+			clearPendingFollowUps(thread.id);
+			if (!(error instanceof RuntimeInitCancelledError)) {
+				const errMsg = error instanceof Error ? error.message : String(error);
+				store.appendExchange(thread.id, {
+					id: `btw-err-${randomUUID().slice(0, 8)}`,
+					timestamp: Date.now(),
+					role: "system_note",
+					text: `BTW error: ${errMsg}`,
+				});
+				setTransientStatus(`Error: ${errMsg}`, 6_000);
+			}
+			emitLedgerChanged(ctx);
+			refreshPane();
+		}
+		await itemDone;
 	};
 
 	const runPromotion = async (ctx: ExtensionContext, rawArgs = ""): Promise<void> => {
@@ -720,11 +905,11 @@ export default function btwExtension(pi: ExtensionAPI): void {
 				callbacks: {
 					onSpeakerStart: (round, speaker) => {
 						debateState.streamingText = `[R${round} ${speaker}] thinking...`;
-						if (activeThread?.id === thread.id) refreshPane();
+						refreshStreamingPreview(thread.id);
 					},
 					onSpeakerDelta: (round, speaker, text) => {
 						debateState.streamingText = `[R${round} ${speaker}]\n${text}`;
-						if (activeThread?.id === thread.id) refreshPane();
+						refreshStreamingPreview(thread.id);
 					},
 					onSpeakerDone: (entry) => {
 						store.appendExchange(thread.id, entry);
@@ -748,10 +933,21 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	const syncDriftIncremental = async (ctx: ExtensionContext): Promise<void> => {
 		const thread = ensureThread(ctx);
+		if (thread.anchor.parentSessionId !== ctx.sessionManager.getSessionId()) {
+			setTransientStatus(
+				"This BTW thread belongs to another session; run /btw:refork to anchor to the current session.",
+				5_000,
+			);
+			return;
+		}
 		const delta = extractIncrementalParentUpdates(thread, ctx.sessionManager);
 		if (!delta) {
 			setTransientStatus("No linear main-session updates to import (or anchor is orphaned; use /btw:refork).", 4_000);
 			return;
+		}
+		if (runtimesByThreadId.has(thread.id) || pendingRuntimeInits.has(thread.id)) {
+			// Dispose first so pre-sync sessionEntries snapshot is persisted and next turn appends the sync delta at tail
+			disposeThreadRuntime(thread.id);
 		}
 		thread.anchor.lastImportedLeafId = delta.toLeafId;
 		store.appendExchange(thread.id, {
@@ -760,10 +956,6 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			role: "system_note",
 			text: delta.text,
 		});
-		if (runtimesByThreadId.has(thread.id)) {
-			// Dispose so next turn seeds cleanly with the tail-appended update
-			disposeThreadRuntime(thread.id);
-		}
 		setTransientStatus(`Imported ${delta.count} main update(s) at tail (BTW prefix kept).`, 4_000);
 		refreshPane();
 	};
@@ -872,8 +1064,16 @@ export default function btwExtension(pi: ExtensionAPI): void {
 								setTransientStatus("Debate aborted.", 3_000);
 								return;
 							}
+							if (activeThread && pendingRuntimeInits.has(activeThread.id)) {
+								disposeThreadRuntime(activeThread.id);
+								emitLedgerChanged(activeCtx);
+								setTransientStatus("BTW stream aborted.", 3_000);
+								refreshPane();
+								return;
+							}
 							const rt = activeThread ? runtimesByThreadId.get(activeThread.id) : undefined;
-							if (rt?.isStreaming()) {
+							if (rt && (rt.isStreaming() || (activeThread && pendingFollowUpsByThreadId.has(activeThread.id)))) {
+								if (activeThread) clearPendingFollowUps(activeThread.id);
 								void rt.abort();
 								setTransientStatus("BTW stream aborted.", 3_000);
 							}
@@ -986,6 +1186,12 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const spaceIdx = raw.indexOf(" ");
 		const cmd = (spaceIdx === -1 ? raw : raw.slice(0, spaceIdx)).trim().toLowerCase();
 		const args = spaceIdx === -1 ? "" : raw.slice(spaceIdx + 1).trim();
+
+		if (cmd === "/btw:close") {
+			closePane();
+			return;
+		}
+		if (!ensureEnabled(ctx)) return;
 
 		switch (cmd) {
 			case "/btw:new":
@@ -1145,6 +1351,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 
 	const handleBtwEntry = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
 		activeCtx = ctx;
+		if (!ensureEnabled(ctx)) return;
 		const trimmed = args.trim();
 		if (ctx.mode !== "tui" || !ctx.hasUI) {
 			if (!trimmed) {
@@ -1187,6 +1394,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Start a fresh BTW sidechain anchored at the current parent session leaf.",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			ensureThread(ctx, true);
 			await openOrFocusPane(ctx, { focus: true });
 			if (args.trim()) void sendFollowUp(ctx, args.trim());
@@ -1197,6 +1405,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Name and persist the current BTW thread. Usage: /btw:name <title>",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const title = args.trim();
 			if (!title) {
 				ctx.ui.notify("Usage: /btw:name <title>", "warning");
@@ -1213,6 +1422,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Persist the current ephemeral BTW thread.",
 		handler: async (_args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const thread = ensureThread(ctx);
 			store.saveThread(thread.id);
 			setTransientStatus(`Saved ${thread.title ?? thread.id}`, 3_000);
@@ -1224,6 +1434,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "List BTW threads bound to this session (pass --all for all sessions).",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const { flags, rest } = parseFlagTokens(args);
 			const all = flags.get("all") === true;
 			if (ctx.mode === "tui" && ctx.hasUI) {
@@ -1243,6 +1454,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Search BTW threads by title, anchor, or transcript content. Usage: /btw:search [--all] <query>",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const { flags, rest } = parseFlagTokens(args);
 			const all = flags.get("all") === true;
 			if (ctx.mode === "tui" && ctx.hasUI) {
@@ -1262,6 +1474,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Resume a BTW thread by ID or title. Usage: /btw:resume <id-or-name>",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const query = args.trim();
 			if (!query) {
 				await openOrFocusPane(ctx, { focus: true, openDrawer: true });
@@ -1282,6 +1495,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Delete a BTW thread without touching parent session history. Usage: /btw:delete <id-or-name>",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const query = args.trim();
 			const target = query ? store.findThread(query, ctx.sessionManager.getSessionId()) : activeThread;
 			if (!target) {
@@ -1307,6 +1521,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			"Promote current read-only BTW thread to a write-capable pi-subagents run. Usage: /btw:promote [--worktree] [--agent=worker] [goal]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			await openOrFocusPane(ctx, { focus: true });
 			void runPromotion(ctx, args);
 		},
@@ -1317,6 +1532,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			"Run multi-model cross-examination debate. Usage: /btw:debate [--models=m1,m2] [--rounds=2] [--via=direct|subagents] <topic>",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			await openOrFocusPane(ctx, { focus: true });
 			void runDebate(ctx, args);
 		},
@@ -1326,6 +1542,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Import incremental main-session updates at the tail of the BTW thread (preserves BTW prefix cache).",
 		handler: async (_args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			await syncDriftIncremental(ctx);
 		},
 	});
@@ -1334,6 +1551,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Re-anchor a fresh BTW thread from the current main session leaf.",
 		handler: async (_args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			ensureThread(ctx, true);
 			await openOrFocusPane(ctx, { focus: true });
 			setTransientStatus("Re-forked from latest main leaf.", 3_000);
@@ -1345,6 +1563,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			"Selectively reintegrate BTW output into the main editor and minimize. Usage: /btw:inject [last|summary|all]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const scope = args.trim() === "all" || args.trim() === "summary" ? (args.trim() as "all" | "summary") : "last";
 			injectToMainEditor(ctx, scope);
 		},
@@ -1354,6 +1573,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Copy BTW output to clipboard via OSC 52. Usage: /btw:copy [last|summary|all]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const scope = args.trim() === "all" || args.trim() === "summary" ? (args.trim() as "all" | "summary") : "last";
 			copyLastReply(ctx, scope);
 		},
@@ -1364,6 +1584,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			"Override the BTW-only model (cross-model crosses cache boundary). Usage: /btw:model [provider/id | reset]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const thread = ensureThread(ctx);
 			const spec = args.trim();
 			if (!spec || spec === "reset") {
@@ -1398,6 +1619,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 			"Override BTW-only thinking effort. Usage: /btw:thinking [off|minimal|low|medium|high|xhigh|max|reset]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const thread = ensureThread(ctx);
 			const val = args.trim().toLowerCase();
 			if (!val || val === "reset") {
@@ -1431,6 +1653,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		description: "Switch BTW sheet layout. Usage: /btw:layout [center|full]",
 		handler: async (args, ctx) => {
 			activeCtx = ctx;
+			if (!ensureEnabled(ctx)) return;
 			const val = args.trim().toLowerCase();
 			if (val === "center" || val === "full") {
 				layoutMode = val;
@@ -1451,6 +1674,7 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	// --- Promoted Subagent Live Lifecycle Feed ---
 
 	const unsubRpcLifecycle = rpc.onLifecycle((ev) => {
+		if (!config.enabled) return;
 		let targetThread: BtwThreadRecord | undefined;
 		if (ev.runId) {
 			if (activeThread?.promotedRunId === ev.runId) {
@@ -1510,13 +1734,13 @@ export default function btwExtension(pi: ExtensionAPI): void {
 		const reply: BtwLedgerReply = {
 			version: 1,
 			requestId: req.requestId,
-			snapshot: buildLedgerSnapshot(sessionId),
+			snapshot: config.enabled ? buildLedgerSnapshot(sessionId) : { version: 1, sessionId, threads: [] },
 		};
 		pi.events.emit(`${BTW_LEDGER_REPLY_PREFIX}${req.requestId}`, reply);
 	});
 
 	const unsubBtwOpen = pi.events.on(BTW_OPEN_EVENT, (raw: unknown) => {
-		if (!activeCtx) return;
+		if (!config.enabled || !activeCtx) return;
 		const req = raw as Partial<BtwOpenRequest> | undefined;
 		if (req?.threadId) {
 			const loaded = store.getThread(req.threadId);
@@ -1532,22 +1756,29 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		activeCtx = ctx;
 		config = loadBtwConfig(ctx.cwd, ctx.isProjectTrusted());
+		activeDebate?.controller.abort();
+		activeDebate = undefined;
+		disposeAllRuntimes();
+		overlapTracker.reset();
+		parentPrefixSnapshot = undefined;
+		unreadThreadIds.clear();
+		draftsByThreadId.clear();
+		activeThread = undefined;
+		if (!config.enabled) {
+			closePane(true);
+			return;
+		}
 		store = new BtwThreadStore({ rootDir: config.storageDir, persistEphemeral: config.persistEphemeral });
 		store.pruneEphemeral(config.ephemeralMaxAgeMs);
 		layoutMode = config.defaultLayout;
 		parentCacheTracker.setTtlMs(config.parentCacheTtlMs);
 		parentCacheTracker.touchParent();
-		overlapTracker.reset();
-		parentPrefixSnapshot = undefined;
-		unreadThreadIds.clear();
-		draftsByThreadId.clear();
-		disposeAllRuntimes();
-		activeThread = undefined;
 		pi.events.emit(BTW_LEDGER_READY_EVENT, { version: 1, sessionId: ctx.sessionManager.getSessionId() });
 		emitLedgerChanged(ctx);
 	});
 
 	pi.on("context_with_system", (event, ctx) => {
+		if (!config.enabled) return undefined;
 		activeCtx = ctx;
 		parentPrefixSnapshot = captureParentPrefixSnapshot(
 			event.messages,
@@ -1560,44 +1791,54 @@ export default function btwExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
+		if (!config.enabled) return;
 		activeCtx = ctx;
 		parentCacheTracker.touchParent();
 		refreshPane();
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
+		if (!config.enabled) return;
 		activeCtx = ctx;
 		parentCacheTracker.touchParent();
 		refreshPane();
 	});
 
 	pi.on("tool_execution_start", (event, ctx) => {
+		if (!config.enabled) return;
 		activeCtx = ctx;
 		overlapTracker.onParentToolStart(event.toolCallId, event.toolName, event.args, ctx.cwd);
 		refreshPane();
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
+		if (!config.enabled) return;
 		activeCtx = ctx;
 		overlapTracker.onParentToolEnd(event.toolCallId);
 		refreshPane();
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		if (!config.enabled) return;
 		activeCtx = ctx;
 		emitLedgerChanged(ctx);
 		refreshPane();
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
+		if (!config.enabled) return;
 		activeCtx = ctx;
 		parentCacheTracker.touchParent();
 		refreshPane();
 	});
 
 	pi.on("cache_warming_decision", (event) => {
+		if (!config.enabled) return undefined;
 		// Keep the parent prompt cache warm while the operator is active in BTW or a BTW stream runs in background
-		const anyStreaming = [...runtimesByThreadId.values()].some((rt) => rt.isStreaming()) || Boolean(activeDebate);
+		const anyStreaming =
+			[...runtimesByThreadId.values()].some((rt) => rt.isStreaming()) ||
+			pendingRuntimeInits.size > 0 ||
+			Boolean(activeDebate);
 		const btwBusy = isPaneVisible() || anyStreaming;
 		if (config.keepParentCacheWarm && btwBusy && event.action === "stop") {
 			return { action: "warm" };

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -22,7 +22,13 @@ import {
 	BtwWorkspacePane,
 	computeCenteredModalGeometry,
 } from "../extensions/btw/workspace-ui.ts";
-import { BTW_OPEN_EVENT } from "../extensions/shared/btw-protocol.ts";
+import {
+	BTW_LEDGER_READY_EVENT,
+	BTW_LEDGER_REPLY_PREFIX,
+	BTW_LEDGER_REQUEST_EVENT,
+	BTW_OPEN_EVENT,
+	type BtwLedgerReply,
+} from "../extensions/shared/btw-protocol.ts";
 import statuslineExtension from "../extensions/statusline/index.ts";
 
 function loadDarkTheme(): Theme {
@@ -1140,6 +1146,505 @@ describe("btwExtension centered modal Esc-close, slash-command workflow, and sta
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("B05: resumes a thread from parent session A while in parent session B without creating an empty thread, and guards /btw:sync", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-b05-ext-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		try {
+			const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
+			const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+			const fakePi = {
+				events: { on: () => () => {}, emit: () => {} },
+				on(ev: string, fn: (...args: unknown[]) => unknown) {
+					const arr = hooks.get(ev) ?? [];
+					arr.push(fn);
+					hooks.set(ev, arr);
+					return () => {};
+				},
+				registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+					commands.set(name, def);
+				},
+				getThinkingLevel: () => "off",
+				setThinkingLevel: () => {},
+				sendMessage: () => {},
+			};
+
+			btwExtension(fakePi as never);
+
+			let currentSessionId = "sess-A";
+			let currentLeafId = "leaf-A1";
+			let mountedPane: BtwWorkspacePane | undefined;
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 120, rows: 26, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const fakeCtx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: dir,
+				isProjectTrusted: () => false,
+				isIdle: () => true,
+				thinkingLevel: "off",
+				model: { provider: "openai", id: "gpt-5", api: "openai-responses" },
+				modelRegistry: { getAvailable: () => [], find: () => undefined },
+				sessionManager: {
+					getSessionId: () => currentSessionId,
+					getSessionFile: () => null,
+					getCwd: () => dir,
+					getLeafId: () => currentLeafId,
+					getBranch: () => [
+						{
+							id: currentLeafId,
+							type: "message",
+							parentId: null,
+							timestamp: "2026-12-06T00:00:00Z",
+							message: { role: "user", content: "session B msg", timestamp: 500 },
+						},
+					],
+					getEntries: () => [],
+					getEntry: () => undefined,
+				},
+				ui: {
+					notify: () => {},
+					onTerminalInput: () => () => {},
+					getEditorText: () => "",
+					setEditorText: () => {},
+					setFooter: () => {},
+					custom: (
+						factory: (tui: TUI, theme: Theme, kb: unknown, done: () => void) => BtwWorkspacePane,
+						opts?: { overlayOptions?: OverlayOptions; onHandle?: (h: OverlayHandle) => void },
+					) => {
+						let hidden = false;
+						const done = () => {
+							hidden = true;
+						};
+						mountedPane = factory(fakeTui, DARK_THEME, {}, done);
+						opts?.onHandle?.({
+							hide: done,
+							setHidden: (h) => {
+								hidden = h;
+							},
+							isHidden: () => hidden,
+							focus: () => {},
+							unfocus: () => {},
+							isFocused: () => !hidden,
+							getBounds: () => ({ row: 2, col: 10, width: 100, height: 18 }),
+						});
+						return new Promise<void>(() => {});
+					},
+				},
+			};
+
+			// Session A: create, populate, name, and close
+			for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+			await commands.get("btw")!.handler("", fakeCtx);
+			assert.ok(mountedPane);
+			mountedPane.getState().thread.exchanges.push({
+				id: "u-a1",
+				timestamp: 1_000,
+				role: "user",
+				text: "Saved question from Session A",
+			});
+			await commands.get("btw:name")!.handler("session-a-audit", fakeCtx);
+			const savedThreadId = mountedPane.getState().thread.id;
+			await commands.get("btw:close")!.handler("", fakeCtx);
+
+			// Switch to Session B
+			currentSessionId = "sess-B";
+			currentLeafId = "leaf-B1";
+			for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+
+			// Resume Session A's thread inside Session B -> must keep the resumed thread (NOT replace with a new empty thread!)
+			await commands.get("btw:resume")!.handler("session-a-audit", fakeCtx);
+			assert.ok(mountedPane);
+			assert.equal(mountedPane.getState().thread.id, savedThreadId);
+			assert.equal(mountedPane.getState().thread.anchor.parentSessionId, "sess-A");
+			assert.equal(mountedPane.getState().thread.exchanges.length, 1);
+
+			// Re-running /btw while the resumed foreign thread is active must STILL preserve it
+			await commands.get("btw")!.handler("", fakeCtx);
+			assert.equal(mountedPane.getState().thread.id, savedThreadId);
+
+			// Running /btw:sync on a cross-session thread must NOT corrupt lastImportedLeafId and must advise /btw:refork
+			await commands.get("btw:sync")!.handler("", fakeCtx);
+			assert.equal(mountedPane.getState().thread.anchor.lastImportedLeafId, undefined);
+			assert.match(mountedPane.getState().statusMessage ?? "", /\/btw:refork/);
+
+			for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, fakeCtx);
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("B09: enforces btw.enabled === false across commands, EventBus events, and lifecycle hooks", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-b09-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		try {
+			writeFileSync(join(dir, "settings.json"), JSON.stringify({ btw: { enabled: false } }), "utf8");
+
+			const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
+			const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+			const busMap = new Map<string, Set<(data: unknown) => void>>();
+			const emittedChannels: string[] = [];
+			const events = {
+				on(ch: string, fn: (data: unknown) => void) {
+					let s = busMap.get(ch);
+					if (!s) {
+						s = new Set();
+						busMap.set(ch, s);
+					}
+					s.add(fn);
+					return () => s?.delete(fn);
+				},
+				emit(ch: string, data: unknown) {
+					emittedChannels.push(ch);
+					for (const fn of [...(busMap.get(ch) ?? [])]) fn(data);
+				},
+			};
+
+			const fakePi = {
+				events,
+				on(ev: string, fn: (...args: unknown[]) => unknown) {
+					const arr = hooks.get(ev) ?? [];
+					arr.push(fn);
+					hooks.set(ev, arr);
+					return () => {};
+				},
+				registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+					commands.set(name, def);
+				},
+				getThinkingLevel: () => "off",
+				setThinkingLevel: () => {},
+				sendMessage: () => {},
+			};
+
+			btwExtension(fakePi as never);
+
+			let overlayMountCount = 0;
+			const notifications: Array<{ msg: string; level?: string }> = [];
+			const fakeCtx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: dir,
+				isProjectTrusted: () => false,
+				isIdle: () => true,
+				thinkingLevel: "off",
+				model: { provider: "openai", id: "gpt-5", api: "openai-responses" },
+				modelRegistry: { getAvailable: () => [], find: () => undefined },
+				sessionManager: {
+					getSessionId: () => "sess-disabled",
+					getSessionFile: () => null,
+					getCwd: () => dir,
+					getLeafId: () => "leaf-1",
+					getBranch: () => [],
+					getEntries: () => [],
+					getEntry: () => undefined,
+				},
+				ui: {
+					notify: (msg: string, level?: string) => notifications.push({ msg, level }),
+					onTerminalInput: () => () => {},
+					getEditorText: () => "",
+					setEditorText: () => {},
+					setFooter: () => {},
+					custom: () => {
+						overlayMountCount += 1;
+						return new Promise<void>(() => {});
+					},
+				},
+			};
+
+			// session_start with enabled=false must NOT emit BTW_LEDGER_READY_EVENT
+			for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+			assert.equal(emittedChannels.includes(BTW_LEDGER_READY_EVENT), false);
+
+			// All /btw* and /side commands (except /btw:close) notify disabled and never open overlay
+			for (const cmd of ["btw", "side", "btw:new", "btw:list", "btw:search", "btw:resume", "btw:sync", "btw:layout"]) {
+				notifications.length = 0;
+				await commands.get(cmd)!.handler("", fakeCtx);
+				assert.equal(overlayMountCount, 0, `Command /${cmd} must not mount overlay when disabled`);
+				assert.ok(
+					notifications.some((n) => /disabled by configuration/i.test(n.msg)),
+					`Command /${cmd} must notify disabled`,
+				);
+			}
+
+			// /btw:close stays permitted without error notification
+			notifications.length = 0;
+			await commands.get("btw:close")!.handler("", fakeCtx);
+			assert.equal(notifications.length, 0);
+
+			// BTW_OPEN_EVENT is ignored when disabled
+			events.emit(BTW_OPEN_EVENT, { version: 1 });
+			assert.equal(overlayMountCount, 0);
+
+			// BTW_LEDGER_REQUEST_EVENT replies with empty thread list
+			let ledgerReply: BtwLedgerReply | undefined;
+			events.on(`${BTW_LEDGER_REPLY_PREFIX}req-disabled`, (raw) => {
+				ledgerReply = raw as BtwLedgerReply;
+			});
+			events.emit(BTW_LEDGER_REQUEST_EVENT, { version: 1, requestId: "req-disabled", sessionId: "sess-disabled" });
+			assert.ok(ledgerReply);
+			assert.deepEqual(ledgerReply.snapshot.threads, []);
+
+			// Parent hooks short-circuit cleanly
+			const warmRes = (hooks.get("cache_warming_decision") ?? [])[0]?.({ action: "stop" }, fakeCtx);
+			assert.equal(warmRes, undefined);
+			for (const h of hooks.get("context_with_system") ?? []) h({ messages: [] }, fakeCtx);
+			for (const h of hooks.get("tool_execution_start") ?? [])
+				h({ toolCallId: "t1", toolName: "edit", args: {} }, fakeCtx);
+			for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, fakeCtx);
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("P01-btw: reuses committed exchange line cache across streaming preview updates with zero overflow/bold SGR and deduplicates getAvailable()", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-p01-"));
+		try {
+			const store = new BtwThreadStore({ rootDir: dir });
+			const thread = store.createThread({
+				title: "perf-cache-check",
+				cwd: "/repo",
+				anchor: {
+					parentSessionId: "sess-perf",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-p1",
+					forkedAtMs: 1_000,
+					parentMessageCount: 4,
+				},
+			});
+			for (let i = 0; i < 6; i++) {
+				store.appendExchange(thread.id, {
+					id: `pu-${i}`,
+					timestamp: 1_100 + i * 10,
+					role: "user",
+					text: `COMMITTED_USER_MARKER_${i}`,
+				});
+				store.appendExchange(thread.id, {
+					id: `pa-${i}`,
+					timestamp: 1_105 + i * 10,
+					role: "assistant",
+					model: "claude-sonnet-4-6",
+					text: `COMMITTED_ASSISTANT_MARKER_${i}`,
+				});
+			}
+
+			let committedFgCalls = 0;
+			let streamingFgCalls = 0;
+			const spyTheme = new Proxy(DARK_THEME, {
+				get(target, prop, receiver) {
+					if (prop === "fg") {
+						return (color: ThemeColor, text: string) => {
+							if (text.includes("COMMITTED_USER_MARKER_") || text.includes("COMMITTED_ASSISTANT_MARKER_")) {
+								committedFgCalls += 1;
+							}
+							if (text.includes("LIVE_DELTA_")) {
+								streamingFgCalls += 1;
+							}
+							return target.fg(color, text);
+						};
+					}
+					const value = Reflect.get(target, prop, receiver);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+
+			let searchCalls = 0;
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 110, rows: 26, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const pane = new BtwWorkspacePane({
+				tui: fakeTui,
+				theme: spyTheme,
+				config: DEFAULT_BTW_CONFIG,
+				overlayOptions: {},
+				initialState: {
+					thread,
+					drift: {
+						state: "aligned",
+						driftTurns: 0,
+						currentLeafId: "leaf-p1",
+						compactedAfterAnchor: false,
+						parentTouchedFiles: [],
+					},
+					parentCache: { state: "warm", remainingMs: 240_000, label: "main 4m" },
+					streaming: true,
+					streamingText: "LIVE_DELTA_1",
+					streamingTools: [],
+					layoutMode: "center",
+					modelProvider: "anthropic",
+					modelId: "claude-sonnet-4-6",
+					availableProviderCount: 2,
+					sameModelCache: true,
+				},
+				callbacks: {
+					onSubmit: () => {},
+					onAbort: () => {},
+					onClose: () => {},
+					onLayoutCycle: () => {},
+					onPromote: () => {},
+					onDebatePrompt: () => {},
+					onSyncDrift: () => {},
+					onInject: () => {},
+					onCopy: () => {},
+					onNewThread: () => {},
+					onSelectThread: () => {},
+					onRenameThread: () => {},
+					onDeleteThread: () => {},
+					searchThreads: (q, all) => {
+						searchCalls += 1;
+						return store.searchThreads(q, { parentSessionId: "sess-perf", includeAllSessions: all });
+					},
+				},
+			});
+
+			pane.focused = true;
+			// Render #1 populates the committed exchange line cache
+			const lines1 = pane.render(96);
+			assert.equal(committedFgCalls, 12, "Initial render must style all 12 committed exchanges once");
+			assert.ok(streamingFgCalls >= 1);
+
+			// Streaming preview updates must reuse cached committed lines (0 extra committed fg calls & 0 drawer searches)
+			committedFgCalls = 0;
+			streamingFgCalls = 0;
+			pane.updateStreamingPreview({
+				streaming: true,
+				streamingText: "LIVE_DELTA_1 LIVE_DELTA_2 with extra tokens streaming smoothly",
+				streamingTools: [{ id: "st-1", name: "read", status: "running", summary: "index.ts" }],
+			});
+			const lines2 = pane.render(96);
+			pane.updateStreamingPreview({
+				streaming: true,
+				streamingText: "LIVE_DELTA_1 LIVE_DELTA_2 LIVE_DELTA_3 final streaming chunk",
+				streamingTools: [{ id: "st-1", name: "read", status: "ok", summary: "index.ts" }],
+			});
+			const lines3 = pane.render(96);
+
+			assert.equal(committedFgCalls, 0, "Committed exchange lines must be reused from cache across streaming updates");
+			assert.ok(streamingFgCalls >= 2, "Active streaming tail must re-render on preview updates");
+			assert.equal(searchCalls, 0, "updateStreamingPreview must never trigger drawer searchThreads()");
+
+			for (const frame of [lines1, lines2, lines3]) {
+				for (const line of frame) {
+					const clean = line.replaceAll(CURSOR_MARKER, "");
+					assert.ok(visibleWidth(clean) <= 96, `Overflow during streaming render: ${visibleWidth(clean)}`);
+					assert.equal(/\x1b\[1m/.test(line), false, "Zero bold SGR during streaming render");
+					assert.equal(line.includes("\u2026"), false, "Zero U+2026 during streaming render");
+				}
+			}
+
+			// invalidate() clears the committed cache so next render rebuilds cleanly
+			pane.invalidate();
+			pane.render(96);
+			assert.equal(committedFgCalls, 12, "invalidate() must clear committed exchange line cache");
+
+			// Verify btwExtension deduplicates getAvailable() in buildViewState (1 call per build, not 2)
+			const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
+			const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+			const fakePi = {
+				events: { on: () => () => {}, emit: () => {} },
+				on(ev: string, fn: (...args: unknown[]) => unknown) {
+					const arr = hooks.get(ev) ?? [];
+					arr.push(fn);
+					hooks.set(ev, arr);
+					return () => {};
+				},
+				registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+					commands.set(name, def);
+				},
+				getThinkingLevel: () => "off",
+				setThinkingLevel: () => {},
+				sendMessage: () => {},
+			};
+			btwExtension(fakePi as never);
+
+			let getAvailableCalls = 0;
+			let getBranchCalls = 0;
+			let mountedPane: BtwWorkspacePane | undefined;
+			const demoModel = { provider: "openai", id: "gpt-5", api: "openai-responses" };
+			const extCtx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: dir,
+				isProjectTrusted: () => false,
+				isIdle: () => true,
+				thinkingLevel: "off",
+				model: demoModel,
+				modelRegistry: {
+					getAvailable: () => {
+						getAvailableCalls += 1;
+						return [demoModel];
+					},
+					find: () => demoModel,
+				},
+				sessionManager: {
+					getSessionId: () => "sess-p01-ext",
+					getSessionFile: () => null,
+					getCwd: () => dir,
+					getLeafId: () => "leaf-1",
+					getBranch: () => {
+						getBranchCalls += 1;
+						return [{ id: "leaf-1" }];
+					},
+					getEntries: () => [],
+					getEntry: () => undefined,
+				},
+				ui: {
+					notify: () => {},
+					onTerminalInput: () => () => {},
+					getEditorText: () => "",
+					setEditorText: () => {},
+					setFooter: () => {},
+					custom: (
+						factory: (tui: TUI, theme: Theme, kb: unknown, done: () => void) => BtwWorkspacePane,
+						opts?: { onHandle?: (h: OverlayHandle) => void },
+					) => {
+						mountedPane = factory(fakeTui, DARK_THEME, {}, () => {});
+						opts?.onHandle?.({
+							hide: () => {},
+							setHidden: () => {},
+							isHidden: () => false,
+							focus: () => {},
+							unfocus: () => {},
+							isFocused: () => true,
+							getBounds: () => ({ row: 2, col: 10, width: 100, height: 18 }),
+						});
+						return new Promise<void>(() => {});
+					},
+				},
+			};
+
+			const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+			process.env.PI_CODING_AGENT_DIR = dir;
+			try {
+				for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, extCtx);
+				getAvailableCalls = 0;
+				getBranchCalls = 0;
+				await commands.get("btw")!.handler("", extCtx);
+				assert.ok(mountedPane);
+				// Opening a fresh pane calls buildViewState once -> getAvailable() must be called ONCE (not twice!)
+				assert.equal(getAvailableCalls, 1, "buildViewState must call modelRegistry.getAvailable() only once");
+				assert.ok(getBranchCalls >= 1);
+				for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, extCtx);
+			} finally {
+				if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+				else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			}
+		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});

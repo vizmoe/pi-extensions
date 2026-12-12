@@ -1,5 +1,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { SystemMessage } from "@earendil-works/pi-ai";
+import type { FileEntry } from "@earendil-works/pi-coding-agent";
 
 export type BtwLayoutMode = "center" | "full";
 export type BtwThreadMode = "readonly" | "promoted" | "debate";
@@ -89,6 +90,8 @@ export interface BtwThreadRecord {
 	/** Most recent prompt cache hit ratio in [0, 1]. */
 	lastCacheHitRatio?: number;
 	exchanges: BtwExchangeEntry[];
+	/** Canonical Pi SessionManager entries (header + entries) for lossless re-hydration across restarts. */
+	sessionEntries?: FileEntry[];
 }
 
 export interface BtwThreadSummary {
