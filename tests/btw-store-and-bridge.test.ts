@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	unlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -371,6 +380,171 @@ describe("BtwThreadStore tree anchoring, search, drift, and incremental updates"
 				threads: Record<string, Record<string, unknown>>;
 			};
 			assert.equal("sessionEntries" in rawIndex.threads["btw-orphan"]!, false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("doctor() diagnoses and repairs orphans, v1->v2 migration, stale locks/temps, and reports corrupt files without deleting user data", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-doctor-"));
+		try {
+			const store = new BtwThreadStore({ rootDir: dir, persistEphemeral: true });
+			// 1. Create a normal v2 thread first
+			const clean = store.createThread({
+				id: "btw-clean-v2",
+				title: "clean-v2",
+				cwd: "/repo",
+				nowMs: 1_000,
+				anchor: {
+					parentSessionId: "sess-doc",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-1",
+					forkedAtMs: 1_000,
+					parentMessageCount: 1,
+				},
+			});
+			assert.equal(clean.version, 1);
+			assert.equal(clean.schemaVersion, 2);
+
+			// Clean store check reports zero issues and does not rebuild index
+			const cleanReport = store.doctor({ repair: true });
+			assert.equal(cleanReport.validThreads, 1);
+			assert.deepEqual(cleanReport.repairedOrphans, []);
+			assert.deepEqual(cleanReport.migratedThreads, []);
+			assert.deepEqual(cleanReport.corruptedFiles, []);
+			assert.deepEqual(cleanReport.cleanedStaleLocks, []);
+			assert.deepEqual(cleanReport.cleanedTempFiles, []);
+			assert.equal(cleanReport.indexRebuilt, false);
+
+			// 2. Inject:
+			//    - legacy v1 thread missing schemaVersion & localUsage (orphan: not in index.json)
+			//    - malformed JSON file (must never be deleted!)
+			//    - invalid schema JSON file (must never be deleted!)
+			//    - stale index.lock + stale index.lock.reclaim
+			//    - stale root .tmp + stale subdir .tmp + fresh subdir .tmp (must stay untouched!)
+			const legacyDir = join(dir, "sess-legacy");
+			mkdirSync(legacyDir, { recursive: true });
+			const legacyPath = join(legacyDir, "btw-legacy-v1.json");
+			writeFileSync(
+				legacyPath,
+				JSON.stringify({
+					version: 1,
+					id: "btw-legacy-v1",
+					title: "legacy-v1-thread",
+					lifecycle: "saved",
+					mode: "readonly",
+					cwd: "/repo",
+					createdAtMs: 2_000,
+					updatedAtMs: 2_100,
+					anchor: {
+						parentSessionId: "sess-legacy",
+						parentSessionFile: null,
+						anchorLeafId: "leaf-old",
+						forkedAtMs: 2_000,
+						parentMessageCount: 2,
+					},
+					exchanges: [{ id: "ex-1", timestamp: 2_050, role: "user", text: "Legacy v1 prompt" }],
+				}),
+				"utf8",
+			);
+
+			const badJsonPath = join(legacyDir, "btw-corrupt-syntax.json");
+			writeFileSync(badJsonPath, "{broken-json", "utf8");
+
+			const badSchemaPath = join(legacyDir, "btw-corrupt-schema.json");
+			writeFileSync(badSchemaPath, JSON.stringify({ version: 1, id: "", exchanges: "nope" }), "utf8");
+
+			const staleLockPath = join(dir, "index.lock");
+			writeFileSync(
+				staleLockPath,
+				JSON.stringify({ pid: 999_999, token: "stale001", expiresAtMs: Date.now() - 10_000 }),
+				"utf8",
+			);
+			const staleReclaimPath = join(dir, "index.lock.reclaim");
+			writeFileSync(staleReclaimPath, "999999\n", "utf8");
+
+			const staleRootTmp = join(dir, "index.json.999.stale.tmp");
+			writeFileSync(staleRootTmp, "{partial", "utf8");
+			const staleSubTmp = join(legacyDir, "btw-x.json.999.stale.tmp");
+			writeFileSync(staleSubTmp, "{partial", "utf8");
+			const freshSubTmp = join(legacyDir, "btw-active.json.1.fresh.tmp");
+			writeFileSync(freshSubTmp, "{in-progress", "utf8");
+
+			const oldTime = new Date(Date.now() - 60_000);
+			utimesSync(staleReclaimPath, oldTime, oldTime);
+			utimesSync(staleRootTmp, oldTime, oldTime);
+			utimesSync(staleSubTmp, oldTime, oldTime);
+
+			// 3. Dry-run doctor({ repair: false }): detects EVERY issue without mutating disk!
+			const dryReport = store.doctor({ repair: false });
+			assert.equal(dryReport.rootDir, dir);
+			assert.equal(dryReport.validThreads, 2);
+			assert.deepEqual(dryReport.repairedOrphans, ["btw-legacy-v1"]);
+			assert.deepEqual(dryReport.migratedThreads, ["btw-legacy-v1"]);
+			assert.equal(dryReport.corruptedFiles.length, 2);
+			assert.ok(dryReport.corruptedFiles.some((c) => c.path === badJsonPath && /invalid JSON/i.test(c.reason)));
+			assert.ok(dryReport.corruptedFiles.some((c) => c.path === badSchemaPath && /invalid schema/i.test(c.reason)));
+			assert.deepEqual(new Set(dryReport.cleanedStaleLocks), new Set([staleLockPath, staleReclaimPath]));
+			assert.deepEqual(new Set(dryReport.cleanedTempFiles), new Set([staleRootTmp, staleSubTmp]));
+			assert.equal(dryReport.indexRebuilt, false);
+
+			// Confirm zero disk mutations during dry-run
+			assert.equal(existsSync(staleLockPath), true);
+			assert.equal(existsSync(staleReclaimPath), true);
+			assert.equal(existsSync(staleRootTmp), true);
+			assert.equal(existsSync(staleSubTmp), true);
+			assert.equal(existsSync(freshSubTmp), true);
+			const legacyBefore = JSON.parse(readFileSync(legacyPath, "utf8")) as Record<string, unknown>;
+			assert.equal(legacyBefore.schemaVersion, undefined);
+			assert.equal(legacyBefore.localUsage, undefined);
+
+			// 4. Repair run doctor({ repair: true }): cleans stale files, migrates v1->v2, rebuilds index, preserves corrupt files!
+			const repairReport = store.doctor({ repair: true });
+			assert.equal(repairReport.validThreads, 2);
+			assert.deepEqual(repairReport.repairedOrphans, ["btw-legacy-v1"]);
+			assert.deepEqual(repairReport.migratedThreads, ["btw-legacy-v1"]);
+			assert.equal(repairReport.corruptedFiles.length, 2);
+			assert.deepEqual(new Set(repairReport.cleanedStaleLocks), new Set([staleLockPath, staleReclaimPath]));
+			assert.deepEqual(new Set(repairReport.cleanedTempFiles), new Set([staleRootTmp, staleSubTmp]));
+			assert.equal(repairReport.indexRebuilt, true);
+
+			// Verify disk mutations & safety invariants
+			assert.equal(existsSync(staleLockPath), false, "Stale index.lock must be cleaned");
+			assert.equal(existsSync(staleReclaimPath), false, "Stale index.lock.reclaim must be cleaned");
+			assert.equal(existsSync(staleRootTmp), false, "Stale root .tmp must be cleaned");
+			assert.equal(existsSync(staleSubTmp), false, "Stale subdir .tmp must be cleaned");
+			assert.equal(existsSync(freshSubTmp), true, "Fresh .tmp file must NOT be deleted");
+			assert.equal(existsSync(badJsonPath), true, "Corrupted user JSON file must NEVER be deleted");
+			assert.equal(existsSync(badSchemaPath), true, "Invalid schema user JSON file must NEVER be deleted");
+
+			const legacyAfter = JSON.parse(readFileSync(legacyPath, "utf8")) as Record<string, unknown>;
+			assert.equal(legacyAfter.version, 1, "Must keep version: 1 for backward compatibility");
+			assert.equal(legacyAfter.schemaVersion, 2, "Must migrate legacy file to schemaVersion: 2");
+			assert.deepEqual(legacyAfter.localUsage, {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: 0,
+				turns: 0,
+			});
+
+			// Fresh store immediately finds migrated orphan in rebuilt index.json
+			const freshStore = new BtwThreadStore({ rootDir: dir, persistEphemeral: true });
+			const loadedLegacy = freshStore.getThread("btw-legacy-v1");
+			assert.ok(loadedLegacy);
+			assert.equal(loadedLegacy.schemaVersion, 2);
+			assert.equal(loadedLegacy.title, "legacy-v1-thread");
+
+			// Follow-up check sees zero orphans, zero migrations, zero stale locks/temps (still reports preserved corrupt files)
+			const afterReport = freshStore.doctor({ repair: false });
+			assert.equal(afterReport.validThreads, 2);
+			assert.deepEqual(afterReport.repairedOrphans, []);
+			assert.deepEqual(afterReport.migratedThreads, []);
+			assert.deepEqual(afterReport.cleanedStaleLocks, []);
+			assert.deepEqual(afterReport.cleanedTempFiles, []);
+			assert.equal(afterReport.corruptedFiles.length, 2);
+			assert.equal(afterReport.indexRebuilt, false);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

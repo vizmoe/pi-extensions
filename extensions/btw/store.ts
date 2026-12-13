@@ -26,10 +26,12 @@ import {
 	type BtwExchangeEntry,
 	type BtwModelRef,
 	type BtwSearchResult,
+	type BtwStoreDoctorReport,
 	type BtwThreadLifecycle,
 	type BtwThreadMode,
 	type BtwThreadRecord,
 	type BtwThreadSummary,
+	type BtwUsageTotals,
 	emptyBtwUsage,
 	truncateAscii,
 } from "./types.ts";
@@ -91,6 +93,15 @@ function readJsonSafe<T>(filePath: string): T | undefined {
 	}
 }
 
+function readJsonResult(filePath: string): { ok: true; value: unknown } | { ok: false; reason: string } {
+	try {
+		return { ok: true, value: JSON.parse(readFileSync(filePath, "utf8")) };
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return { ok: false, reason: `invalid JSON: ${msg}` };
+	}
+}
+
 function statSignature(filePath: string): FileStatSignature | undefined {
 	try {
 		const st = statSync(filePath, { bigint: true });
@@ -123,19 +134,176 @@ function isValidIndexFile(raw: unknown): raw is StoreIndexFile {
 	return rec.version === 1 && rec.threads !== null && typeof rec.threads === "object" && !Array.isArray(rec.threads);
 }
 
-function isValidThreadRecord(raw: unknown): raw is BtwThreadRecord {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+function validateThreadRecord(raw: unknown): { ok: true; record: BtwThreadRecord } | { ok: false; reason: string } {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, reason: "invalid schema: root is not an object" };
+	}
 	const rec = raw as Record<string, unknown>;
+	if (rec.version !== 1) {
+		return { ok: false, reason: `invalid schema: unsupported version ${String(rec.version)}` };
+	}
+	if (rec.schemaVersion !== undefined && rec.schemaVersion !== 1 && rec.schemaVersion !== 2) {
+		return { ok: false, reason: `invalid schema: unsupported schemaVersion ${String(rec.schemaVersion)}` };
+	}
+	if (typeof rec.id !== "string" || rec.id.length === 0) {
+		return { ok: false, reason: "invalid schema: missing or empty id" };
+	}
 	const anchor = rec.anchor as Record<string, unknown> | undefined;
-	return (
-		rec.version === 1 &&
-		typeof rec.id === "string" &&
-		rec.id.length > 0 &&
-		anchor !== null &&
-		typeof anchor === "object" &&
-		typeof anchor.parentSessionId === "string" &&
-		Array.isArray(rec.exchanges)
-	);
+	if (!anchor || typeof anchor !== "object" || Array.isArray(anchor) || typeof anchor.parentSessionId !== "string") {
+		return { ok: false, reason: "invalid schema: missing anchor.parentSessionId" };
+	}
+	if (!Array.isArray(rec.exchanges)) {
+		return { ok: false, reason: "invalid schema: exchanges is not an array" };
+	}
+	return { ok: true, record: raw as BtwThreadRecord };
+}
+
+function isValidThreadRecord(raw: unknown): raw is BtwThreadRecord {
+	return validateThreadRecord(raw).ok;
+}
+
+function normalizeUsageTotals(raw: unknown): { usage: BtwUsageTotals; changed: boolean } {
+	const base = emptyBtwUsage();
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return { usage: base, changed: true };
+	}
+	const rec = raw as Record<string, unknown>;
+	let changed = false;
+	const pick = (key: keyof BtwUsageTotals): number => {
+		const val = rec[key];
+		if (typeof val === "number" && Number.isFinite(val) && val >= 0) return val;
+		changed = true;
+		return 0;
+	};
+	const usage: BtwUsageTotals = {
+		input: pick("input"),
+		output: pick("output"),
+		cacheRead: pick("cacheRead"),
+		cacheWrite: pick("cacheWrite"),
+		cost: pick("cost"),
+		turns: pick("turns"),
+	};
+	return { usage, changed };
+}
+
+function normalizeThreadRecord(
+	record: BtwThreadRecord,
+	options: { upgradeSchemaVersion?: boolean } = {},
+): { normalized: BtwThreadRecord; migrated: boolean } {
+	const upgradeSchemaVersion = options.upgradeSchemaVersion ?? true;
+	let migrated = false;
+
+	const raw = record as unknown as Record<string, unknown>;
+	const rawAnchor = record.anchor as unknown as Record<string, unknown>;
+	const { usage: localUsage, changed: usageChanged } = normalizeUsageTotals(raw.localUsage);
+	if (usageChanged) migrated = true;
+
+	const validLifecycle = raw.lifecycle === "ephemeral" || raw.lifecycle === "saved" || raw.lifecycle === "promoted";
+	const lifecycle: BtwThreadLifecycle = validLifecycle
+		? (raw.lifecycle as BtwThreadLifecycle)
+		: record.promotedRunId
+			? "promoted"
+			: "saved";
+	if (!validLifecycle) migrated = true;
+
+	const validMode = raw.mode === "readonly" || raw.mode === "promoted" || raw.mode === "debate";
+	const mode: BtwThreadMode = validMode ? (raw.mode as BtwThreadMode) : record.promotedRunId ? "promoted" : "readonly";
+	if (!validMode) migrated = true;
+
+	const cwd = typeof raw.cwd === "string" ? raw.cwd : "";
+	if (typeof raw.cwd !== "string") migrated = true;
+
+	const fallbackTs =
+		typeof rawAnchor.forkedAtMs === "number" && Number.isFinite(rawAnchor.forkedAtMs)
+			? rawAnchor.forkedAtMs
+			: Date.now();
+	const createdAtMs =
+		typeof raw.createdAtMs === "number" && Number.isFinite(raw.createdAtMs) ? raw.createdAtMs : fallbackTs;
+	if (createdAtMs !== raw.createdAtMs) migrated = true;
+
+	const updatedAtMs =
+		typeof raw.updatedAtMs === "number" && Number.isFinite(raw.updatedAtMs) ? raw.updatedAtMs : createdAtMs;
+	if (updatedAtMs !== raw.updatedAtMs) migrated = true;
+
+	const parentSessionFile =
+		typeof rawAnchor.parentSessionFile === "string" || rawAnchor.parentSessionFile === null
+			? rawAnchor.parentSessionFile
+			: null;
+	if (parentSessionFile !== rawAnchor.parentSessionFile) migrated = true;
+
+	const anchorLeafId =
+		typeof rawAnchor.anchorLeafId === "string" || rawAnchor.anchorLeafId === null ? rawAnchor.anchorLeafId : null;
+	if (anchorLeafId !== rawAnchor.anchorLeafId) migrated = true;
+
+	const forkedAtMs =
+		typeof rawAnchor.forkedAtMs === "number" && Number.isFinite(rawAnchor.forkedAtMs)
+			? rawAnchor.forkedAtMs
+			: createdAtMs;
+	if (forkedAtMs !== rawAnchor.forkedAtMs) migrated = true;
+
+	const parentMessageCount =
+		typeof rawAnchor.parentMessageCount === "number" && Number.isFinite(rawAnchor.parentMessageCount)
+			? rawAnchor.parentMessageCount
+			: 0;
+	if (parentMessageCount !== rawAnchor.parentMessageCount) migrated = true;
+
+	if (upgradeSchemaVersion && record.schemaVersion !== 2) {
+		migrated = true;
+	}
+
+	if (!migrated) {
+		return { normalized: record, migrated: false };
+	}
+
+	const normalized: BtwThreadRecord = {
+		...record,
+		version: 1,
+		...(upgradeSchemaVersion ? { schemaVersion: 2 as const } : {}),
+		lifecycle,
+		mode,
+		cwd,
+		createdAtMs,
+		updatedAtMs,
+		anchor: {
+			...record.anchor,
+			parentSessionFile,
+			anchorLeafId,
+			forkedAtMs,
+			parentMessageCount,
+		},
+		localUsage,
+	};
+	return { normalized, migrated: true };
+}
+
+function isStaleLockFile(lockPath: string, nowMs: number): boolean {
+	if (lockPath.endsWith(".reclaim")) {
+		try {
+			const st = statSync(lockPath);
+			return nowMs - st.mtimeMs > INDEX_LOCK_TTL_MS;
+		} catch {
+			return false;
+		}
+	}
+	const payload = readLockPayload(lockPath);
+	if (payload) {
+		return nowMs > payload.expiresAtMs;
+	}
+	try {
+		const st = statSync(lockPath);
+		return nowMs - st.mtimeMs > INDEX_LOCK_TTL_MS;
+	} catch {
+		return false;
+	}
+}
+
+function isStaleTempFile(filePath: string, nowMs: number): boolean {
+	try {
+		const st = statSync(filePath);
+		return nowMs - st.mtimeMs > INDEX_LOCK_TTL_MS;
+	} catch {
+		return false;
+	}
 }
 
 function readLockPayload(lockPath: string): IndexLockPayload | undefined {
@@ -520,6 +688,7 @@ export class BtwThreadStore {
 		const lifecycle: BtwThreadLifecycle = input.lifecycle ?? (input.title?.trim() ? "saved" : "ephemeral");
 		const record: BtwThreadRecord = {
 			version: 1,
+			schemaVersion: 2,
 			id,
 			...(input.title?.trim() ? { title: input.title.trim() } : {}),
 			lifecycle,
@@ -540,6 +709,9 @@ export class BtwThreadStore {
 	}
 
 	persistThread(thread: BtwThreadRecord): void {
+		thread.schemaVersion = 2;
+		const { usage } = normalizeUsageTotals(thread.localUsage);
+		thread.localUsage = usage;
 		this.memory.set(thread.id, thread);
 		if (!this.shouldPersist(thread)) return;
 		const filePath = this.threadFilePath(thread.anchor.parentSessionId, thread.id);
@@ -619,8 +791,9 @@ export class BtwThreadStore {
 		if (!summary) return undefined;
 		const loaded = readJsonSafe<unknown>(this.threadFilePath(summary.parentSessionId, threadId));
 		if (isValidThreadRecord(loaded)) {
-			this.memory.set(loaded.id, loaded);
-			return loaded;
+			const { normalized } = normalizeThreadRecord(loaded, { upgradeSchemaVersion: false });
+			this.memory.set(normalized.id, normalized);
+			return normalized;
 		}
 		// Thread file vanished or corrupted on disk; reconcile index so stale entry is pruned
 		this.reconcileIndex();
@@ -847,6 +1020,181 @@ export class BtwThreadStore {
 			}
 		}
 		return cleared;
+	}
+
+	/**
+	 * Scan the store directory for stale locks/temp files, corrupted thread/index JSON,
+	 * v1 records needing schemaVersion 2 migration, and orphaned thread files missing from `index.json`.
+	 * Never deletes corrupted user thread files.
+	 */
+	doctor(options: { repair?: boolean; nowMs?: number } = {}): BtwStoreDoctorReport {
+		const repair = options.repair ?? true;
+		const nowMs = options.nowMs ?? Date.now();
+		const report: BtwStoreDoctorReport = {
+			rootDir: this.rootDir,
+			scannedFiles: 0,
+			validThreads: 0,
+			repairedOrphans: [],
+			migratedThreads: [],
+			corruptedFiles: [],
+			cleanedStaleLocks: [],
+			cleanedTempFiles: [],
+			indexRebuilt: false,
+		};
+		if (!existsSync(this.rootDir)) {
+			return report;
+		}
+
+		let rootEntries: Array<{ isDirectory(): boolean; isFile(): boolean; name: string }>;
+		try {
+			rootEntries = readdirSync(this.rootDir, { withFileTypes: true });
+		} catch {
+			return report;
+		}
+
+		// 1. Inspect root-level lock & temp files first so stale locks never block index repair
+		const sessionDirs: string[] = [];
+		for (const entry of rootEntries) {
+			const fullPath = join(this.rootDir, entry.name);
+			if (entry.isDirectory()) {
+				sessionDirs.push(entry.name);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+
+			if (entry.name === "index.lock" || entry.name === "index.lock.reclaim") {
+				report.scannedFiles += 1;
+				if (isStaleLockFile(fullPath, nowMs)) {
+					report.cleanedStaleLocks.push(fullPath);
+					if (repair && isStaleLockFile(fullPath, nowMs)) {
+						try {
+							unlinkSync(fullPath);
+						} catch {
+							// Ignore race on lock cleanup
+						}
+					}
+				}
+				continue;
+			}
+
+			if (entry.name.endsWith(".tmp")) {
+				report.scannedFiles += 1;
+				if (isStaleTempFile(fullPath, nowMs)) {
+					report.cleanedTempFiles.push(fullPath);
+					if (repair) {
+						try {
+							unlinkSync(fullPath);
+						} catch {
+							// Ignore race on temp cleanup
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Inspect existing index.json
+		const idxPath = this.indexPath();
+		let existingIndex: StoreIndexFile | undefined;
+		let indexCorrupt = false;
+		if (existsSync(idxPath)) {
+			report.scannedFiles += 1;
+			const parsedIdx = readJsonResult(idxPath);
+			if (!parsedIdx.ok) {
+				indexCorrupt = true;
+				report.corruptedFiles.push({ path: idxPath, reason: parsedIdx.reason });
+			} else if (!isValidIndexFile(parsedIdx.value)) {
+				indexCorrupt = true;
+				report.corruptedFiles.push({ path: idxPath, reason: "invalid index schema" });
+			} else {
+				existingIndex = { version: 1, threads: { ...parsedIdx.value.threads } };
+			}
+		}
+
+		// 3. Scan every session subdirectory for thread JSONs & leftover temp files
+		const diskThreads: Record<string, BtwThreadSummary> = {};
+		for (const dirName of sessionDirs) {
+			const sessionDir = join(this.rootDir, dirName);
+			let files: Array<{ isFile(): boolean; name: string }>;
+			try {
+				files = readdirSync(sessionDir, { withFileTypes: true });
+			} catch {
+				continue;
+			}
+			for (const fileEntry of files) {
+				if (!fileEntry.isFile()) continue;
+				const name = fileEntry.name;
+				const filePath = join(sessionDir, name);
+
+				if (name.endsWith(".tmp")) {
+					report.scannedFiles += 1;
+					if (isStaleTempFile(filePath, nowMs)) {
+						report.cleanedTempFiles.push(filePath);
+						if (repair) {
+							try {
+								unlinkSync(filePath);
+							} catch {
+								// Ignore race on temp cleanup
+							}
+						}
+					}
+					continue;
+				}
+
+				if (!name.endsWith(".json")) continue;
+				report.scannedFiles += 1;
+
+				const parsed = readJsonResult(filePath);
+				if (!parsed.ok) {
+					report.corruptedFiles.push({ path: filePath, reason: parsed.reason });
+					continue;
+				}
+				const validated = validateThreadRecord(parsed.value);
+				if (!validated.ok) {
+					report.corruptedFiles.push({ path: filePath, reason: validated.reason });
+					continue;
+				}
+
+				report.validThreads += 1;
+				const { normalized, migrated } = normalizeThreadRecord(validated.record, { upgradeSchemaVersion: true });
+				if (migrated) {
+					report.migratedThreads.push(normalized.id);
+					if (repair) {
+						atomicWriteJson(filePath, normalized);
+						if (this.memory.has(normalized.id)) {
+							this.memory.set(normalized.id, normalized);
+						}
+					}
+				}
+
+				diskThreads[normalized.id] = summarizeThread(normalized);
+				if (!existingIndex || !(normalized.id in existingIndex.threads)) {
+					report.repairedOrphans.push(normalized.id);
+				}
+			}
+		}
+
+		// 4. Rebuild index.json atomically under index.lock when repair is true and any repair/corruption/orphan occurred
+		const hasStaleIndexEntries = existingIndex
+			? Object.keys(existingIndex.threads).some((id) => !(id in diskThreads))
+			: false;
+		const needsIndexRebuild =
+			indexCorrupt ||
+			(!existingIndex && Object.keys(diskThreads).length > 0) ||
+			report.repairedOrphans.length > 0 ||
+			report.migratedThreads.length > 0 ||
+			report.corruptedFiles.length > 0 ||
+			hasStaleIndexEntries;
+
+		if (repair && needsIndexRebuild) {
+			this.withIndexLock(() => {
+				const rebuilt = this.scanDiskThreads();
+				atomicWriteJson(this.indexPath(), rebuilt);
+				this.updateCacheState(rebuilt);
+			});
+			report.indexRebuilt = true;
+		}
+
+		return report;
 	}
 
 	/** Remove entire store directory (intended for isolated test cleanup). */
