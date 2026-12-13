@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import vm from "node:vm";
-import { buildGlimpseHtml, parseGlimpseGuestMessage, safeJsonForScript } from "../extensions/interview/glimpse-html.ts";
-import { MAX_TEXT_LENGTH, normalizeInterviewRequest } from "../extensions/interview/schema.ts";
+import {
+	buildGlimpseHtml,
+	parseGlimpseGuestMessage,
+	safeJsonForScript,
+	sanitizeIncomingAttachment,
+	validateIncomingAttachment,
+} from "../extensions/interview/glimpse-html.ts";
+import {
+	MAX_ATTACHMENT_BYTES,
+	MAX_TEXT_LENGTH,
+	MAX_TOTAL_ATTACHMENT_BYTES,
+	normalizeInterviewRequest,
+} from "../extensions/interview/schema.ts";
 import { createInitialModel, reduceInterview } from "../extensions/interview/state.ts";
 
 describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", () => {
@@ -661,5 +672,456 @@ describe("Glimpse WebView CSP isolation and Host-Guest message sanitization", ()
 		assert.equal(debouncedSent[1]!.type, "sync");
 		assert.equal((debouncedSent[1]!.drafts as Record<string, Record<string, unknown>>).q_single?.note, "abc");
 		assert.equal(debouncedSent[2]!.type, "cancel");
+	});
+
+	it("handles Web POST/DELETE /api/attachments ID-ref flow, transient 503 retry with backoff, 409 conflict adoption, and budget guard in guest VM", async () => {
+		const req = normalizeInterviewRequest({
+			title: "Web Protocol Guest VM",
+			questions: [
+				{
+					id: "q_single",
+					type: "single",
+					label: "Single",
+					question: "Pick one?",
+					options: [
+						{ label: "Alpha", value: "a" },
+						{ label: "Beta", value: "b" },
+					],
+				},
+				{
+					id: "q_text",
+					type: "text",
+					label: "Notes",
+					question: "Extra details?",
+				},
+			],
+		});
+
+		// Unit checks on sanitizeIncomingAttachment / validateIncomingAttachment / parseGlimpseGuestMessage baseRevision & attachmentIds
+		const tinyB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+		const generatedAtt = sanitizeIncomingAttachment({ name: "shot.png", mimeType: "image/png", data: tinyB64 });
+		assert.ok(generatedAtt?.id.startsWith("att-") && generatedAtt.bytes === 68);
+		const over2MiB = validateIncomingAttachment({
+			name: "huge.png",
+			mimeType: "image/png",
+			data: Buffer.alloc(MAX_ATTACHMENT_BYTES + 64, 0x11).toString("base64"),
+		});
+		assert.equal(over2MiB.ok, false);
+		if (!over2MiB.ok) assert.equal(over2MiB.status, 413);
+
+		const parsedBaseRev = parseGlimpseGuestMessage(
+			{
+				v: 1,
+				type: "sync",
+				baseRevision: 4,
+				drafts: {
+					q_single: { singleSelected: "a", attachmentIds: ["id-1", "id-1", "id-2", "", 123] },
+				},
+			},
+			req,
+		);
+		assert.ok(parsedBaseRev && parsedBaseRev.type === "sync");
+		assert.equal(parsedBaseRev.baseRevision, 4);
+		assert.deepEqual(parsedBaseRev.drafts.q_single?.attachmentIds, ["id-1", "id-2"]);
+
+		const invalidBaseRev = parseGlimpseGuestMessage({ v: 1, type: "sync", baseRevision: -3, drafts: {} }, req);
+		assert.ok(invalidBaseRev && invalidBaseRev.type === "sync");
+		assert.equal(invalidBaseRev.baseRevision, undefined);
+
+		const model = createInitialModel(req, { webAvailable: true });
+		const { html } = buildGlimpseHtml(model, { transport: "web", webToken: "tok-vm" });
+		const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+		assert.ok(scriptMatch?.[1]);
+
+		const listeners = new Map<string, Array<(ev: unknown) => void>>();
+		interface VmNode {
+			tag: string;
+			className: string;
+			textContent: string;
+			value: string;
+			hidden: boolean;
+			dataset: Record<string, string>;
+			style: Record<string, string>;
+			children: VmNode[];
+			classList: { toggle(): void; add(): void; remove(): void };
+			setAttribute(): void;
+			appendChild(child: VmNode): VmNode;
+			focus(): void;
+			querySelector(): VmNode | null;
+			closest?(sel: string): VmNode | null;
+		}
+		const makeNode = (tag = "div"): VmNode => {
+			const node: VmNode = {
+				tag,
+				className: "",
+				textContent: "",
+				value: "",
+				hidden: false,
+				dataset: {},
+				style: {},
+				children: [],
+				classList: { toggle() {}, add() {}, remove() {} },
+				setAttribute() {},
+				appendChild(child: VmNode) {
+					node.children.push(child);
+					return child;
+				},
+				focus() {},
+				querySelector() {
+					return null;
+				},
+				closest(sel: string) {
+					if (sel === "[data-action]" && node.dataset.action) return node;
+					return null;
+				},
+			};
+			return node;
+		};
+
+		const syncErrorBanner = makeNode("div");
+		syncErrorBanner.hidden = true;
+		const settledBanner = makeNode("div");
+		settledBanner.hidden = true;
+		const nodes = new Map<string, VmNode>([
+			["hdr-title", makeNode("h1")],
+			["hdr-desc", makeNode("p")],
+			["questions-root", makeNode("main")],
+			["sync-error-banner", syncErrorBanner],
+			["settled-banner", settledBanner],
+			["app", makeNode("div")],
+		]);
+
+		const fetchCalls: Array<{
+			url: string;
+			method: string;
+			headers: Record<string, string>;
+			body?: Record<string, unknown>;
+			resolve: (res: unknown) => void;
+			reject: (err: Error) => void;
+		}> = [];
+		const scheduledTimers: Array<{ id: number; ms: number; fn: () => void }> = [];
+		let nextTimerId = 1;
+
+		class FakeFileReader {
+			result: string | null = null;
+			onload: (() => void) | null = null;
+			readAsDataURL(file: { _b64: string; type: string }) {
+				this.result = `data:${file.type};base64,${file._b64}`;
+				this.onload?.();
+			}
+		}
+
+		class FakeEventSource {
+			addEventListener() {}
+			close() {}
+		}
+
+		const sandbox = {
+			window: {} as Record<string, unknown>,
+			document: {
+				activeElement: null,
+				getElementById(id: string) {
+					return nodes.get(id) ?? null;
+				},
+				createElement(tag: string) {
+					return makeNode(tag);
+				},
+				createElementNS(_ns: string, tag: string) {
+					return makeNode(tag);
+				},
+				createTextNode(text: string) {
+					const n = makeNode("#text");
+					n.textContent = text;
+					return n;
+				},
+				addEventListener(type: string, fn: (ev: unknown) => void) {
+					const list = listeners.get(type) ?? [];
+					list.push(fn);
+					listeners.set(type, list);
+				},
+			},
+			FileReader: FakeFileReader,
+			EventSource: FakeEventSource,
+			setTimeout(fn: () => void, ms: number) {
+				const id = nextTimerId++;
+				scheduledTimers.push({ id, ms, fn });
+				return id;
+			},
+			clearTimeout(id: number) {
+				const idx = scheduledTimers.findIndex((t) => t.id === id);
+				if (idx >= 0) scheduledTimers.splice(idx, 1);
+			},
+			fetch(url: string, opts: { method?: string; headers: Record<string, string>; body?: string }) {
+				return new Promise((resolve, reject) => {
+					fetchCalls.push({
+						url,
+						method: opts.method ?? "GET",
+						headers: opts.headers,
+						body: opts.body ? (JSON.parse(opts.body) as Record<string, unknown>) : undefined,
+						resolve,
+						reject,
+					});
+				});
+			},
+			encodeURIComponent,
+		};
+
+		vm.runInNewContext(scriptMatch[1], sandbox, { filename: "guest-web-issue27.js" });
+		const flushMicrotasks = async () => {
+			for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+		};
+
+		await flushMicrotasks();
+		// Drain initial ready POST
+		assert.equal(fetchCalls.length, 1);
+		assert.equal(fetchCalls[0]!.body?.type, "ready");
+		fetchCalls[0]!.resolve({ ok: true, status: 200, json: async () => ({ ok: true, revision: 0 }) });
+		await flushMicrotasks();
+
+		const clickHandlers = listeners.get("click") ?? [];
+		const changeHandlers = listeners.get("change") ?? [];
+
+		// 1. Attach image -> POST /api/attachments (NOT inline POST /api/message!)
+		const fileInputTarget = {
+			type: "file",
+			dataset: { fileFor: "q_single" },
+			files: [{ name: "shot1.png", type: "image/png", size: 68, _b64: tinyB64 }],
+			value: "C:\\fakepath\\shot1.png",
+		};
+		for (const h of changeHandlers) h({ target: fileInputTarget });
+		await flushMicrotasks();
+
+		assert.equal(fetchCalls.length, 2);
+		assert.equal(fetchCalls[1]!.method, "POST");
+		assert.ok(fetchCalls[1]!.url.startsWith("/api/attachments?"));
+		const uploadBody = fetchCalls[1]!.body as {
+			questionId: string;
+			attachment: { id: string; name: string; mimeType: string; data: string };
+		};
+		assert.equal(uploadBody.questionId, "q_single");
+		assert.equal(uploadBody.attachment.name, "shot1.png");
+		assert.equal(uploadBody.attachment.data, tinyB64);
+		const uploadedId1 = uploadBody.attachment.id;
+
+		fetchCalls[1]!.resolve({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				ok: true,
+				id: uploadedId1,
+				bytes: 68,
+				totalBytes: 68,
+				maxTotalBytes: MAX_TOTAL_ATTACHMENT_BYTES,
+				revision: 1,
+			}),
+		});
+		await flushMicrotasks();
+
+		// 2. Selecting option sends sync with baseRevision=1 and attachmentIds=[uploadedId1] (zero base64!)
+		//    Also test transient 503 -> 503 -> 200 automatic retry with 250ms & 600ms backoff!
+		const pickA = makeNode("button");
+		pickA.dataset = { action: "pick_single", qid: "q_single", val: "a" };
+		for (const h of clickHandlers) h({ target: pickA });
+		await flushMicrotasks();
+
+		assert.equal(fetchCalls.length, 3);
+		assert.equal(fetchCalls[2]!.url.startsWith("/api/message?"), true);
+		assert.equal(fetchCalls[2]!.body?.type, "sync");
+		assert.equal(fetchCalls[2]!.body?.baseRevision, 1);
+		const syncDraft = (fetchCalls[2]!.body!.drafts as Record<string, Record<string, unknown>>).q_single!;
+		assert.deepEqual(syncDraft.attachmentIds, [uploadedId1]);
+		assert.equal("attachments" in syncDraft, false);
+
+		// First attempt returns 503 -> banner shows retrying (1/2) and schedules 250ms backoff
+		fetchCalls[2]!.resolve({ ok: false, status: 503, json: async () => ({ ok: false, error: "Backend busy" }) });
+		await flushMicrotasks();
+		assert.equal(syncErrorBanner.hidden, false);
+		assert.match(syncErrorBanner.textContent, /Sync failed, retrying \(1\/2\)\.\.\./);
+		assert.equal(scheduledTimers.length, 1);
+		assert.equal(scheduledTimers[0]!.ms, 250);
+
+		// Fire retry 1 -> returns 503 again -> banner shows retrying (2/2) and schedules 600ms backoff
+		scheduledTimers.shift()!.fn();
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, 4);
+		fetchCalls[3]!.resolve({ ok: false, status: 503, json: async () => ({ ok: false, error: "Still busy" }) });
+		await flushMicrotasks();
+		assert.match(syncErrorBanner.textContent, /Sync failed, retrying \(2\/2\)\.\.\./);
+		assert.equal(scheduledTimers.length, 1);
+		assert.equal(scheduledTimers[0]!.ms, 600);
+
+		// Fire retry 2 -> returns 200 OK -> banner clears and lastHostRevision updates to 2
+		scheduledTimers.shift()!.fn();
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, 5);
+		fetchCalls[4]!.resolve({ ok: true, status: 200, json: async () => ({ ok: true, revision: 2 }) });
+		await flushMicrotasks();
+		assert.equal(syncErrorBanner.hidden, true);
+
+		// 3. Remove attachment -> calls DELETE /api/attachments/:id
+		const delBtn = makeNode("button");
+		delBtn.dataset = { action: "remove_att", qid: "q_single", attid: uploadedId1 };
+		for (const h of clickHandlers) h({ target: delBtn });
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, 6);
+		assert.equal(fetchCalls[5]!.method, "DELETE");
+		assert.ok(fetchCalls[5]!.url.startsWith(`/api/attachments/${encodeURIComponent(uploadedId1)}?`));
+		fetchCalls[5]!.resolve({
+			ok: true,
+			status: 200,
+			json: async () => ({ ok: true, id: uploadedId1, totalBytes: 0, revision: 3 }),
+		});
+		await flushMicrotasks();
+
+		// 4. 409 Conflict from POST /api/message -> no retry, adopts server state & revision, shows conflict banner!
+		const pickB = makeNode("button");
+		pickB.dataset = { action: "pick_single", qid: "q_single", val: "b" };
+		for (const h of clickHandlers) h({ target: pickB });
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, 7);
+		assert.equal(fetchCalls[6]!.body?.baseRevision, 3);
+
+		fetchCalls[6]!.resolve({
+			ok: false,
+			status: 409,
+			json: async () => ({
+				ok: false,
+				error: "Concurrent edit conflict from another tab; synced latest state.",
+				conflict: true,
+				conflictQuestionIds: ["q_single"],
+				state: {
+					version: 1,
+					request: req,
+					activeTab: 0,
+					drafts: {
+						q_single: {
+							singleSelected: "a",
+							multiSelected: [],
+							textValue: "",
+							confirmed: null,
+							customEnabled: false,
+							customText: "",
+							note: "peer edit",
+							attachments: [],
+						},
+						q_text: {
+							singleSelected: null,
+							multiSelected: [],
+							textValue: "",
+							confirmed: null,
+							customEnabled: false,
+							customText: "",
+							note: "",
+							attachments: [],
+						},
+					},
+					globalNote: "",
+					validationErrors: {},
+					revision: 9,
+					maxAttachmentBytes: MAX_ATTACHMENT_BYTES,
+					maxAttachmentsPerQuestion: 4,
+					maxTotalAttachmentBytes: MAX_TOTAL_ATTACHMENT_BYTES,
+				},
+			}),
+		});
+		await flushMicrotasks();
+		assert.equal(scheduledTimers.length, 0, "409 Conflict must never trigger retry backoff");
+		assert.equal(syncErrorBanner.hidden, false);
+		assert.match(syncErrorBanner.textContent, /Conflict on Single \(q_single\)/);
+
+		// Next edit sends adopted baseRevision=9!
+		for (const h of clickHandlers) h({ target: pickB });
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, 8);
+		assert.equal(fetchCalls[7]!.body?.baseRevision, 9);
+		fetchCalls[7]!.resolve({ ok: true, status: 200, json: async () => ({ ok: true, revision: 10 }) });
+		await flushMicrotasks();
+		assert.equal(syncErrorBanner.hidden, true);
+
+		// 5. Exhausted upload retry keeps local attachment for inline base64 fallback on submit
+		const fileInputFallback = {
+			type: "file",
+			dataset: { fileFor: "q_text" },
+			files: [{ name: "fallback.png", type: "image/png", size: 68, _b64: tinyB64 }],
+			value: "fallback.png",
+		};
+		for (const h of changeHandlers) h({ target: fileInputFallback });
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, 9);
+		// Fail all 3 attempts (initial + 2 retries) with 502
+		fetchCalls[8]!.resolve({ ok: false, status: 502, json: async () => ({ ok: false, error: "Bad gateway" }) });
+		await flushMicrotasks();
+		scheduledTimers.shift()!.fn();
+		await flushMicrotasks();
+		fetchCalls[9]!.resolve({ ok: false, status: 502, json: async () => ({ ok: false, error: "Bad gateway" }) });
+		await flushMicrotasks();
+		scheduledTimers.shift()!.fn();
+		await flushMicrotasks();
+		fetchCalls[10]!.resolve({ ok: false, status: 502, json: async () => ({ ok: false, error: "Bad gateway" }) });
+		await flushMicrotasks();
+		assert.match(syncErrorBanner.textContent, /Sync failed after 2 retries/);
+
+		// Submit sends fallback inline base64 for q_text because upload didn't succeed
+		const submitBtn = makeNode("button");
+		submitBtn.dataset = { action: "submit" };
+		for (const h of clickHandlers) h({ target: submitBtn });
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, 12);
+		assert.equal(fetchCalls[11]!.body?.type, "submit");
+		const qTextSubmit = (fetchCalls[11]!.body!.drafts as Record<string, Record<string, unknown>>).q_text!;
+		assert.ok(Array.isArray(qTextSubmit.attachments) && qTextSubmit.attachments.length === 1);
+		fetchCalls[11]!.resolve({ ok: true, status: 200, json: async () => ({ ok: true, revision: 11 }) });
+		await flushMicrotasks();
+
+		// 6. Client-side total attachment budget check blocks over-budget attach locally without sending fetch
+		const applyState = sandbox.window.__piInterviewApplyState as (p: unknown) => void;
+		applyState({
+			version: 1,
+			request: req,
+			activeTab: 0,
+			drafts: {
+				q_single: {
+					singleSelected: "a",
+					multiSelected: [],
+					textValue: "",
+					confirmed: null,
+					customEnabled: false,
+					customText: "",
+					note: "",
+					attachments: [{ id: "existing-1", name: "a.png", mimeType: "image/png", dataBase64: tinyB64, bytes: 100 }],
+				},
+				q_text: {
+					singleSelected: null,
+					multiSelected: [],
+					textValue: "",
+					confirmed: null,
+					customEnabled: false,
+					customText: "",
+					note: "",
+					attachments: [],
+				},
+			},
+			globalNote: "",
+			validationErrors: {},
+			revision: 12,
+			maxAttachmentBytes: MAX_ATTACHMENT_BYTES,
+			maxAttachmentsPerQuestion: 4,
+			maxTotalAttachmentBytes: 120,
+		});
+		const countBeforeBudgetBlock = fetchCalls.length;
+		for (const h of changeHandlers) {
+			h({
+				target: {
+					type: "file",
+					dataset: { fileFor: "q_text" },
+					files: [{ name: "over.png", type: "image/png", size: 68, _b64: tinyB64 }],
+					value: "over.png",
+				},
+			});
+		}
+		await flushMicrotasks();
+		assert.equal(fetchCalls.length, countBeforeBudgetBlock, "Over-budget attachment must be blocked before upload");
+		assert.equal(syncErrorBanner.hidden, false);
+		assert.match(syncErrorBanner.textContent, /Attachment budget exceeded/i);
 	});
 });

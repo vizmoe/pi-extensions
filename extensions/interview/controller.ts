@@ -79,6 +79,10 @@ export class InterviewQueue {
 		this.active = false;
 	}
 
+	activeCount(): number {
+		return this.active ? 1 : 0;
+	}
+
 	pendingCount(): number {
 		return this.waiters.length;
 	}
@@ -94,6 +98,7 @@ export interface RunInterviewOptions {
 	onDraftSaved?: (request: InterviewRequest, snapshot: SerializableDraftSnapshot, hasContent: boolean) => void;
 	onDraftCleared?: (request: InterviewRequest) => void;
 	onWebStarted?: (info: WebSurfaceStartInfo) => void;
+	onError?: (errorMessage: string) => void;
 	getOccludedRightCols?: () => number;
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
@@ -101,6 +106,24 @@ export interface RunInterviewOptions {
 	pathExists?: (path: string) => boolean;
 	emitBell?: (write: (seq: string) => void) => void;
 	onCapabilitiesResolved?: (caps: InterviewCapabilities) => void;
+}
+
+function attachOriginClientId(msg: InterviewMsg, clientId: string | undefined): InterviewMsg {
+	if (!clientId) return msg;
+	switch (msg.type) {
+		case "select_single":
+		case "toggle_multi":
+		case "set_confirm":
+		case "set_text":
+		case "set_custom_text":
+		case "set_question_note":
+		case "add_attachment":
+		case "remove_attachment":
+		case "apply_external_draft":
+			return msg.clientId !== undefined ? msg : { ...msg, clientId };
+		default:
+			return msg;
+	}
 }
 
 function buildOutcomeFromModel(model: InterviewModel, startedAtMonoMs: number): InterviewOutcome {
@@ -282,7 +305,9 @@ async function runTuiWithOptionalSurfaces(
 		originClientId?: string,
 	): void => {
 		if (settled) return;
-		const next = reduceInterview(model, msg);
+		const effectiveClientId =
+			source === "web" ? originClientId : source === "tui" || source === "glimpse" ? source : undefined;
+		const next = reduceInterview(model, attachOriginClientId(msg, effectiveClientId));
 		model = next;
 		activeTui?.setModel(model);
 
@@ -391,6 +416,7 @@ async function runTuiWithOptionalSurfaces(
 				onError: (errMsg) => {
 					if (activeGlimpse === surface) activeGlimpse = undefined;
 					surface.dispose();
+					options.onError?.(`glimpse: ${errMsg}`);
 					if (!settled) {
 						dispatch({ type: "glimpse_status", state: "error", error: errMsg }, "host");
 					}
@@ -427,7 +453,12 @@ async function runTuiWithOptionalSurfaces(
 			env: options.env,
 			callbacks: {
 				onGuestMessage: (gMsg, clientId) => handleExternalGuestMessage(gMsg, "web", clientId),
+				onAttachmentAdd: (questionId, attachment, clientId) =>
+					dispatch({ type: "add_attachment", questionId, attachment, clientId }, "web", clientId),
+				onAttachmentRemove: (questionId, attachmentId, clientId) =>
+					dispatch({ type: "remove_attachment", questionId, attachmentId, clientId }, "web", clientId),
 				onError: (errMsg) => {
+					options.onError?.(`web: ${errMsg}`);
 					if (!settled) {
 						dispatch({ type: "web_status", state: "error", error: errMsg }, "host");
 					}
@@ -449,12 +480,14 @@ async function runTuiWithOptionalSurfaces(
 			.catch((err) => {
 				if (activeWeb === web) activeWeb = undefined;
 				web.dispose();
+				const errMsg = err instanceof Error ? err.message : String(err);
+				options.onError?.(`web: ${errMsg}`);
 				if (!settled) {
 					dispatch(
 						{
 							type: "web_status",
 							state: "error",
-							error: err instanceof Error ? err.message : String(err),
+							error: errMsg,
 						},
 						"host",
 					);

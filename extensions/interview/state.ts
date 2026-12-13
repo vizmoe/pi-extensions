@@ -10,6 +10,7 @@ import {
 	isQuestionAnswered,
 	MAX_ATTACHMENT_BYTES,
 	MAX_ATTACHMENTS_PER_QUESTION,
+	MAX_TOTAL_ATTACHMENT_BYTES,
 	type QuestionDraft,
 	validateDraftForSubmit,
 } from "./schema.ts";
@@ -22,6 +23,11 @@ export interface InterviewSettlement {
 	action: InterviewAction;
 	surface: InterviewSurface;
 	reason?: string;
+}
+
+export interface QuestionRevisionInfo {
+	revision: number;
+	clientId?: string;
 }
 
 export interface InterviewModel {
@@ -46,6 +52,8 @@ export interface InterviewModel {
 	settled?: InterviewSettlement;
 	/** Monotonic revision incremented on every state transition for host->guest sync deduplication. */
 	revision: number;
+	/** Per-question last-edit revision and editor client ID for optimistic concurrency detection. */
+	questionRevisions?: Record<string, QuestionRevisionInfo>;
 }
 
 export interface SerializableDraftSnapshot {
@@ -61,14 +69,14 @@ export type InterviewMsg =
 	| { type: "prev_tab" }
 	| { type: "move_cursor"; delta: number }
 	| { type: "set_cursor"; index: number }
-	| { type: "select_single"; questionId: string; value: string | null; advance?: boolean }
-	| { type: "toggle_multi"; questionId: string; value: string }
-	| { type: "set_confirm"; questionId: string; confirmed: boolean; advance?: boolean }
-	| { type: "set_text"; questionId: string; value: string }
-	| { type: "set_custom_text"; questionId: string; text: string; enable?: boolean }
-	| { type: "set_question_note"; questionId: string; note: string }
-	| { type: "add_attachment"; questionId: string; attachment: InterviewAttachment }
-	| { type: "remove_attachment"; questionId: string; attachmentId: string }
+	| { type: "select_single"; questionId: string; value: string | null; advance?: boolean; clientId?: string }
+	| { type: "toggle_multi"; questionId: string; value: string; clientId?: string }
+	| { type: "set_confirm"; questionId: string; confirmed: boolean; advance?: boolean; clientId?: string }
+	| { type: "set_text"; questionId: string; value: string; clientId?: string }
+	| { type: "set_custom_text"; questionId: string; text: string; enable?: boolean; clientId?: string }
+	| { type: "set_question_note"; questionId: string; note: string; clientId?: string }
+	| { type: "add_attachment"; questionId: string; attachment: InterviewAttachment; clientId?: string }
+	| { type: "remove_attachment"; questionId: string; attachmentId: string; clientId?: string }
 	| { type: "set_global_note"; note: string }
 	| { type: "enter_mode"; mode: InterviewInputMode }
 	| { type: "exit_mode" }
@@ -82,6 +90,7 @@ export type InterviewMsg =
 			drafts: Record<string, Partial<QuestionDraft>>;
 			globalNote?: string;
 			activeTab?: number;
+			clientId?: string;
 	  }
 	| { type: "submit"; surface: InterviewSurface }
 	| { type: "decline"; surface: InterviewSurface; reason?: string }
@@ -159,6 +168,7 @@ export function createInitialModel(
 		glimpseState: options.glimpseAvailable ? "closed" : "unavailable",
 		webState: options.webAvailable ? "stopped" : "unavailable",
 		revision: 0,
+		questionRevisions: {},
 	};
 }
 
@@ -239,6 +249,26 @@ function defaultInputModeForTab(request: InterviewRequest, tabIndex: number): In
 	return q?.type === "text" ? "custom" : "navigate";
 }
 
+export function decodedBase64Bytes(cleanB64: string): number {
+	const padding = cleanB64.endsWith("==") ? 2 : cleanB64.endsWith("=") ? 1 : 0;
+	return Math.max(0, Math.floor((cleanB64.length * 3) / 4) - padding);
+}
+
+export function computeTotalAttachmentBytes(
+	drafts: Readonly<Record<string, QuestionDraft>>,
+	exclude?: { questionId: string; attachmentId: string },
+): number {
+	let total = 0;
+	for (const [qid, draft] of Object.entries(drafts)) {
+		if (!draft?.attachments) continue;
+		for (const att of draft.attachments) {
+			if (exclude && qid === exclude.questionId && att.id === exclude.attachmentId) continue;
+			total += Math.max(att.bytes, decodedBase64Bytes(att.dataBase64));
+		}
+	}
+	return total;
+}
+
 export function sanitizeAttachment(raw: unknown): InterviewAttachment | undefined {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 	const rec = raw as Record<string, unknown>;
@@ -248,17 +278,14 @@ export function sanitizeAttachment(raw: unknown): InterviewAttachment | undefine
 	if (typeof rec.dataBase64 !== "string" || rec.dataBase64.length === 0) return undefined;
 	const cleanB64 = rec.dataBase64.replace(/\s+/g, "");
 	if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) return undefined;
-	const approxBytes = Math.floor((cleanB64.length * 3) / 4);
-	if (approxBytes <= 0 || approxBytes > MAX_ATTACHMENT_BYTES) return undefined;
+	const rawBytes = decodedBase64Bytes(cleanB64);
+	if (rawBytes <= 0 || rawBytes > MAX_ATTACHMENT_BYTES) return undefined;
 	return {
 		id: rec.id.trim().slice(0, 64),
 		name: rec.name.trim().slice(0, 120),
 		mimeType: rec.mimeType,
 		dataBase64: cleanB64,
-		bytes:
-			typeof rec.bytes === "number" && Number.isFinite(rec.bytes) && rec.bytes > 0
-				? Math.min(MAX_ATTACHMENT_BYTES, Math.round(rec.bytes))
-				: approxBytes,
+		bytes: rawBytes,
 	};
 }
 
@@ -328,25 +355,35 @@ function applyConfirmPatch(
 	applyCustomTextPatch(question.allowCustom, next, patch, false);
 }
 
-function sanitizeAttachmentList(rawAttachments: readonly unknown[]): InterviewAttachment[] {
+function sanitizeAttachmentList(
+	rawAttachments: readonly unknown[],
+	maxTotalBytes = MAX_TOTAL_ATTACHMENT_BYTES,
+): { attachments: InterviewAttachment[]; usedBytes: number; budgetExceeded: boolean } {
 	const validAtts: InterviewAttachment[] = [];
 	const seen = new Set<string>();
+	let usedBytes = 0;
+	let budgetExceeded = false;
 	for (const item of rawAttachments) {
 		if (validAtts.length >= MAX_ATTACHMENTS_PER_QUESTION) break;
 		const clean = sanitizeAttachment(item);
-		if (clean && !seen.has(clean.id)) {
-			seen.add(clean.id);
-			validAtts.push(clean);
+		if (!clean || seen.has(clean.id)) continue;
+		if (usedBytes + clean.bytes > maxTotalBytes) {
+			budgetExceeded = true;
+			continue;
 		}
+		seen.add(clean.id);
+		usedBytes += clean.bytes;
+		validAtts.push(clean);
 	}
-	return validAtts;
+	return { attachments: validAtts, usedBytes, budgetExceeded };
 }
 
 function sanitizeDraftPatch(
 	question: InterviewQuestion,
 	base: QuestionDraft,
 	patch: Partial<QuestionDraft>,
-): QuestionDraft {
+	remainingTotalBytes = MAX_TOTAL_ATTACHMENT_BYTES,
+): { draft: QuestionDraft; attachmentBytes: number; budgetExceeded: boolean } {
 	const next: QuestionDraft = {
 		singleSelected: base.singleSelected,
 		multiSelected: [...base.multiSelected],
@@ -368,14 +405,79 @@ function sanitizeDraftPatch(
 		applyConfirmPatch(question, next, patch);
 	}
 
+	let attachmentBytes = 0;
+	let budgetExceeded = false;
 	if (question.allowAttachments && Array.isArray(patch.attachments)) {
-		next.attachments = sanitizeAttachmentList(patch.attachments);
+		const sanitized = sanitizeAttachmentList(patch.attachments, remainingTotalBytes);
+		next.attachments = sanitized.attachments;
+		attachmentBytes = sanitized.usedBytes;
+		budgetExceeded = sanitized.budgetExceeded;
+	} else {
+		for (const att of next.attachments) {
+			attachmentBytes += Math.max(att.bytes, decodedBase64Bytes(att.dataBase64));
+		}
 	}
 
 	if (typeof patch.note === "string") {
 		next.note = patch.note;
 	}
-	return next;
+	return { draft: next, attachmentBytes, budgetExceeded };
+}
+
+function areDraftsEqual(a: QuestionDraft, b: QuestionDraft): boolean {
+	if (
+		a.singleSelected !== b.singleSelected ||
+		a.textValue !== b.textValue ||
+		a.confirmed !== b.confirmed ||
+		a.customEnabled !== b.customEnabled ||
+		a.customText !== b.customText ||
+		a.note !== b.note ||
+		a.multiSelected.length !== b.multiSelected.length ||
+		a.attachments.length !== b.attachments.length
+	) {
+		return false;
+	}
+	for (let i = 0; i < a.multiSelected.length; i++) {
+		if (a.multiSelected[i] !== b.multiSelected[i]) return false;
+	}
+	for (let i = 0; i < a.attachments.length; i++) {
+		const aa = a.attachments[i]!;
+		const bb = b.attachments[i]!;
+		if (
+			aa.id !== bb.id ||
+			aa.name !== bb.name ||
+			aa.mimeType !== bb.mimeType ||
+			aa.bytes !== bb.bytes ||
+			aa.dataBase64 !== bb.dataBase64
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function withQuestionRevision(
+	current: Record<string, QuestionRevisionInfo> | undefined,
+	questionId: string,
+	prevDraft: QuestionDraft,
+	nextDraft: QuestionDraft,
+	nextRevision: number,
+	clientId?: string,
+): Record<string, QuestionRevisionInfo> {
+	if (areDraftsEqual(prevDraft, nextDraft)) {
+		return current ?? {};
+	}
+	return {
+		...(current ?? {}),
+		[questionId]: {
+			revision: nextRevision,
+			...(clientId ? { clientId } : {}),
+		},
+	};
+}
+
+function totalBudgetExceededNote(): string {
+	return `Total attachment budget exceeded (max ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024))} MiB across all questions).`;
 }
 
 function clearValidationError(errors: Record<string, string>, questionId: string): Record<string, string> {
@@ -481,6 +583,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const nextTab =
 				msg.advance && model.activeTab === qIdx ? Math.min(submitTabIndex(model.request), qIdx + 1) : model.activeTab;
 
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				...clearCancelArm(model),
@@ -488,7 +591,15 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				inputMode: nextTab !== model.activeTab ? defaultInputModeForTab(model.request, nextTab) : "navigate",
 				drafts: { ...model.drafts, [q.id]: nextDraft },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -517,13 +628,23 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				statusNote = undefined;
 			}
 
+			const nextDraft: QuestionDraft = { ...prev, multiSelected: nextSelected };
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				pendingCancelConfirm: false,
-				drafts: { ...model.drafts, [q.id]: { ...prev, multiSelected: nextSelected } },
+				drafts: { ...model.drafts, [q.id]: nextDraft },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
 				statusNote,
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -541,6 +662,7 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const nextTab =
 				msg.advance && model.activeTab === qIdx ? Math.min(submitTabIndex(model.request), qIdx + 1) : model.activeTab;
 
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				...clearCancelArm(model),
@@ -548,7 +670,15 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				inputMode: nextTab !== model.activeTab ? defaultInputModeForTab(model.request, nextTab) : "navigate",
 				drafts: { ...model.drafts, [q.id]: nextDraft },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -556,12 +686,22 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const q = model.request.questions.find((item) => item.id === msg.questionId);
 			if (q?.type !== "text") return model;
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			const nextDraft: QuestionDraft = { ...prev, textValue: msg.value };
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				...clearCancelArm(model),
-				drafts: { ...model.drafts, [q.id]: { ...prev, textValue: msg.value } },
+				drafts: { ...model.drafts, [q.id]: nextDraft },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -576,12 +716,21 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 				customEnabled: msg.enable ?? hasCustom,
 				singleSelected: q.type === "single" && hasCustom ? null : prev.singleSelected,
 			};
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				...clearCancelArm(model),
 				drafts: { ...model.drafts, [q.id]: nextDraft },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -589,11 +738,21 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const q = model.request.questions.find((item) => item.id === msg.questionId);
 			if (!q) return model;
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			const nextDraft: QuestionDraft = { ...prev, note: msg.note };
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				...clearCancelArm(model),
-				drafts: { ...model.drafts, [q.id]: { ...prev, note: msg.note } },
-				revision: model.revision + 1,
+				drafts: { ...model.drafts, [q.id]: nextDraft },
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -603,20 +762,42 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const clean = sanitizeAttachment(msg.attachment);
 			if (!clean) return model;
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
-			if (prev.attachments.length >= MAX_ATTACHMENTS_PER_QUESTION) {
+			const existingWithoutId = prev.attachments.filter((a) => a.id !== clean.id);
+			if (existingWithoutId.length >= MAX_ATTACHMENTS_PER_QUESTION) {
 				return {
 					...model,
 					statusNote: `At most ${MAX_ATTACHMENTS_PER_QUESTION} images per question.`,
 					revision: model.revision + 1,
 				};
 			}
-			const nextAtts = [...prev.attachments.filter((a) => a.id !== clean.id), clean];
+			const currentTotalBytes = computeTotalAttachmentBytes(model.drafts, {
+				questionId: q.id,
+				attachmentId: clean.id,
+			});
+			if (currentTotalBytes + clean.bytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+				return {
+					...model,
+					statusNote: totalBudgetExceededNote(),
+					revision: model.revision + 1,
+				};
+			}
+			const nextAtts = [...existingWithoutId, clean];
+			const nextDraft: QuestionDraft = { ...prev, attachments: nextAtts };
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				...clearCancelArm(model),
-				drafts: { ...model.drafts, [q.id]: { ...prev, attachments: nextAtts } },
+				drafts: { ...model.drafts, [q.id]: nextDraft },
 				validationErrors: clearValidationError(model.validationErrors, q.id),
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -624,17 +805,27 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 			const q = model.request.questions.find((item) => item.id === msg.questionId);
 			if (!q) return model;
 			const prev = model.drafts[q.id] ?? createEmptyDraft(q);
+			const nextDraft: QuestionDraft = {
+				...prev,
+				attachments: prev.attachments.filter((a) => a.id !== msg.attachmentId),
+			};
+			const nextRevision = model.revision + 1;
 			return {
 				...model,
 				...clearCancelArm(model),
 				drafts: {
 					...model.drafts,
-					[q.id]: {
-						...prev,
-						attachments: prev.attachments.filter((a) => a.id !== msg.attachmentId),
-					},
+					[q.id]: nextDraft,
 				},
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: withQuestionRevision(
+					model.questionRevisions,
+					q.id,
+					prev,
+					nextDraft,
+					nextRevision,
+					msg.clientId,
+				),
 			};
 		}
 
@@ -736,24 +927,63 @@ export function reduceInterview(model: InterviewModel, msg: InterviewMsg): Inter
 
 		case "apply_external_draft": {
 			const nextDrafts: Record<string, QuestionDraft> = { ...model.drafts };
+			const updatingAttachmentQids = new Set<string>();
+			for (const q of model.request.questions) {
+				const patch = msg.drafts[q.id];
+				if (q.allowAttachments && patch && Array.isArray(patch.attachments)) {
+					updatingAttachmentQids.add(q.id);
+				}
+			}
+
+			let untouchedAttachmentBytes = 0;
+			for (const q of model.request.questions) {
+				if (updatingAttachmentQids.has(q.id)) continue;
+				const d = nextDrafts[q.id];
+				if (!d) continue;
+				for (const att of d.attachments) {
+					untouchedAttachmentBytes += Math.max(att.bytes, decodedBase64Bytes(att.dataBase64));
+				}
+			}
+
+			let remainingBudget = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - untouchedAttachmentBytes);
+			let budgetExceeded = false;
+			const nextRevision = model.revision + 1;
+			let nextQuestionRevisions = model.questionRevisions ?? {};
+
 			for (const q of model.request.questions) {
 				const patch = msg.drafts[q.id];
 				if (!patch) continue;
 				const base = nextDrafts[q.id] ?? createEmptyDraft(q);
-				nextDrafts[q.id] = sanitizeDraftPatch(q, base, patch);
+				const patched = sanitizeDraftPatch(q, base, patch, remainingBudget);
+				nextDrafts[q.id] = patched.draft;
+				if (updatingAttachmentQids.has(q.id)) {
+					remainingBudget = Math.max(0, remainingBudget - patched.attachmentBytes);
+					if (patched.budgetExceeded) budgetExceeded = true;
+				}
+				nextQuestionRevisions = withQuestionRevision(
+					nextQuestionRevisions,
+					q.id,
+					base,
+					patched.draft,
+					nextRevision,
+					msg.clientId,
+				);
 			}
 			const nextGlobalNote =
 				model.request.allowGlobalNote && typeof msg.globalNote === "string" ? msg.globalNote : model.globalNote;
 			const nextTab = typeof msg.activeTab === "number" ? clampTab(model.request, msg.activeTab) : model.activeTab;
 
+			const cancelCleared = clearCancelArm(model);
 			return {
 				...model,
-				...clearCancelArm(model),
+				...cancelCleared,
+				...(budgetExceeded ? { statusNote: totalBudgetExceededNote() } : {}),
 				activeTab: nextTab,
 				drafts: nextDrafts,
 				globalNote: nextGlobalNote,
 				validationErrors: {},
-				revision: model.revision + 1,
+				revision: nextRevision,
+				questionRevisions: nextQuestionRevisions,
 			};
 		}
 

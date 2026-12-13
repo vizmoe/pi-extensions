@@ -1,12 +1,16 @@
 import { randomBytes } from "node:crypto";
 import {
+	type InterviewAttachment,
 	type InterviewQuestion,
 	type InterviewRequest,
+	isAllowedImageMime,
+	MAX_ATTACHMENT_BYTES,
 	MAX_ATTACHMENTS_PER_QUESTION,
 	MAX_TEXT_LENGTH,
+	MAX_TOTAL_ATTACHMENT_BYTES,
 	type QuestionDraft,
 } from "./schema.ts";
-import { type InterviewModel, sanitizeAttachment } from "./state.ts";
+import { decodedBase64Bytes, type InterviewModel } from "./state.ts";
 
 export type HtmlSurfaceTransport = "glimpse" | "web";
 
@@ -18,22 +22,31 @@ export interface GlimpseHostPayload {
 	globalNote: string;
 	validationErrors: Record<string, string>;
 	revision: number;
+	maxAttachmentBytes: number;
+	maxAttachmentsPerQuestion: number;
+	maxTotalAttachmentBytes: number;
 }
+
+export type GuestQuestionDraftPatch = Partial<QuestionDraft> & {
+	attachmentIds?: string[];
+};
 
 export type GlimpseGuestMessage =
 	| { v: 1; type: "ready" }
 	| {
 			v: 1;
 			type: "sync";
-			drafts: Record<string, Partial<QuestionDraft>>;
+			drafts: Record<string, GuestQuestionDraftPatch>;
 			globalNote?: string;
 			activeTab?: number;
+			baseRevision?: number;
 	  }
 	| {
 			v: 1;
 			type: "submit";
-			drafts: Record<string, Partial<QuestionDraft>>;
+			drafts: Record<string, GuestQuestionDraftPatch>;
 			globalNote?: string;
+			baseRevision?: number;
 	  }
 	| { v: 1; type: "decline"; reason?: string }
 	| { v: 1; type: "cancel"; reason?: string }
@@ -89,6 +102,9 @@ export function buildGlimpseHostPayload(model: InterviewModel): GlimpseHostPaylo
 		globalNote: model.globalNote,
 		validationErrors: model.validationErrors,
 		revision: model.revision,
+		maxAttachmentBytes: MAX_ATTACHMENT_BYTES,
+		maxAttachmentsPerQuestion: MAX_ATTACHMENTS_PER_QUESTION,
+		maxTotalAttachmentBytes: MAX_TOTAL_ATTACHMENT_BYTES,
 	};
 }
 
@@ -103,11 +119,89 @@ function clampString(value: unknown, maxLen = MAX_TEXT_LENGTH): string | undefin
 	return value.length > maxLen ? value.slice(0, maxLen) : value;
 }
 
+export type IncomingAttachmentValidationResult =
+	| { ok: true; attachment: InterviewAttachment }
+	| { ok: false; status: 400 | 413; error: string };
+
+/**
+ * Validate and sanitize an untrusted incoming image attachment payload (from Web upload or guest message).
+ * Accepts either `data` or `dataBase64` for the raw base64 body and enforces allowed image MIME + per-file byte cap.
+ */
+export function validateIncomingAttachment(
+	raw: unknown,
+	options: { generateIdIfMissing?: boolean } = {},
+): IncomingAttachmentValidationResult {
+	const rec = asRecord(raw);
+	if (!rec) return { ok: false, status: 400, error: "Invalid attachment payload" };
+
+	let id: string;
+	if (rec.id !== undefined) {
+		if (typeof rec.id !== "string" || !rec.id.trim()) {
+			return { ok: false, status: 400, error: "Invalid attachment id" };
+		}
+		id = rec.id.trim().slice(0, 64);
+	} else if (options.generateIdIfMissing !== false) {
+		id = `att-${randomBytes(6).toString("hex")}`;
+	} else {
+		return { ok: false, status: 400, error: "Missing attachment id" };
+	}
+
+	if (typeof rec.name !== "string" || !rec.name.trim()) {
+		return { ok: false, status: 400, error: "Missing attachment name" };
+	}
+	if (!isAllowedImageMime(rec.mimeType)) {
+		return { ok: false, status: 400, error: "Unsupported image MIME type" };
+	}
+
+	const rawData =
+		typeof rec.dataBase64 === "string" && rec.dataBase64.length > 0
+			? rec.dataBase64
+			: typeof rec.data === "string" && rec.data.length > 0
+				? rec.data
+				: undefined;
+	if (!rawData) {
+		return { ok: false, status: 400, error: "Missing attachment base64 data" };
+	}
+
+	const cleanB64 = rawData.replace(/\s+/g, "");
+	if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) {
+		return { ok: false, status: 400, error: "Invalid base64 image data" };
+	}
+
+	const rawBytes = decodedBase64Bytes(cleanB64);
+	if (rawBytes <= 0) {
+		return { ok: false, status: 400, error: "Empty attachment data" };
+	}
+	if (rawBytes > MAX_ATTACHMENT_BYTES) {
+		const maxMiB = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+		return { ok: false, status: 413, error: `Attachment exceeds ${maxMiB} MiB limit` };
+	}
+
+	return {
+		ok: true,
+		attachment: {
+			id,
+			name: rec.name.trim().slice(0, 120),
+			mimeType: rec.mimeType,
+			dataBase64: cleanB64,
+			bytes: rawBytes,
+		},
+	};
+}
+
+export function sanitizeIncomingAttachment(
+	raw: unknown,
+	options: { generateIdIfMissing?: boolean } = {},
+): InterviewAttachment | undefined {
+	const validated = validateIncomingAttachment(raw, options);
+	return validated.ok ? validated.attachment : undefined;
+}
+
 function sanitizeIncomingDraftForQuestion(
 	question: InterviewQuestion,
 	rawDraft: Record<string, unknown>,
-): Partial<QuestionDraft> {
-	const patch: Partial<QuestionDraft> = {};
+): GuestQuestionDraftPatch {
+	const patch: GuestQuestionDraftPatch = {};
 
 	if (question.type === "single") {
 		if (rawDraft.singleSelected === null) {
@@ -163,17 +257,32 @@ function sanitizeIncomingDraftForQuestion(
 	}
 
 	if (question.allowAttachments && Array.isArray(rawDraft.attachments)) {
-		const cleanAtts = [];
+		const cleanAtts: InterviewAttachment[] = [];
 		const seen = new Set<string>();
 		for (const item of rawDraft.attachments) {
 			if (cleanAtts.length >= MAX_ATTACHMENTS_PER_QUESTION) break;
-			const clean = sanitizeAttachment(item);
+			const clean = sanitizeIncomingAttachment(item, { generateIdIfMissing: false });
 			if (clean && !seen.has(clean.id)) {
 				seen.add(clean.id);
 				cleanAtts.push(clean);
 			}
 		}
 		patch.attachments = cleanAtts;
+	}
+
+	if (question.allowAttachments && Array.isArray(rawDraft.attachmentIds)) {
+		const cleanIds: string[] = [];
+		const seenIds = new Set<string>();
+		for (const item of rawDraft.attachmentIds) {
+			if (cleanIds.length >= MAX_ATTACHMENTS_PER_QUESTION) break;
+			if (typeof item !== "string") continue;
+			const trimmed = item.trim().slice(0, 64);
+			if (trimmed && !seenIds.has(trimmed)) {
+				seenIds.add(trimmed);
+				cleanIds.push(trimmed);
+			}
+		}
+		patch.attachmentIds = cleanIds;
 	}
 
 	if (typeof rawDraft.note === "string") {
@@ -185,9 +294,9 @@ function sanitizeIncomingDraftForQuestion(
 function sanitizeIncomingDraftMap(
 	rawDrafts: unknown,
 	request: InterviewRequest,
-): Record<string, Partial<QuestionDraft>> {
+): Record<string, GuestQuestionDraftPatch> {
 	const rec = asRecord(rawDrafts);
-	const out: Record<string, Partial<QuestionDraft>> = {};
+	const out: Record<string, GuestQuestionDraftPatch> = {};
 	if (!rec) return out;
 	for (const q of request.questions) {
 		const rawQ = asRecord(rec[q.id]);
@@ -195,6 +304,10 @@ function sanitizeIncomingDraftMap(
 		out[q.id] = sanitizeIncomingDraftForQuestion(q, rawQ);
 	}
 	return out;
+}
+
+function parseOptionalBaseRevision(raw: unknown): number | undefined {
+	return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : undefined;
 }
 
 /**
@@ -219,23 +332,27 @@ export function parseGlimpseGuestMessage(raw: unknown, request: InterviewRequest
 				typeof rec.activeTab === "number" && Number.isFinite(rec.activeTab)
 					? Math.max(0, Math.min(request.questions.length, Math.floor(rec.activeTab)))
 					: undefined;
+			const baseRevision = parseOptionalBaseRevision(rec.baseRevision);
 			return {
 				v: 1,
 				type: "sync",
 				drafts,
 				...(globalNote !== undefined ? { globalNote } : {}),
 				...(activeTab !== undefined ? { activeTab } : {}),
+				...(baseRevision !== undefined ? { baseRevision } : {}),
 			};
 		}
 
 		case "submit": {
 			const drafts = sanitizeIncomingDraftMap(rec.drafts, request);
 			const globalNote = request.allowGlobalNote ? clampString(rec.globalNote) : undefined;
+			const baseRevision = parseOptionalBaseRevision(rec.baseRevision);
 			return {
 				v: 1,
 				type: "submit",
 				drafts,
 				...(globalNote !== undefined ? { globalNote } : {}),
+				...(baseRevision !== undefined ? { baseRevision } : {}),
 			};
 		}
 
@@ -764,9 +881,15 @@ footer {
     ? crypto.randomUUID()
     : ("tab-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10));
   let state = ${initialPayload};
+  const MAX_ATTACHMENT_BYTES = typeof state.maxAttachmentBytes === "number" ? state.maxAttachmentBytes : ${MAX_ATTACHMENT_BYTES};
+  const MAX_ATTACHMENTS_PER_QUESTION = typeof state.maxAttachmentsPerQuestion === "number" ? state.maxAttachmentsPerQuestion : ${MAX_ATTACHMENTS_PER_QUESTION};
+  const MAX_TOTAL_ATTACHMENT_BYTES = typeof state.maxTotalAttachmentBytes === "number" ? state.maxTotalAttachmentBytes : ${MAX_TOTAL_ATTACHMENT_BYTES};
+  const WEB_RETRY_DELAYS_MS = [250, 600];
+  let lastHostRevision = typeof state.revision === "number" ? state.revision : 0;
   const noteOpen = Object.create(null);
   const mermaidSourceOpen = Object.create(null);
   const pendingInputTimers = Object.create(null);
+  const pendingBaseRevisionByQid = Object.create(null);
   const syncedAttachmentIds = new Set();
   const syncedAttachmentListKey = Object.create(null);
   let lastInteractedQid = null;
@@ -779,6 +902,40 @@ footer {
     if (!banner) return;
     banner.textContent = msg || "";
     banner.hidden = !msg;
+  }
+
+  function getMaxTotalAttachmentBytes() {
+    return (state && typeof state.maxTotalAttachmentBytes === "number")
+      ? state.maxTotalAttachmentBytes
+      : MAX_TOTAL_ATTACHMENT_BYTES;
+  }
+
+  function getTotalAttachmentBytes() {
+    let total = 0;
+    if (!state || !state.drafts || !state.request || !Array.isArray(state.request.questions)) return 0;
+    for (let i = 0; i < state.request.questions.length; i++) {
+      const q = state.request.questions[i];
+      const d = state.drafts[q.id];
+      const atts = d && Array.isArray(d.attachments) ? d.attachments : [];
+      for (let j = 0; j < atts.length; j++) {
+        const a = atts[j];
+        if (!a) continue;
+        const approx = typeof a.dataBase64 === "string" ? Math.floor((a.dataBase64.length * 3) / 4) : 0;
+        total += Math.max(typeof a.bytes === "number" ? a.bytes : 0, approx);
+      }
+    }
+    return total;
+  }
+
+  function formatBytesLabel(bytes) {
+    if (bytes >= 1024 * 1024) {
+      const mib = bytes / (1024 * 1024);
+      return (Math.abs(mib - Math.round(mib)) < 0.05 ? String(Math.round(mib)) : mib.toFixed(1)) + " MiB";
+    }
+    if (bytes >= 1024) {
+      return Math.max(1, Math.round(bytes / 1024)) + " KiB";
+    }
+    return bytes + " B";
   }
 
   function recordSyncedAttachmentsFromState(srcState) {
@@ -798,6 +955,19 @@ footer {
     }
   }
   recordSyncedAttachmentsFromState(state);
+
+  function refreshSyncedKeyForQuestion(qid) {
+    const q = state.request.questions.find(function (x) { return x.id === qid; });
+    if (!q) return;
+    const d = ensureDraft(q);
+    const ids = [];
+    for (let i = 0; i < d.attachments.length; i++) {
+      if (syncedAttachmentIds.has(d.attachments[i].id)) {
+        ids.push(d.attachments[i].id);
+      }
+    }
+    syncedAttachmentListKey[qid] = ids.join(",");
+  }
 
   function clearPendingInputTimers() {
     const keys = Object.keys(pendingInputTimers);
@@ -840,13 +1010,105 @@ footer {
     };
   }
 
+  function sleepMs(ms) {
+    if (typeof setTimeout !== "function") return Promise.resolve();
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function readJsonSafe(res) {
+    if (!res || typeof res.json !== "function") return Promise.resolve(null);
+    return res.json().catch(function () { return null; });
+  }
+
+  function adoptConflictResponse(body) {
+    const conflictIds = Array.isArray(body && body.conflictQuestionIds) ? body.conflictQuestionIds : [];
+    for (let i = 0; i < conflictIds.length; i++) {
+      const key = "q:" + conflictIds[i];
+      if (pendingInputTimers[key]) {
+        if (typeof clearTimeout === "function") clearTimeout(pendingInputTimers[key].timerId);
+        delete pendingInputTimers[key];
+      }
+      delete pendingBaseRevisionByQid[conflictIds[i]];
+    }
+    if (body && body.state && body.state.version === 1) {
+      if (typeof body.state.revision === "number") {
+        lastHostRevision = body.state.revision;
+      }
+      recordSyncedAttachmentsFromState(body.state);
+      state = body.state;
+      render();
+    }
+    const names = conflictIds.map(function (cid) {
+      const q = state && state.request && Array.isArray(state.request.questions)
+        ? state.request.questions.find(function (item) { return item.id === cid; })
+        : null;
+      return q && q.label ? (q.label + " (" + cid + ")") : cid;
+    });
+    const notice = names.length > 0
+      ? "Conflict on " + names.join(", ") + ": updated from another tab; synced latest state. Review and re-edit if needed."
+      : ((body && typeof body.error === "string" && body.error) || "Concurrent edit conflict; synced latest state.");
+    setSyncError(notice);
+  }
+
+  function webFetchWithRetry(url, init) {
+    function attempt(retryIndex) {
+      if (isSettled) return Promise.resolve({ ok: false, aborted: true, status: 0, body: null, error: "", exhausted: false });
+      return fetch(url, init).then(function (res) {
+        if (isSettled) return { ok: false, aborted: true, status: 0, body: null, error: "", exhausted: false };
+        if (res && res.ok) {
+          return readJsonSafe(res).then(function (body) {
+            if (isSettled) return { ok: false, aborted: true, status: 0, body: null, error: "", exhausted: false };
+            if (body && typeof body.revision === "number") {
+              lastHostRevision = Math.max(lastHostRevision, body.revision);
+            }
+            setSyncError("");
+            return { ok: true, aborted: false, status: res.status || 200, body: body, error: "", exhausted: false };
+          });
+        }
+        const status = res && typeof res.status === "number" ? res.status : 0;
+        const fallbackStatusText = status ? ("HTTP " + status) : "Sync failed";
+        return readJsonSafe(res).then(function (body) {
+          if (isSettled) return { ok: false, aborted: true, status: 0, body: null, error: "", exhausted: false };
+          const detail = (body && typeof body.error === "string" && body.error) ? body.error : fallbackStatusText;
+          const isTransient5xx = status >= 500 && status <= 599;
+          if (isTransient5xx && retryIndex < WEB_RETRY_DELAYS_MS.length) {
+            setSyncError(
+              "Sync failed, retrying (" + (retryIndex + 1) + "/" + WEB_RETRY_DELAYS_MS.length + ")... (" + detail + ")"
+            );
+            return sleepMs(WEB_RETRY_DELAYS_MS[retryIndex]).then(function () {
+              return attempt(retryIndex + 1);
+            });
+          }
+          if (isTransient5xx) {
+            setSyncError("Sync failed after " + WEB_RETRY_DELAYS_MS.length + " retries: " + detail);
+          }
+          return { ok: false, aborted: false, status: status, body: body, error: detail, exhausted: isTransient5xx };
+        });
+      }).catch(function (err) {
+        if (isSettled) return { ok: false, aborted: true, status: 0, body: null, error: "", exhausted: false };
+        const detail = err && err.message ? err.message : "network error";
+        if (retryIndex < WEB_RETRY_DELAYS_MS.length) {
+          setSyncError(
+            "Sync failed, retrying (" + (retryIndex + 1) + "/" + WEB_RETRY_DELAYS_MS.length + ")... (" + detail + ")"
+          );
+          return sleepMs(WEB_RETRY_DELAYS_MS[retryIndex]).then(function () {
+            return attempt(retryIndex + 1);
+          });
+        }
+        setSyncError("Sync failed after " + WEB_RETRY_DELAYS_MS.length + " retries: " + detail);
+        return { ok: false, aborted: false, status: 0, body: null, error: detail, exhausted: true };
+      });
+    }
+    return attempt(0);
+  }
+
   function sendToHost(msgOrBuilder, onOk) {
     if (RUNTIME.transport === "web") {
       const run = function () {
         if (isSettled) return Promise.resolve();
         const msg = typeof msgOrBuilder === "function" ? msgOrBuilder() : msgOrBuilder;
         if (!msg) return Promise.resolve();
-        return fetch("/api/message?token=" + encodeURIComponent(RUNTIME.webToken), {
+        return webFetchWithRetry("/api/message?token=" + encodeURIComponent(RUNTIME.webToken), {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -854,27 +1116,19 @@ footer {
             "X-Interview-Client-Id": CLIENT_ID
           },
           body: JSON.stringify(msg)
-        }).then(function (res) {
-          if (isSettled) return;
-          if (res && res.ok) {
-            setSyncError("");
-            if (typeof onOk === "function") onOk(msg);
+        }).then(function (result) {
+          if (isSettled || result.aborted) return;
+          if (result.ok) {
+            if (typeof onOk === "function") onOk(msg, result.body);
             return;
           }
-          const statusText = res ? ("HTTP " + res.status) : "Sync failed";
-          if (res && typeof res.json === "function") {
-            return res.json().then(function (body) {
-              const detail = body && typeof body.error === "string" && body.error ? body.error : statusText;
-              setSyncError("Sync failed: " + detail);
-            }).catch(function () {
-              setSyncError("Sync failed: " + statusText);
-            });
+          if (result.status === 409) {
+            adoptConflictResponse(result.body);
+            return;
           }
-          setSyncError("Sync failed: " + statusText);
-        }).catch(function (err) {
-          if (isSettled) return;
-          const detail = err && err.message ? err.message : "network error";
-          setSyncError("Sync failed: " + detail);
+          if (!result.exhausted) {
+            setSyncError("Sync failed: " + (result.error || ("HTTP " + result.status)));
+          }
         });
       };
       webPostChain = webPostChain.then(run, run);
@@ -886,6 +1140,76 @@ footer {
       window.glimpse.send(msg);
       if (typeof onOk === "function") onOk(msg);
     }
+  }
+
+  function uploadAttachmentToHost(qid, att) {
+    const run = function () {
+      if (isSettled) return Promise.resolve();
+      const q = state.request.questions.find(function (x) { return x.id === qid; });
+      const d = q ? ensureDraft(q) : null;
+      if (!d || !d.attachments.some(function (a) { return a.id === att.id; })) {
+        return Promise.resolve();
+      }
+      return webFetchWithRetry("/api/attachments?token=" + encodeURIComponent(RUNTIME.webToken), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Interview-Token": RUNTIME.webToken,
+          "X-Interview-Client-Id": CLIENT_ID
+        },
+        body: JSON.stringify({
+          questionId: qid,
+          attachment: {
+            id: att.id,
+            name: att.name,
+            mimeType: att.mimeType,
+            data: att.dataBase64
+          }
+        })
+      }).then(function (result) {
+        if (isSettled || result.aborted) return;
+        if (result.ok) {
+          const finalId = (result.body && typeof result.body.id === "string" && result.body.id) ? result.body.id : att.id;
+          if (finalId !== att.id) att.id = finalId;
+          syncedAttachmentIds.add(finalId);
+          refreshSyncedKeyForQuestion(qid);
+          return;
+        }
+        if (result.status >= 400 && result.status < 500) {
+          d.attachments = d.attachments.filter(function (a) { return a.id !== att.id; });
+          render();
+          setSyncError("Attachment upload failed: " + (result.error || ("HTTP " + result.status)));
+        }
+      });
+    };
+    webPostChain = webPostChain.then(run, run);
+  }
+
+  function deleteAttachmentFromHost(qid, attId) {
+    const run = function () {
+      if (isSettled) return Promise.resolve();
+      return webFetchWithRetry(
+        "/api/attachments/" + encodeURIComponent(attId) + "?token=" + encodeURIComponent(RUNTIME.webToken),
+        {
+          method: "DELETE",
+          headers: {
+            "X-Interview-Token": RUNTIME.webToken,
+            "X-Interview-Client-Id": CLIENT_ID
+          }
+        }
+      ).then(function (result) {
+        if (isSettled || result.aborted) return;
+        if (result.ok) {
+          syncedAttachmentIds.delete(attId);
+          refreshSyncedKeyForQuestion(qid);
+          return;
+        }
+        if (!result.exhausted) {
+          setSyncError("Attachment delete failed: " + (result.error || ("HTTP " + result.status)));
+        }
+      });
+    };
+    webPostChain = webPostChain.then(run, run);
   }
 
   function ensureDraft(q) {
@@ -937,20 +1261,45 @@ footer {
     const q = state.request.questions.find(function (x) { return x.id === qid; });
     if (!q) return;
     const d = ensureDraft(q);
-    const drafts = {};
-    drafts[qid] = pickNonAttachmentDraft(q, d);
-    const msg = { v: 1, type: "sync", drafts: drafts };
-    if (includeActiveTab) msg.activeTab = state.activeTab;
-    sendToHost(msg);
+    const capturedBase = pickNonAttachmentDraft(q, d);
+    const capturedAttIds = d.attachments.map(function (a) { return a.id; });
+    const capturedTab = state.activeTab;
+    const capturedBaseRev = pendingBaseRevisionByQid[qid] !== undefined
+      ? pendingBaseRevisionByQid[qid]
+      : lastHostRevision;
+    delete pendingBaseRevisionByQid[qid];
+    sendToHost(function () {
+      const patch = Object.assign({}, capturedBase);
+      if (RUNTIME.transport === "web" && q.allowAttachments && capturedAttIds.length > 0) {
+        const uploadedIds = capturedAttIds.filter(function (id) { return syncedAttachmentIds.has(id); });
+        if (uploadedIds.length > 0) {
+          patch.attachmentIds = uploadedIds;
+        }
+      }
+      const drafts = {};
+      drafts[qid] = patch;
+      const msg = { v: 1, type: "sync", drafts: drafts };
+      if (RUNTIME.transport === "web") {
+        msg.baseRevision = capturedBaseRev;
+      }
+      if (includeActiveTab) msg.activeTab = capturedTab;
+      return msg;
+    });
   }
 
   function syncGlobalNoteToHost() {
-    sendToHost({
+    const capturedNote = state.globalNote;
+    const capturedBaseRev = lastHostRevision;
+    const msg = {
       v: 1,
       type: "sync",
       drafts: {},
-      globalNote: state.globalNote
-    });
+      globalNote: capturedNote
+    };
+    if (RUNTIME.transport === "web") {
+      msg.baseRevision = capturedBaseRev;
+    }
+    sendToHost(msg);
   }
 
   function syncAttachmentsToHost(qid) {
@@ -992,12 +1341,33 @@ footer {
         if (!entry) continue;
         const patch = Object.assign({}, entry.base);
         if (q.allowAttachments) {
-          const ids = entry.attachments.map(function (a) { return a.id; });
-          const allSynced =
-            syncedAttachmentListKey[q.id] === ids.join(",") &&
-            ids.every(function (id) { return syncedAttachmentIds.has(id); });
-          if (!allSynced) {
-            patch.attachments = entry.attachments;
+          if (RUNTIME.transport === "web") {
+            const uploadedIds = [];
+            const fallbackInline = [];
+            for (let a = 0; a < entry.attachments.length; a++) {
+              const att = entry.attachments[a];
+              if (syncedAttachmentIds.has(att.id)) {
+                uploadedIds.push(att.id);
+              } else {
+                fallbackInline.push(att);
+              }
+            }
+            if (uploadedIds.length > 0) {
+              patch.attachmentIds = uploadedIds;
+            } else if (entry.attachments.length === 0 && syncedAttachmentListKey[q.id]) {
+              patch.attachmentIds = [];
+            }
+            if (fallbackInline.length > 0) {
+              patch.attachments = fallbackInline;
+            }
+          } else {
+            const ids = entry.attachments.map(function (a) { return a.id; });
+            const allSynced =
+              syncedAttachmentListKey[q.id] === ids.join(",") &&
+              ids.every(function (id) { return syncedAttachmentIds.has(id); });
+            if (!allSynced) {
+              patch.attachments = entry.attachments;
+            }
           }
         }
         drafts[q.id] = patch;
@@ -1328,31 +1698,77 @@ footer {
   }
 
   function attachImageFile(qid, file) {
-    if (!file || !/^image\\/(png|jpeg|webp|gif)$/.test(file.type)) return;
-    if (file.size > 2 * 1024 * 1024) return;
+    if (!file) return;
+    if (!/^image\\/(png|jpeg|webp|gif)$/.test(file.type)) {
+      setSyncError("Unsupported image format (use PNG, JPEG, WebP, or GIF).");
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      setSyncError("Image too large (max " + formatBytesLabel(MAX_ATTACHMENT_BYTES) + " per image).");
+      return;
+    }
     const q = state.request.questions.find(function (x) { return x.id === qid; });
     if (!q || !q.allowAttachments) return;
     const d = ensureDraft(q);
-    if (d.attachments.length >= 4) return;
+    if (d.attachments.length >= MAX_ATTACHMENTS_PER_QUESTION) {
+      setSyncError("At most " + MAX_ATTACHMENTS_PER_QUESTION + " images per question.");
+      return;
+    }
+    const maxTotal = getMaxTotalAttachmentBytes();
+    const usedTotal = getTotalAttachmentBytes();
+    if (usedTotal + file.size > maxTotal) {
+      const rem = Math.max(0, maxTotal - usedTotal);
+      setSyncError(
+        "Attachment budget exceeded (" + formatBytesLabel(usedTotal) + " / " + formatBytesLabel(maxTotal) + " used, " + formatBytesLabel(rem) + " remaining)."
+      );
+      return;
+    }
     const reader = new FileReader();
     reader.onload = function () {
       const dataUrl = String(reader.result || "");
       const comma = dataUrl.indexOf(",");
       if (comma < 0) return;
       const b64 = dataUrl.slice(comma + 1);
-      d.attachments.push({
+      const rawBytes = file.size || Math.floor((b64.length * 3) / 4);
+      if (d.attachments.length >= MAX_ATTACHMENTS_PER_QUESTION) {
+        setSyncError("At most " + MAX_ATTACHMENTS_PER_QUESTION + " images per question.");
+        return;
+      }
+      const curTotal = getTotalAttachmentBytes();
+      const curMax = getMaxTotalAttachmentBytes();
+      if (curTotal + rawBytes > curMax) {
+        const rem = Math.max(0, curMax - curTotal);
+        setSyncError(
+          "Attachment budget exceeded (" + formatBytesLabel(curTotal) + " / " + formatBytesLabel(curMax) + " used, " + formatBytesLabel(rem) + " remaining)."
+        );
+        return;
+      }
+      const att = {
         id: "att-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
         name: file.name || ("pasted-" + file.type.replace("image/", "") + "." + file.type.replace("image/", "")),
         mimeType: file.type,
         dataBase64: b64,
-        bytes: file.size
-      });
+        bytes: rawBytes
+      };
+      d.attachments.push(att);
       if (state.validationErrors) delete state.validationErrors[qid];
+      setSyncError("");
       render();
       flushPendingSyncs();
-      syncAttachmentsToHost(qid);
+      if (RUNTIME.transport === "web") {
+        uploadAttachmentToHost(qid, att);
+      } else {
+        syncAttachmentsToHost(qid);
+      }
     };
     reader.readAsDataURL(file);
+  }
+
+  function handleFiles(qid, files) {
+    if (!qid || !files) return;
+    for (let i = 0; i < files.length; i++) {
+      attachImageFile(qid, files[i]);
+    }
   }
 
   function render() {
@@ -1547,6 +1963,16 @@ footer {
         attBtn.dataset.qid = q.id;
         toolsRow.appendChild(attBtn);
 
+        const usedTotal = getTotalAttachmentBytes();
+        const maxTotal = getMaxTotalAttachmentBytes();
+        const remTotal = Math.max(0, maxTotal - usedTotal);
+        const budgetText = usedTotal > 0
+          ? formatBytesLabel(usedTotal) + " / " + formatBytesLabel(maxTotal) + " (" + formatBytesLabel(remTotal) + " left)"
+          : "max " + MAX_ATTACHMENTS_PER_QUESTION + "/q · " + formatBytesLabel(maxTotal) + " total";
+        const budgetHint = el("span", "hint att-budget-hint", budgetText);
+        budgetHint.dataset.attBudget = q.id;
+        toolsRow.appendChild(budgetHint);
+
         const fileInput = document.createElement("input");
         fileInput.type = "file";
         fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
@@ -1637,13 +2063,19 @@ footer {
     }
 
     if (action === "remove_att" && qid && target.dataset.attid) {
+      const attId = target.dataset.attid;
       const q = state.request.questions.find(function (x) { return x.id === qid; });
       if (!q) return;
       const d = ensureDraft(q);
-      d.attachments = d.attachments.filter(function (a) { return a.id !== target.dataset.attid; });
+      d.attachments = d.attachments.filter(function (a) { return a.id !== attId; });
       render();
       flushPendingSyncs();
-      syncAttachmentsToHost(qid);
+      if (RUNTIME.transport === "web") {
+        syncedAttachmentIds.delete(attId);
+        deleteAttachmentFromHost(qid, attId);
+      } else {
+        syncAttachmentsToHost(qid);
+      }
       return;
     }
 
@@ -1728,10 +2160,7 @@ footer {
     const target = ev.target;
     if (!target || target.type !== "file" || !target.dataset || !target.dataset.fileFor) return;
     const qid = target.dataset.fileFor;
-    const files = target.files;
-    if (files) {
-      for (let i = 0; i < files.length; i++) attachImageFile(qid, files[i]);
-    }
+    handleFiles(qid, target.files);
     target.value = "";
   });
 
@@ -1754,9 +2183,7 @@ footer {
     card.classList.remove("drag-over");
     const qid = card.dataset.qid;
     const files = ev.dataTransfer && ev.dataTransfer.files ? ev.dataTransfer.files : null;
-    if (qid && files) {
-      for (let i = 0; i < files.length; i++) attachImageFile(qid, files[i]);
-    }
+    handleFiles(qid, files);
   });
 
   document.addEventListener("paste", function (ev) {
@@ -1810,6 +2237,9 @@ footer {
       d.note = target.value;
     }
     if (state.validationErrors) delete state.validationErrors[qid];
+    if (pendingBaseRevisionByQid[qid] === undefined) {
+      pendingBaseRevisionByQid[qid] = lastHostRevision;
+    }
     scheduleDebouncedSync("q:" + qid, function () {
       syncQuestionToHost(qid, false);
     });
@@ -1834,6 +2264,9 @@ footer {
     if (!nextPayload || nextPayload.version !== 1) return;
     const prevState = state;
     const tabChanged = nextPayload.activeTab !== state.activeTab;
+    if (typeof nextPayload.revision === "number") {
+      lastHostRevision = Math.max(lastHostRevision, nextPayload.revision);
+    }
     recordSyncedAttachmentsFromState(nextPayload);
     if (prevState && prevState.drafts && nextPayload.drafts) {
       const pendingKeys = Object.keys(pendingInputTimers);

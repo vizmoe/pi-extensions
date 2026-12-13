@@ -11,12 +11,15 @@ import {
 	formatInterviewResultForModel,
 	type InterviewOutcome,
 	isQuestionAnswered,
+	MAX_ATTACHMENT_BYTES,
+	MAX_TOTAL_ATTACHMENT_BYTES,
 	normalizeInterviewRequest,
 	outcomeToStructuredContent,
 	prepareInterviewArguments,
 	validateDraftForSubmit,
 } from "../extensions/interview/schema.ts";
 import {
+	computeTotalAttachmentBytes,
 	countAnsweredQuestions,
 	createInitialModel,
 	hydrateDraftSnapshot,
@@ -416,5 +419,95 @@ describe("pi-interview pure MVU reducer and draft snapshots", () => {
 			type: "single",
 			selected: null,
 		});
+	});
+
+	it("enforces MAX_TOTAL_ATTACHMENT_BYTES across questions and tracks pure per-question revisions", () => {
+		assert.equal(MAX_TOTAL_ATTACHMENT_BYTES, 24 * 1024 * 1024);
+		assert.equal(MAX_ATTACHMENT_BYTES, 2 * 1024 * 1024);
+
+		const req = normalizeInterviewRequest({
+			title: "Budget & Revisions",
+			questions: [
+				{ id: "q1", type: "text", label: "Q1", question: "One?" },
+				{ id: "q2", type: "text", label: "Q2", question: "Two?" },
+				{ id: "q3", type: "text", label: "Q3", question: "Three?" },
+				{ id: "q4", type: "text", label: "Q4", question: "Four?" },
+			],
+		});
+
+		const twoMiBB64 = Buffer.alloc(MAX_ATTACHMENT_BYTES, 0x33).toString("base64");
+		const tinyB64 = Buffer.alloc(64, 0x44).toString("base64");
+		const makeAtt = (id: string, dataBase64: string, bytes: number) => ({
+			id,
+			name: `${id}.png`,
+			mimeType: "image/png" as const,
+			dataBase64,
+			bytes,
+		});
+
+		let m = createInitialModel(req);
+		assert.deepEqual(m.questionRevisions, {});
+
+		// Fill q1, q2, q3 with 4 x 2 MiB each = exactly 24 MiB
+		for (const qid of ["q1", "q2", "q3"]) {
+			for (let i = 1; i <= 4; i++) {
+				m = reduceInterview(m, {
+					type: "add_attachment",
+					questionId: qid,
+					attachment: makeAtt(`${qid}-${i}`, twoMiBB64, MAX_ATTACHMENT_BYTES),
+					clientId: "tab-1",
+				});
+			}
+		}
+		assert.equal(computeTotalAttachmentBytes(m.drafts), MAX_TOTAL_ATTACHMENT_BYTES);
+		assert.equal(m.questionRevisions?.q1?.clientId, "tab-1");
+		assert.equal(m.questionRevisions?.q4, undefined);
+
+		// Adding one more attachment to q4 exceeds 24 MiB budget -> rejected with statusNote
+		const overBudget = reduceInterview(m, {
+			type: "add_attachment",
+			questionId: "q4",
+			attachment: makeAtt("q4-1", tinyB64, 64),
+			clientId: "tab-2",
+		});
+		assert.equal(overBudget.drafts.q4?.attachments.length, 0);
+		assert.match(overBudget.statusNote ?? "", /budget exceeded/i);
+		assert.equal(overBudget.questionRevisions?.q4, undefined);
+
+		// External patch attempting to add attachment to q4 while budget is full also drops overflow & warns
+		const extOver = reduceInterview(m, {
+			type: "apply_external_draft",
+			drafts: { q4: { attachments: [makeAtt("q4-ext", tinyB64, 64)] } },
+			clientId: "tab-2",
+		});
+		assert.equal(extOver.drafts.q4?.attachments.length, 0);
+		assert.match(extOver.statusNote ?? "", /budget exceeded/i);
+
+		// Removing one 2 MiB attachment frees budget, allowing q4 attachment to succeed
+		m = reduceInterview(m, {
+			type: "remove_attachment",
+			questionId: "q1",
+			attachmentId: "q1-1",
+			clientId: "tab-1",
+		});
+		assert.equal(computeTotalAttachmentBytes(m.drafts), 22 * 1024 * 1024);
+
+		m = reduceInterview(m, {
+			type: "add_attachment",
+			questionId: "q4",
+			attachment: makeAtt("q4-1", tinyB64, 64),
+			clientId: "tab-2",
+		});
+		assert.equal(m.drafts.q4?.attachments.length, 1);
+		assert.equal(m.questionRevisions?.q4?.clientId, "tab-2");
+
+		// No-op external patch must NOT overwrite questionRevisions
+		const q4RevBefore = m.questionRevisions?.q4;
+		m = reduceInterview(m, {
+			type: "apply_external_draft",
+			drafts: { q4: { textValue: "" } },
+			clientId: "tab-3",
+		});
+		assert.deepEqual(m.questionRevisions?.q4, q4RevBefore);
 	});
 });
