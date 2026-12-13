@@ -22,6 +22,8 @@ import {
 	type BtwDriftStatus,
 	type BtwExchangeEntry,
 	type BtwLayoutMode,
+	type BtwRecoveryMode,
+	type BtwRetryState,
 	type BtwSearchResult,
 	type BtwThreadRecord,
 	type BtwToolActivity,
@@ -55,6 +57,10 @@ export interface BtwWorkspaceViewState {
 	streaming: boolean;
 	streamingText: string;
 	streamingTools: readonly BtwToolActivity[];
+	queuedCount?: number;
+	retryState?: BtwRetryState;
+	compacting?: boolean;
+	recoveryMode?: BtwRecoveryMode;
 	statusMessage?: string;
 	layoutMode: BtwLayoutMode;
 	modelProvider: string;
@@ -66,6 +72,8 @@ export interface BtwWorkspaceViewState {
 	/** Total BTW threads in the current session (including ephemeral). */
 	sessionThreadCount?: number;
 }
+
+export type BtwViewState = BtwWorkspaceViewState;
 
 interface HitRegion {
 	row: number;
@@ -270,8 +278,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 				threadId: string;
 				innerWidth: number;
 				availableProviderCount: number;
-				entries: Array<{ id: string; ref: BtwExchangeEntry; lines: string[] }>;
-				flatLines: string[];
+				entries: Array<{ id: string; ref: BtwExchangeEntry; lines: string[]; height: number }>;
+				prefixSums: number[];
 		  }
 		| undefined;
 
@@ -340,14 +348,31 @@ export class BtwWorkspacePane implements Component, Focusable {
 		streaming?: boolean;
 		streamingText?: string;
 		streamingTools?: readonly BtwToolActivity[];
+		queuedCount?: number;
+		retryState?: BtwRetryState;
+		compacting?: boolean;
 	}): void {
 		const nextStreaming = partial.streaming ?? this.state.streaming;
 		const nextText = partial.streamingText ?? this.state.streamingText;
 		const nextTools = partial.streamingTools ?? this.state.streamingTools;
+		const nextQueuedCount = partial.queuedCount !== undefined ? partial.queuedCount : this.state.queuedCount;
+		const nextRetryState = "retryState" in partial ? partial.retryState : this.state.retryState;
+		const nextCompacting = partial.compacting !== undefined ? partial.compacting : this.state.compacting;
+		const sameRetry =
+			nextRetryState === this.state.retryState ||
+			(nextRetryState !== undefined &&
+				this.state.retryState !== undefined &&
+				nextRetryState.attempt === this.state.retryState.attempt &&
+				nextRetryState.maxAttempts === this.state.retryState.maxAttempts &&
+				nextRetryState.delayMs === this.state.retryState.delayMs &&
+				nextRetryState.errorMessage === this.state.retryState.errorMessage);
 		if (
 			nextStreaming === this.state.streaming &&
 			nextText === this.state.streamingText &&
-			nextTools === this.state.streamingTools
+			nextTools === this.state.streamingTools &&
+			nextQueuedCount === this.state.queuedCount &&
+			sameRetry &&
+			nextCompacting === this.state.compacting
 		) {
 			return;
 		}
@@ -356,6 +381,9 @@ export class BtwWorkspacePane implements Component, Focusable {
 			streaming: nextStreaming,
 			streamingText: nextText,
 			streamingTools: nextTools,
+			queuedCount: nextQueuedCount,
+			retryState: nextRetryState,
+			compacting: nextCompacting,
 		};
 		if (this.followEnd) {
 			this.scrollOffset = Number.MAX_SAFE_INTEGER;
@@ -809,7 +837,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 		return lines;
 	}
 
-	private getCommittedTranscriptLines(innerWidth: number, contentWidth: number): readonly string[] {
+	private syncCommittedLineIndex(innerWidth: number, contentWidth: number) {
 		const threadId = this.state.thread.id;
 		const availableProviderCount = this.state.availableProviderCount;
 		const exchanges = this.state.thread.exchanges;
@@ -826,7 +854,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 				innerWidth,
 				availableProviderCount,
 				entries: [],
-				flatLines: [],
+				prefixSums: [0],
 			};
 			this.committedLineCache = cache;
 		}
@@ -841,51 +869,42 @@ export class BtwWorkspacePane implements Component, Focusable {
 		}
 
 		if (matchLen === exchanges.length && matchLen === cache.entries.length) {
-			return cache.flatLines;
+			return cache;
 		}
 
 		if (matchLen < cache.entries.length) {
 			cache.entries.length = matchLen;
-			cache.flatLines = [];
-			for (const entry of cache.entries) {
-				for (const line of entry.lines) cache.flatLines.push(line);
-			}
+			cache.prefixSums.length = matchLen + 1;
 		}
 
 		for (let i = matchLen; i < exchanges.length; i++) {
 			const ex = exchanges[i]!;
 			const exLines = this.renderCommittedExchangeLines(ex, contentWidth);
-			cache.entries.push({ id: ex.id, ref: ex, lines: exLines });
-			for (const line of exLines) cache.flatLines.push(line);
+			const height = exLines.length;
+			cache.entries.push({ id: ex.id, ref: ex, lines: exLines, height });
+			cache.prefixSums.push(cache.prefixSums[i]! + height);
 		}
 
-		return cache.flatLines;
+		return cache;
 	}
 
-	private buildTranscriptLines(innerWidth: number): readonly string[] {
+	private findFirstVisibleBlock(prefixSums: readonly number[], row: number): number {
+		let lo = 0;
+		let hi = prefixSums.length - 2;
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >>> 1;
+			if (prefixSums[mid]! <= row) {
+				lo = mid;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		return lo;
+	}
+
+	private buildStreamingTailLines(contentWidth: number): string[] {
+		if (!this.state.streaming) return [];
 		const t = this.theme;
-		const contentWidth = Math.max(8, innerWidth - 2);
-
-		if (this.state.thread.exchanges.length === 0 && !this.state.streaming) {
-			return [
-				t.fg("dim", "Read-only BTW sidechain anchored to parent session."),
-				t.fg("dim", "Same-model follow-ups reuse the parent prompt cache prefix."),
-				t.fg("dim", "Press Esc to close (draft & thread kept); <-/-> on empty prompt cycles BTW history."),
-				"",
-				t.fg("muted", "Slash Commands:"),
-				t.fg("dim", "  /btw:inject [last|summary|all]  stage reply into main editor & close"),
-				t.fg("dim", "  /btw:copy [last|summary|all]    copy reply to clipboard"),
-				t.fg("dim", "  /btw:promote [agent] [goal]     hand off with full tools via pi-subagents"),
-				t.fg("dim", "  /btw:debate [m1,m2] <topic>     multi-model critique"),
-				t.fg("dim", "  /btw:list · /btw:search · /btw:name · /btw:sync · /btw:layout · /btw:new"),
-			];
-		}
-
-		const committed = this.getCommittedTranscriptLines(innerWidth, contentWidth);
-		if (!this.state.streaming) {
-			return committed;
-		}
-
 		const streamingLines: string[] = [
 			`${styledIcon(t, ICONS.spinner, "accent")}${t.fg("accent", "streaming... (Esc abort)")}`,
 		];
@@ -899,8 +918,80 @@ export class BtwWorkspacePane implements Component, Focusable {
 				streamingLines.push(t.fg("text", wl));
 			}
 		}
+		return streamingLines;
+	}
 
-		return committed.length === 0 ? streamingLines : [...committed, ...streamingLines];
+	private buildEmptyTranscriptLines(): string[] {
+		const t = this.theme;
+		return [
+			t.fg("dim", "Read-only BTW sidechain anchored to parent session."),
+			t.fg("dim", "Same-model follow-ups reuse the parent prompt cache prefix."),
+			t.fg("dim", "Press Esc to close (draft & thread kept); <-/-> on empty prompt cycles BTW history."),
+			"",
+			t.fg("muted", "Slash Commands:"),
+			t.fg("dim", "  /btw:inject [last|summary|all]  stage reply into main editor & close"),
+			t.fg("dim", "  /btw:copy [last|summary|all]    copy reply to clipboard"),
+			t.fg("dim", "  /btw:promote [agent] [goal]     hand off with full tools via pi-subagents"),
+			t.fg("dim", "  /btw:debate [m1,m2] <topic>     multi-model critique"),
+			t.fg("dim", "  /btw:list · /btw:search · /btw:name · /btw:sync · /btw:layout · /btw:new"),
+		];
+	}
+
+	private sliceTranscriptViewport(
+		innerWidth: number,
+		bodyRows: number,
+	): { viewportLines: string[]; totalLines: number; maxScroll: number; top: number } {
+		const contentWidth = Math.max(8, innerWidth - 2);
+
+		if (this.state.thread.exchanges.length === 0 && !this.state.streaming) {
+			const emptyLines = this.buildEmptyTranscriptLines();
+			const totalLines = emptyLines.length;
+			const maxScroll = Math.max(0, totalLines - bodyRows);
+			const top = this.followEnd ? maxScroll : Math.max(0, Math.min(maxScroll, this.scrollOffset));
+			return {
+				viewportLines: emptyLines.slice(top, top + bodyRows),
+				totalLines,
+				maxScroll,
+				top,
+			};
+		}
+
+		const cache = this.syncCommittedLineIndex(innerWidth, contentWidth);
+		const committedTotal = cache.prefixSums[cache.entries.length] ?? 0;
+		const streamingTailLines = this.buildStreamingTailLines(contentWidth);
+		const totalLines = committedTotal + streamingTailLines.length;
+		const maxScroll = Math.max(0, totalLines - bodyRows);
+		const top = this.followEnd ? maxScroll : Math.max(0, Math.min(maxScroll, this.scrollOffset));
+		const startRow = top;
+		const endRow = Math.min(totalLines, startRow + bodyRows);
+
+		const viewportLines: string[] = [];
+		const committedEnd = Math.min(endRow, committedTotal);
+		if (cache.entries.length > 0 && startRow < committedEnd) {
+			let blockIdx = this.findFirstVisibleBlock(cache.prefixSums, startRow);
+			let cursorRow = startRow;
+			while (blockIdx < cache.entries.length && cursorRow < committedEnd) {
+				const entry = cache.entries[blockIdx]!;
+				const blockStart = cache.prefixSums[blockIdx]!;
+				const localStart = Math.max(0, cursorRow - blockStart);
+				const localEnd = Math.min(entry.height, committedEnd - blockStart);
+				for (let j = localStart; j < localEnd; j++) {
+					viewportLines.push(entry.lines[j]!);
+				}
+				cursorRow = blockStart + localEnd;
+				blockIdx += 1;
+			}
+		}
+
+		if (endRow > committedTotal && streamingTailLines.length > 0) {
+			const tailStart = Math.max(0, startRow - committedTotal);
+			const tailEnd = Math.min(streamingTailLines.length, endRow - committedTotal);
+			for (let j = tailStart; j < tailEnd; j++) {
+				viewportLines.push(streamingTailLines[j]!);
+			}
+		}
+
+		return { viewportLines, totalLines, maxScroll, top };
 	}
 
 	private renderToolPill(tc: { name: string; summary?: string; status: string }, streaming: boolean): string {
@@ -1044,6 +1135,32 @@ export class BtwWorkspacePane implements Component, Focusable {
 			}
 		}
 
+		const telemetryParts: string[] = [];
+		if (this.state.compacting) {
+			telemetryParts.push(`${styledIcon(t, ICONS.autoCompact, "amber")}${paintTone(t, "amber", "compacting...")}`);
+		}
+		if (this.state.retryState) {
+			const delaySec = Math.max(1, Math.ceil(this.state.retryState.delayMs / 1000));
+			const retryLabel = `retry ${this.state.retryState.attempt}/${this.state.retryState.maxAttempts} (${delaySec}s)`;
+			telemetryParts.push(`${styledIcon(t, ICONS.reset, "amber")}${paintTone(t, "amber", retryLabel)}`);
+		}
+		if ((this.state.queuedCount ?? 0) > 0) {
+			telemetryParts.push(
+				`${styledIcon(t, ICONS.queued, "accent")}${t.fg("accent", `queued ${this.state.queuedCount}`)}`,
+			);
+		}
+
+		let left: string;
+		if (telemetryParts.length === 0) {
+			left = leftParts.join(sep);
+		} else {
+			const keptBase = [...leftParts];
+			while (keptBase.length > 0 && visibleWidth([...keptBase, ...telemetryParts].join(sep)) > innerWidth) {
+				keptBase.pop();
+			}
+			left = [...keptBase, ...telemetryParts].join(sep);
+		}
+
 		let right = "";
 		if (hasActivity) {
 			const rightParts: string[] = [];
@@ -1061,7 +1178,6 @@ export class BtwWorkspacePane implements Component, Focusable {
 			right = t.fg("dim", this.state.streaming ? "Esc abort" : "Esc close · /btw:* commands");
 		}
 
-		const left = leftParts.join(sep);
 		if (right && visibleWidth(left) + 2 + visibleWidth(right) <= innerWidth) {
 			const gap = innerWidth - visibleWidth(left) - visibleWidth(right);
 			return `${left}${" ".repeat(gap)}${right}`;
@@ -1187,6 +1303,8 @@ export class BtwWorkspacePane implements Component, Focusable {
 		const warmTone = this.state.parentCache.state === "warm" ? "dim" : "amber";
 		leftPieces2.push(`${styledIcon(t, ICONS.clock, warmTone)}${paintTone(t, warmTone, this.state.parentCache.label)}`);
 
+		const isCrossSessionRecovery =
+			this.state.recoveryMode === "cross_session" || this.state.recoveryMode === "orphan_parent";
 		if (this.state.drift.state === "drifted") {
 			const driftPlain = `[+${this.state.drift.driftTurns} sync]`;
 			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
@@ -1197,11 +1315,22 @@ export class BtwWorkspacePane implements Component, Focusable {
 			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
 			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
 			leftPieces2.push(paintTone(t, "amber", driftPlain));
-		} else if (this.state.drift.state === "orphaned") {
+		} else if (this.state.drift.state === "orphaned" && !isCrossSessionRecovery) {
 			const driftPlain = "[orphaned]";
 			const driftX = leftCols + visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
 			this.hitRegions.push({ row: row2Idx, x0: driftX, x1: driftX + driftPlain.length, action: "sync" });
 			leftPieces2.push(t.fg("error", driftPlain));
+		}
+
+		if (isCrossSessionRecovery) {
+			const fullLabel =
+				this.state.recoveryMode === "orphan_parent" ? "[parent missing · /btw:refork]" : "[x-session · /btw:refork]";
+			const shortLabel = this.state.recoveryMode === "orphan_parent" ? "[parent missing]" : "[x-session]";
+			const baseW = visibleWidth(leftPieces2.join(sep)) + visibleWidth(sep);
+			const badgePlain = baseW + fullLabel.length <= innerWidth ? fullLabel : shortLabel;
+			const badgeX = leftCols + baseW;
+			this.hitRegions.push({ row: row2Idx, x0: badgeX, x1: badgeX + badgePlain.length, action: "sync" });
+			leftPieces2.push(paintTone(t, "amber", badgePlain));
 		}
 
 		if (this.state.drift.parentTouchedFiles.length > 0) {
@@ -1259,19 +1388,17 @@ export class BtwWorkspacePane implements Component, Focusable {
 			);
 			for (let r = 2; r < bodyRows; r++) out.push(frameLine(""));
 		} else {
-			const allTranscript = this.buildTranscriptLines(innerWidth);
-			this.lastTranscriptTotal = allTranscript.length;
-			const maxScroll = Math.max(0, allTranscript.length - bodyRows);
-			const top = this.followEnd ? maxScroll : Math.max(0, Math.min(maxScroll, this.scrollOffset));
+			const { viewportLines, totalLines, maxScroll, top } = this.sliceTranscriptViewport(innerWidth, bodyRows);
+			this.lastTranscriptTotal = totalLines;
 			this.scrollOffset = top;
 
-			const needsScrollbar = allTranscript.length > bodyRows;
-			const thumbHeight = needsScrollbar ? Math.max(1, Math.round((bodyRows / allTranscript.length) * bodyRows)) : 0;
+			const needsScrollbar = totalLines > bodyRows;
+			const thumbHeight = needsScrollbar ? Math.max(1, Math.round((bodyRows / totalLines) * bodyRows)) : 0;
 			const thumbTop =
 				needsScrollbar && maxScroll > 0 ? Math.round((top / maxScroll) * Math.max(0, bodyRows - thumbHeight)) : 0;
 
 			for (let r = 0; r < bodyRows; r++) {
-				const lineText = allTranscript[top + r] ?? "";
+				const lineText = viewportLines[r] ?? "";
 				if (needsScrollbar) {
 					const bar = r >= thumbTop && r < thumbTop + thumbHeight ? t.fg("accent", "┃") : t.fg("borderMuted", "│");
 					const bodyPart = padToWidth(lineText, Math.max(1, innerWidth - 1));
@@ -1291,7 +1418,7 @@ export class BtwWorkspacePane implements Component, Focusable {
 				const jumpX = leftCols + (baseWidth > 0 ? baseWidth + 1 : 0);
 				this.hitRegions.push({ row: jumpRow, x0: jumpX, x1: jumpX + jumpLabel.length, action: "jump_latest" });
 				if (baseWidth > 0) {
-					const base = padToWidth(allTranscript[top + lastIdx] ?? "", baseWidth);
+					const base = padToWidth(viewportLines[lastIdx] ?? "", baseWidth);
 					out[jumpRow] = frameLine(`${base} ${t.fg("accent", jumpLabel)}${bar}`);
 				} else {
 					const clippedJump = padToWidth(t.fg("accent", jumpLabel), Math.max(1, innerWidth - 1));

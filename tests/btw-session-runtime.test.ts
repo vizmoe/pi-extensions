@@ -1092,4 +1092,324 @@ describe("BtwChildSessionRuntime real Pi 1.9.0 SDK contracts (B01, B02, B03, B05
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("tracks auto-retry, compaction, queued count, steer() (streaming + idle), and onRuntimeStateChange via real Pi SDK", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-telemetry-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		try {
+			const model = makeTestModel();
+			const parentSm = SessionManager.inMemory(dir);
+
+			// 1. Real auto-retry start/end + abort cleanup + compaction start/end
+			let retryAttempts = 0;
+			const observedRetryStates: Array<ReturnType<BtwChildSessionRuntime["getRetryState"]>> = [];
+			const observedCompactingStates: boolean[] = [];
+			let runtimeStateChanges = 0;
+
+			let runtimeRef: BtwChildSessionRuntime | undefined;
+			const ctx = createFakeParentContext({
+				cwd: dir,
+				model,
+				sessionManager: parentSm,
+				streamSimple: (m) => {
+					retryAttempts += 1;
+					const stream = createAssistantMessageEventStream();
+					queueMicrotask(() => {
+						if (retryAttempts === 1) {
+							const errMsg = makeAssistantMessage(m, [], {
+								stopReason: "error",
+								errorMessage: "429 rate limit exceeded",
+							});
+							stream.push({ type: "start", partial: errMsg });
+							stream.push({ type: "error", reason: "error", error: errMsg });
+							stream.end(errMsg);
+							return;
+						}
+						const text = `Reply #${retryAttempts}`;
+						const msg = makeAssistantMessage(m, [{ type: "text", text }]);
+						stream.push({ type: "start", partial: { ...msg, content: [] } });
+						stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: msg });
+						stream.push({ type: "done", reason: "stop", message: msg });
+						stream.end(msg);
+					});
+					return stream;
+				},
+			});
+
+			const thread = makeThread(dir, parentSm, model);
+			const runtime = await BtwChildSessionRuntime.create({
+				ctx,
+				thread,
+				config: DEFAULT_BTW_CONFIG,
+				parentPrefix: undefined,
+				model,
+				thinkingLevel: "off",
+				callbacks: {
+					onRuntimeStateChange: () => {
+						runtimeStateChanges += 1;
+						if (runtimeRef) {
+							observedRetryStates.push(runtimeRef.getRetryState());
+							observedCompactingStates.push(runtimeRef.isCompacting());
+						}
+					},
+				},
+			});
+			runtimeRef = runtime;
+
+			try {
+				runtime.getSession().settingsManager.applyOverrides({
+					retry: { enabled: true, maxRetries: 3, baseDelayMs: 25 },
+					compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1 },
+				});
+
+				// Auto-retry lifecycle: attempt 1/3 captured during backoff, cleared on recovery/settlement
+				await runtime.prompt("Trigger retry telemetry");
+				assert.equal(retryAttempts, 2);
+				assert.ok(runtimeStateChanges >= 2, "onRuntimeStateChange must fire on auto_retry_start/end");
+				const activeRetry = observedRetryStates.find((s) => s !== undefined);
+				assert.ok(activeRetry, "Expected retryState snapshot during auto_retry_start");
+				assert.equal(activeRetry.attempt, 1);
+				assert.equal(activeRetry.maxAttempts, 3);
+				assert.ok(activeRetry.delayMs >= 1);
+				assert.match(activeRetry.errorMessage ?? "", /429/);
+				assert.equal(runtime.getRetryState(), undefined, "retryState must clear after auto_retry_end / settlement");
+
+				// Add second turn and run real compact() -> compaction_start sets isCompacting=true, compaction_end clears it
+				await runtime.prompt("Second turn with enough text so compaction selects a valid cut point cleanly.");
+				observedCompactingStates.length = 0;
+				await runtime.getSession().compact("Summarize");
+				assert.equal(
+					observedCompactingStates.includes(true),
+					true,
+					"isCompacting() must become true on compaction_start",
+				);
+				assert.equal(runtime.isCompacting(), false, "isCompacting() must reset to false on compaction_end");
+			} finally {
+				runtime.dispose();
+			}
+
+			// 2. Steer while streaming vs steer when idle + getQueuedCount()
+			let releaseTurn1!: () => void;
+			const turn1Gate = new Promise<void>((resolve) => {
+				releaseTurn1 = resolve;
+			});
+			let turn1StartedResolve!: () => void;
+			const turn1Started = new Promise<void>((resolve) => {
+				turn1StartedResolve = resolve;
+			});
+
+			let streamCallCount = 0;
+			const seenPromptLastUsers: string[] = [];
+			const steerCtx = createFakeParentContext({
+				cwd: dir,
+				model,
+				sessionManager: parentSm,
+				streamSimple: (m, reqCtx) => {
+					streamCallCount += 1;
+					const users = extractUserTexts(reqCtx);
+					seenPromptLastUsers.push(users[users.length - 1] ?? "");
+					const stream = createAssistantMessageEventStream();
+					const callIdx = streamCallCount;
+					void (async () => {
+						const partial = makeAssistantMessage(m, [{ type: "text", text: "" }]);
+						stream.push({ type: "start", partial });
+						if (callIdx === 1) {
+							turn1StartedResolve();
+							await turn1Gate;
+						}
+						const text = `Steer reply #${callIdx}`;
+						const doneMsg = makeAssistantMessage(m, [{ type: "text", text }]);
+						stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: doneMsg });
+						stream.push({ type: "done", reason: "stop", message: doneMsg });
+						stream.end(doneMsg);
+					})();
+					return stream;
+				},
+			});
+
+			const steerThread = makeThread(dir, parentSm, model);
+			const steerRuntime = await BtwChildSessionRuntime.create({
+				ctx: steerCtx,
+				thread: steerThread,
+				config: DEFAULT_BTW_CONFIG,
+				parentPrefix: undefined,
+				model,
+				thinkingLevel: "off",
+				callbacks: {},
+			});
+			try {
+				const turn1Done = steerRuntime.prompt("First streaming turn");
+				await turn1Started;
+
+				// Queue one follow-up and one steer while Turn 1 is actively streaming
+				await steerRuntime.prompt("Follow-up after turn 1");
+				await steerRuntime.steer("Urgent steer redirect");
+				assert.equal(steerRuntime.getQueuedCount(), 2, "getQueuedCount() must report queued followUp + steer messages");
+				assert.deepEqual([...steerRuntime.getSession().getSteeringMessages()], ["Urgent steer redirect"]);
+				assert.deepEqual([...steerRuntime.getSession().getFollowUpMessages()], ["Follow-up after turn 1"]);
+
+				releaseTurn1();
+				await turn1Done;
+				assert.equal(steerRuntime.getQueuedCount(), 0, "getQueuedCount() must drop to 0 after settlement");
+				// Steer must be delivered BEFORE follow-up!
+				assert.equal(seenPromptLastUsers[0], "First streaming turn");
+				assert.equal(seenPromptLastUsers[1], "Urgent steer redirect");
+				assert.equal(seenPromptLastUsers[2], "Follow-up after turn 1");
+
+				// Calling steer() while idle must fall back cleanly to starting a normal turn
+				await steerRuntime.steer("Idle steer fallback");
+				assert.equal(seenPromptLastUsers[3], "Idle steer fallback");
+				assert.equal(steerRuntime.getQueuedCount(), 0);
+			} finally {
+				steerRuntime.dispose();
+			}
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("reports accurate getHydrationSource() for live, snapshot, legacy_text, and orphan_parent threads", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-hydration-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		try {
+			const model = makeTestModel();
+			const parentSm = SessionManager.inMemory(dir, { id: "sess-current" });
+			const ctx = createFakeParentContext({
+				cwd: dir,
+				model,
+				sessionManager: parentSm,
+				streamSimple: (m) => {
+					const stream = createAssistantMessageEventStream();
+					queueMicrotask(() => {
+						const msg = makeAssistantMessage(m, [{ type: "text", text: "ok" }]);
+						stream.push({ type: "start", partial: msg });
+						stream.push({ type: "done", reason: "stop", message: msg });
+						stream.end(msg);
+					});
+					return stream;
+				},
+			});
+
+			// 1. Fresh same-session thread (pending Turn 1 excluded by ID) -> "live"
+			const liveThread = makeThread(dir, parentSm, model);
+			liveThread.exchanges.push({ id: "u-pending-1", timestamp: Date.now(), role: "user", text: "Hello" });
+			const rtLive = await BtwChildSessionRuntime.create({
+				ctx,
+				thread: liveThread,
+				config: DEFAULT_BTW_CONFIG,
+				parentPrefix: undefined,
+				model,
+				thinkingLevel: "off",
+				excludeExchangeIds: new Set(["u-pending-1"]),
+				callbacks: {},
+			});
+			assert.equal(rtLive.getHydrationSource(), "live");
+			const snapshotEntries = rtLive.exportSessionEntries();
+			rtLive.dispose();
+
+			// 2. Thread with canonical sessionEntries -> "snapshot"
+			const snapshotThread: BtwThreadRecord = {
+				...liveThread,
+				id: "btw-snapshot-src",
+				sessionEntries: snapshotEntries,
+			};
+			const rtSnap = await BtwChildSessionRuntime.create({
+				ctx,
+				thread: snapshotThread,
+				config: DEFAULT_BTW_CONFIG,
+				parentPrefix: undefined,
+				model,
+				thinkingLevel: "off",
+				callbacks: {},
+			});
+			assert.equal(rtSnap.getHydrationSource(), "snapshot");
+			rtSnap.dispose();
+
+			// 3. Same-session legacy thread with prior committed exchanges and no sessionEntries -> "legacy_text"
+			const legacySameThread = makeThread(dir, parentSm, model);
+			legacySameThread.exchanges.push(
+				{ id: "u-old", timestamp: Date.now() - 500, role: "user", text: "Older question" },
+				{ id: "a-old", timestamp: Date.now() - 400, role: "assistant", text: "Older answer" },
+			);
+			const rtLegacySame = await BtwChildSessionRuntime.create({
+				ctx,
+				thread: legacySameThread,
+				config: DEFAULT_BTW_CONFIG,
+				parentPrefix: undefined,
+				model,
+				thinkingLevel: "off",
+				callbacks: {},
+			});
+			assert.equal(rtLegacySame.getHydrationSource(), "legacy_text");
+			rtLegacySame.dispose();
+
+			// 4. Cross-session thread without sessionEntries + existing parentSessionFile -> "legacy_text"
+			const foreignParentFile = join(dir, "foreign-parent.jsonl");
+			writeFileSync(
+				foreignParentFile,
+				`${JSON.stringify({ type: "session", version: 3, id: "sess-old", timestamp: "2026-12-06T00:00:00Z", cwd: dir })}\n`,
+				"utf8",
+			);
+			const crossWithParent: BtwThreadRecord = {
+				version: 1,
+				schemaVersion: 2,
+				id: "btw-cross-legacy",
+				lifecycle: "saved",
+				mode: "readonly",
+				cwd: dir,
+				createdAtMs: 1_000,
+				updatedAtMs: 1_100,
+				anchor: {
+					parentSessionId: "sess-old",
+					parentSessionFile: foreignParentFile,
+					anchorLeafId: null,
+					forkedAtMs: 1_000,
+					parentMessageCount: 0,
+				},
+				localUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+				exchanges: [{ id: "u-x1", timestamp: 1_050, role: "user", text: "Old thread" }],
+			};
+			const rtCrossLegacy = await BtwChildSessionRuntime.create({
+				ctx,
+				thread: crossWithParent,
+				config: DEFAULT_BTW_CONFIG,
+				parentPrefix: undefined,
+				model,
+				thinkingLevel: "off",
+				callbacks: {},
+			});
+			assert.equal(rtCrossLegacy.getHydrationSource(), "legacy_text");
+			rtCrossLegacy.dispose();
+
+			// 5. Cross-session thread without sessionEntries + missing parentSessionFile -> "orphan_parent"
+			const orphanParentThread: BtwThreadRecord = {
+				...crossWithParent,
+				id: "btw-orphan-parent",
+				sessionEntries: undefined,
+				anchor: {
+					...crossWithParent.anchor,
+					parentSessionFile: join(dir, "nonexistent-parent.jsonl"),
+				},
+			};
+			const rtOrphan = await BtwChildSessionRuntime.create({
+				ctx,
+				thread: orphanParentThread,
+				config: DEFAULT_BTW_CONFIG,
+				parentPrefix: undefined,
+				model,
+				thinkingLevel: "off",
+				callbacks: {},
+			});
+			assert.equal(rtOrphan.getHydrationSource(), "orphan_parent");
+			rtOrphan.dispose();
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

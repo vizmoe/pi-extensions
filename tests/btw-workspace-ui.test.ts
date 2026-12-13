@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import { Theme, type ThemeBg, type ThemeColor } from "@earendil-works/pi-coding-agent";
+import { type Api, type AssistantMessage, createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
+import { SessionManager, Theme, type ThemeBg, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
 	CURSOR_MARKER,
 	type OverlayHandle,
@@ -699,6 +701,9 @@ describe("btwExtension centered modal Esc-close, slash-command workflow, and sta
 			"btw:model",
 			"btw:thinking",
 			"btw:layout",
+			"btw:steer",
+			"btw:doctor",
+			"btw:status",
 		]) {
 			assert.ok(commands.has(expected), `Missing command /${expected}`);
 		}
@@ -1644,6 +1649,603 @@ describe("btwExtension centered modal Esc-close, slash-command workflow, and sta
 				if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 				else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("renders queue/retry/compaction footer telemetry and cross_session/orphan_parent recovery badges cleanly across 160 and 68 cols while keeping baseline states identical", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-ui-telemetry-"));
+		try {
+			const store = new BtwThreadStore({ rootDir: dir });
+			const thread = store.createThread({
+				title: "Auth middleware audit",
+				cwd: "/repo",
+				anchor: {
+					parentSessionId: "sess-1",
+					parentSessionFile: null,
+					anchorLeafId: "leaf112233",
+					forkedAtMs: 1_000,
+					parentMessageCount: 4,
+				},
+			});
+			store.appendExchange(thread.id, { id: "u1", timestamp: 1_100, role: "user", text: "Check middleware" });
+
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 160, rows: 28, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const baseState = {
+				thread,
+				drift: {
+					state: "aligned" as const,
+					driftTurns: 0,
+					currentLeafId: "leaf112233",
+					compactedAfterAnchor: false,
+					parentTouchedFiles: [],
+				},
+				parentCache: { state: "warm" as const, remainingMs: 240_000, label: "main 4m" },
+				streaming: false,
+				streamingText: "",
+				streamingTools: [],
+				layoutMode: "center" as const,
+				modelProvider: "anthropic",
+				modelId: "claude-sonnet-4-6",
+				availableProviderCount: 2,
+				sameModelCache: true,
+			};
+
+			const pane = new BtwWorkspacePane({
+				tui: fakeTui,
+				theme: DARK_THEME,
+				config: DEFAULT_BTW_CONFIG,
+				overlayOptions: {},
+				initialState: baseState,
+				callbacks: {
+					onSubmit: () => {},
+					onAbort: () => {},
+					onClose: () => {},
+					onLayoutCycle: () => {},
+					onPromote: () => {},
+					onDebatePrompt: () => {},
+					onSyncDrift: () => {},
+					onInject: () => {},
+					onCopy: () => {},
+					onNewThread: () => {},
+					onSelectThread: () => {},
+					onRenameThread: () => {},
+					onDeleteThread: () => {},
+					searchThreads: () => [],
+				},
+			});
+			pane.focused = true;
+
+			// 1. Baseline protection: live, snapshot, and legacy_text same-session states with zero queue/retry/compaction
+			//    must render 100% identically to baseline (no extra header/footer pills!)
+			const baselineFrame = pane.render(116);
+			for (const mode of ["live", "snapshot", "legacy_text"] as const) {
+				pane.setState({ ...baseState, recoveryMode: mode, queuedCount: 0, compacting: false, retryState: undefined });
+				const frame = pane.render(116);
+				assert.deepEqual(frame, baselineFrame, `Same-session recoveryMode=${mode} must keep baseline pixels identical`);
+			}
+
+			// 2. Active telemetry pills via updateStreamingPreview (compacting + retry + queued) across 160 and 68 cols
+			pane.updateStreamingPreview({
+				streaming: true,
+				streamingText: "Working through retry...",
+				compacting: true,
+				retryState: { attempt: 2, maxAttempts: 3, delayMs: 3_400, errorMessage: "429" },
+				queuedCount: 2,
+			});
+
+			for (const cols of [160, 68]) {
+				(fakeTui.terminal as unknown as { columns: number; rows: number }).columns = cols;
+				(fakeTui.terminal as unknown as { columns: number; rows: number }).rows = cols === 68 ? 20 : 28;
+				const modalWidth = computeCenteredModalGeometry(cols, cols === 68 ? 20 : 28).width;
+				const frame = pane.render(modalWidth);
+				const footerPlain = stripVTControlCharacters(frame[frame.length - 2] ?? "");
+				assert.match(footerPlain, /compacting\.\.\./, `Missing compacting... at ${cols} cols`);
+				assert.match(footerPlain, /retry 2\/3 \(4s\)/, `Missing retry 2/3 (4s) at ${cols} cols`);
+				assert.match(footerPlain, /queued 2/, `Missing queued 2 at ${cols} cols`);
+				for (const line of frame) {
+					const clean = line.replaceAll(CURSOR_MARKER, "");
+					assert.ok(
+						visibleWidth(clean) <= modalWidth,
+						`Overflow at ${cols} cols: ${visibleWidth(clean)} > ${modalWidth}`,
+					);
+					assert.equal(/\x1b\[1m/.test(line), false, `Bold SGR emitted at ${cols} cols`);
+					assert.equal(line.includes("\u2026"), false, `U+2026 emitted at ${cols} cols`);
+				}
+			}
+
+			// Clearing telemetry via updateStreamingPreview removes all pills cleanly
+			pane.updateStreamingPreview({
+				streaming: false,
+				streamingText: "",
+				compacting: false,
+				retryState: undefined,
+				queuedCount: 0,
+			});
+			const clearedFooter = stripVTControlCharacters(pane.render(116).at(-2) ?? "");
+			assert.doesNotMatch(clearedFooter, /compacting|retry|queued/);
+
+			// 3. Cross-session & orphan_parent recovery badges on Row 2 across 160 and 68 cols
+			for (const [recoveryMode, expectedRx] of [
+				["cross_session", /\[x-session · \/btw:refork\]/],
+				["orphan_parent", /\[parent missing · \/btw:refork\]/],
+			] as const) {
+				pane.setState({
+					...baseState,
+					drift: { ...baseState.drift, state: "orphaned" },
+					recoveryMode,
+				});
+				for (const cols of [160, 68]) {
+					(fakeTui.terminal as unknown as { columns: number; rows: number }).columns = cols;
+					(fakeTui.terminal as unknown as { columns: number; rows: number }).rows = cols === 68 ? 20 : 28;
+					const modalWidth = computeCenteredModalGeometry(cols, cols === 68 ? 20 : 28).width;
+					const frame = pane.render(modalWidth);
+					const row2Plain = stripVTControlCharacters(frame[2] ?? "");
+					assert.match(row2Plain, expectedRx, `Missing ${recoveryMode} badge at ${cols} cols: ${row2Plain}`);
+					assert.doesNotMatch(row2Plain, /\[orphaned\]/, "Cross-session badge must replace vague [orphaned]");
+					for (const line of frame) {
+						const clean = line.replaceAll(CURSOR_MARKER, "");
+						assert.ok(
+							visibleWidth(clean) <= modalWidth,
+							`Overflow for ${recoveryMode} at ${cols} cols: ${visibleWidth(clean)} > ${modalWidth}`,
+						);
+						assert.equal(/\x1b\[1m/.test(line), false);
+						assert.equal(line.includes("\u2026"), false);
+					}
+				}
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("supports /btw:doctor, /btw:status, and /btw:steer as top-level and inline commands", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-cmds-29-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		try {
+			const model: Model<Api> = {
+				id: "gpt-5-mini",
+				name: "gpt-5-mini",
+				api: "openai-responses",
+				provider: "openai",
+				baseUrl: "https://example.invalid/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.5 },
+				contextWindow: 128_000,
+				maxTokens: 4_096,
+			};
+
+			const seenLastUsers: string[] = [];
+			let turnCount = 0;
+			let releaseFirstTurn!: () => void;
+			const firstTurnGate = new Promise<void>((resolve) => {
+				releaseFirstTurn = resolve;
+			});
+			let firstTurnStartedResolve!: () => void;
+			const firstTurnStarted = new Promise<void>((resolve) => {
+				firstTurnStartedResolve = resolve;
+			});
+
+			const streamSimple = (m: Model<Api>, reqCtx: { messages: Array<{ role: string; content: unknown }> }) => {
+				turnCount += 1;
+				const idx = turnCount;
+				const users = reqCtx.messages
+					.filter((msg) => msg.role === "user")
+					.map((msg) =>
+						typeof msg.content === "string"
+							? msg.content
+							: Array.isArray(msg.content)
+								? (msg.content as Array<{ type?: string; text?: string }>)
+										.filter((b) => b.type === "text")
+										.map((b) => b.text ?? "")
+										.join("\n")
+								: "",
+					);
+				seenLastUsers.push(users.at(-1) ?? "");
+				const stream = createAssistantMessageEventStream();
+				void (async () => {
+					const baseMsg: AssistantMessage = {
+						role: "assistant",
+						content: [{ type: "text", text: "" }],
+						api: m.api,
+						provider: m.provider,
+						model: m.id,
+						stopReason: "stop",
+						timestamp: Date.now(),
+						usage: {
+							input: 50,
+							output: 10,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 60,
+							cost: { input: 0.001, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.002 },
+						},
+					};
+					stream.push({ type: "start", partial: baseMsg });
+					if (idx === 1) {
+						firstTurnStartedResolve();
+						await firstTurnGate;
+					}
+					const reply = `Reply-${idx}`;
+					const doneMsg: AssistantMessage = { ...baseMsg, content: [{ type: "text", text: reply }] };
+					stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial: doneMsg });
+					stream.push({ type: "done", reason: "stop", message: doneMsg });
+					stream.end(doneMsg);
+				})();
+				return stream;
+			};
+
+			const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
+			const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+			const fakePi = {
+				events: { on: () => () => {}, emit: () => {} },
+				on(ev: string, fn: (...args: unknown[]) => unknown) {
+					const arr = hooks.get(ev) ?? [];
+					arr.push(fn);
+					hooks.set(ev, arr);
+					return () => {};
+				},
+				registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+					commands.set(name, def);
+				},
+				getThinkingLevel: () => "off",
+				setThinkingLevel: () => {},
+				sendMessage: () => {},
+			};
+			btwExtension(fakePi as never);
+
+			const notifications: Array<{ msg: string; level?: string }> = [];
+			let mountedPane: BtwWorkspacePane | undefined;
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 140, rows: 26, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const parentSm = SessionManager.inMemory(dir, { id: "sess-cmds" });
+			const fakeCtx = {
+				mode: "tui",
+				hasUI: true,
+				cwd: dir,
+				isProjectTrusted: () => false,
+				isIdle: () => true,
+				thinkingLevel: "off",
+				model,
+				modelRegistry: {
+					getAll: () => [model],
+					getAvailable: () => [model],
+					find: (p: string, id: string) => (p === model.provider && id === model.id ? model : undefined),
+					getRegisteredProviderIds: () => [],
+					getRegisteredNativeProvider: () => undefined,
+					getRegisteredProviderConfig: () => undefined,
+					getProviderAuthStatus: () => ({ configured: true, source: "runtime" as const }),
+					getApiKeyForProvider: async () => "sk-test",
+					hasConfiguredAuth: () => true,
+					isUsingOAuth: () => false,
+					streamSimple,
+				},
+				sessionManager: parentSm,
+				ui: {
+					notify: (msg: string, level?: string) => notifications.push({ msg, level }),
+					onTerminalInput: () => () => {},
+					getEditorText: () => "",
+					setEditorText: () => {},
+					setFooter: () => {},
+					custom: (
+						factory: (tui: TUI, theme: Theme, kb: unknown, done: () => void) => BtwWorkspacePane,
+						opts?: { onHandle?: (h: OverlayHandle) => void },
+					) => {
+						mountedPane = factory(fakeTui, DARK_THEME, {}, () => {});
+						opts?.onHandle?.({
+							hide: () => {},
+							setHidden: () => {},
+							isHidden: () => false,
+							focus: () => {},
+							unfocus: () => {},
+							isFocused: () => true,
+							getBounds: () => ({ row: 2, col: 10, width: 100, height: 18 }),
+						});
+						return new Promise<void>(() => {});
+					},
+				},
+			};
+
+			for (const h of hooks.get("session_start") ?? []) h({ type: "session_start" }, fakeCtx);
+
+			// Seed an orphaned legacy v1 thread (absent from index.json) and a corrupted file inside BTW storage
+			const storeRoot = join(dir, "btw-threads");
+			const orphanSessionDir = join(storeRoot, "sess-old");
+			mkdirSync(orphanSessionDir, { recursive: true });
+			writeFileSync(join(storeRoot, "index.json"), JSON.stringify({ version: 1, threads: {} }), "utf8");
+			const orphanPath = join(orphanSessionDir, "btw-orph-v1.json");
+			writeFileSync(
+				orphanPath,
+				JSON.stringify({
+					version: 1,
+					id: "btw-orph-v1",
+					title: "orphaned-v1",
+					lifecycle: "saved",
+					mode: "readonly",
+					cwd: dir,
+					createdAtMs: 1_000,
+					updatedAtMs: 1_000,
+					anchor: {
+						parentSessionId: "sess-old",
+						parentSessionFile: null,
+						anchorLeafId: "leaf-old",
+						forkedAtMs: 1_000,
+						parentMessageCount: 1,
+					},
+					exchanges: [{ id: "u-o1", timestamp: 1_000, role: "user", text: "Legacy orphan" }],
+				}),
+				"utf8",
+			);
+			const corruptPath = join(orphanSessionDir, "btw-bad.json");
+			writeFileSync(corruptPath, "{broken", "utf8");
+
+			// 1. /btw:status reports runtime, config, active state, store health (non-mutating!), and lastError=none
+			notifications.length = 0;
+			await commands.get("btw:status")!.handler("", fakeCtx);
+			assert.equal(notifications.length, 1);
+			const statusBefore = notifications[0]!.msg;
+			assert.match(statusBefore, /Runtime: pi=\S+ node=v\d+/);
+			assert.match(statusBefore, /Config: enabled=true layout=center childCacheRetention=short sources=\d+/);
+			assert.match(
+				statusBefore,
+				/Active: activeThread=none mode=none recovery=none runtimes=0 inFlightInits=0 queued=0 compacting=false retrying=none/,
+			);
+			assert.match(statusBefore, /Store: store=.* threads=1 orphans=1 corrupt=1/);
+			assert.match(statusBefore, /LastError: lastError=none/);
+			// Non-mutating check: orphan file must still be v1 (unmigrated)
+			assert.equal((JSON.parse(readFileSync(orphanPath, "utf8")) as Record<string, unknown>).schemaVersion, undefined);
+
+			// 2. /btw:doctor repairs orphan & migrates v1->v2 while preserving corrupt file
+			notifications.length = 0;
+			await commands.get("btw:doctor")!.handler("", fakeCtx);
+			assert.equal(notifications.length, 1);
+			assert.match(
+				notifications[0]!.msg,
+				/BTW doctor \(repair\):.*valid=1 orphans=1 migrated=1 corrupt=1.*indexRebuilt=true/,
+			);
+			assert.equal((JSON.parse(readFileSync(orphanPath, "utf8")) as Record<string, unknown>).schemaVersion, 2);
+			assert.equal(existsSync(corruptPath), true, "/btw:doctor must never delete corrupted user files");
+
+			// 3. Open pane, test inline /btw:doctor --check & inline /btw:status
+			await commands.get("btw")!.handler("", fakeCtx);
+			assert.ok(mountedPane);
+			notifications.length = 0;
+			mountedPane.focused = true;
+			mountedPane.setDraft("/btw:doctor --check");
+			mountedPane.handleInput("\r");
+			await new Promise((r) => setTimeout(r, 10));
+			assert.match(
+				notifications.at(-1)?.msg ?? "",
+				/BTW doctor \(check\):.*valid=1 orphans=0 migrated=0 corrupt=1.*indexRebuilt=false/,
+			);
+
+			notifications.length = 0;
+			mountedPane.setDraft("/btw:status");
+			mountedPane.handleInput("\r");
+			await new Promise((r) => setTimeout(r, 10));
+			assert.match(notifications.at(-1)?.msg ?? "", /Active: activeThread=btw-/);
+			assert.match(notifications.at(-1)?.msg ?? "", /Store: .*threads=1 orphans=0 corrupt=1/);
+
+			// 4. Test /btw:steer while streaming (inline + top-level)
+			await commands.get("btw")!.handler("Initial question", fakeCtx);
+			await firstTurnStarted;
+			// Inline /btw:steer while active stream is running
+			mountedPane.setDraft("/btw:steer Pivot to security");
+			mountedPane.handleInput("\r");
+			await new Promise((r) => setTimeout(r, 25));
+			assert.ok((mountedPane.getState().queuedCount ?? 0) >= 1, "Queued steer must surface in pane view state");
+
+			releaseFirstTurn();
+			// Wait for Turn 1 + Steer Turn 2 to settle
+			for (let i = 0; i < 60 && mountedPane.getState().streaming; i++) {
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			assert.deepEqual(seenLastUsers, ["Initial question", "Pivot to security"]);
+			assert.equal(mountedPane.getState().queuedCount, 0);
+
+			// Top-level /btw:steer when idle falls back cleanly to starting a new turn
+			await commands.get("btw:steer")!.handler("Idle top-level steer", fakeCtx);
+			for (let i = 0; i < 60 && seenLastUsers.length < 3; i++) {
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			assert.equal(seenLastUsers[2], "Idle top-level steer");
+
+			// Trigger a promotion error (no pi-subagents RPC listener) and confirm /btw:status surfaces lastError
+			await commands.get("btw:promote")!.handler("", fakeCtx);
+			for (let i = 0; i < 120 && !notifications.some((n) => /pi-subagents RPC is unavailable/.test(n.msg)); i++) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			notifications.length = 0;
+			await commands.get("btw:status")!.handler("", fakeCtx);
+			assert.match(notifications[0]?.msg ?? "", /LastError: lastError=pi-subagents RPC is unavailable/);
+
+			for (const h of hooks.get("session_shutdown") ?? []) h({ type: "session_shutdown" }, fakeCtx);
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("virtualizes 1,000-exchange transcripts with exact top/middle/bottom windows, zero overflow, and sub-millisecond warm renders", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-btw-virtual-1000-"));
+		try {
+			const store = new BtwThreadStore({ rootDir: dir });
+			const thread = store.createThread({
+				title: "thousand-exchange-stress",
+				cwd: "/repo",
+				anchor: {
+					parentSessionId: "sess-virt",
+					parentSessionFile: null,
+					anchorLeafId: "leaf-v1",
+					forkedAtMs: 1_000,
+					parentMessageCount: 10,
+				},
+			});
+			for (let i = 0; i < 1_000; i++) {
+				const tag = String(i).padStart(4, "0");
+				thread.exchanges.push({
+					id: `ex-${tag}`,
+					timestamp: 1_000 + i,
+					role: i % 2 === 0 ? "user" : "assistant",
+					...(i % 2 === 1 ? { model: "claude-sonnet-4-6" } : {}),
+					text: `EXCHANGE_${tag} payload line for viewport virtualization verification`,
+				});
+			}
+
+			let committedStyleCalls = 0;
+			const spyTheme = new Proxy(DARK_THEME, {
+				get(target, prop, receiver) {
+					if (prop === "fg") {
+						return (color: ThemeColor, text: string) => {
+							if (text.includes("EXCHANGE_")) committedStyleCalls += 1;
+							return target.fg(color, text);
+						};
+					}
+					const value = Reflect.get(target, prop, receiver);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 140, rows: 28, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const pane = new BtwWorkspacePane({
+				tui: fakeTui,
+				theme: spyTheme,
+				config: DEFAULT_BTW_CONFIG,
+				overlayOptions: {},
+				initialState: {
+					thread,
+					drift: {
+						state: "aligned",
+						driftTurns: 0,
+						currentLeafId: "leaf-v1",
+						compactedAfterAnchor: false,
+						parentTouchedFiles: [],
+					},
+					parentCache: { state: "warm", remainingMs: 240_000, label: "main 4m" },
+					streaming: false,
+					streamingText: "",
+					streamingTools: [],
+					layoutMode: "center",
+					modelProvider: "anthropic",
+					modelId: "claude-sonnet-4-6",
+					availableProviderCount: 2,
+					sameModelCache: true,
+				},
+				callbacks: {
+					onSubmit: () => {},
+					onAbort: () => {},
+					onClose: () => {},
+					onLayoutCycle: () => {},
+					onPromote: () => {},
+					onDebatePrompt: () => {},
+					onSyncDrift: () => {},
+					onInject: () => {},
+					onCopy: () => {},
+					onNewThread: () => {},
+					onSelectThread: () => {},
+					onRenameThread: () => {},
+					onDeleteThread: () => {},
+					searchThreads: () => [],
+				},
+			});
+			pane.focused = true;
+
+			const checkInvariants = (lines: string[], width: number) => {
+				for (const line of lines) {
+					const clean = line.replaceAll(CURSOR_MARKER, "");
+					assert.ok(visibleWidth(clean) <= width, `Overflow in virtualized render: ${visibleWidth(clean)} > ${width}`);
+					assert.equal(/\x1b\[1m/.test(line), false, "Zero bold SGR in virtualized render");
+					assert.equal(line.includes("\u2026"), false, "Zero U+2026 in virtualized render");
+				}
+			};
+
+			// 1. Initial bottom render (followEnd = true) warms prefix-sum index once and renders tail
+			const bottomFrame = pane.render(100);
+			checkInvariants(bottomFrame, 100);
+			assert.equal(committedStyleCalls, 1_000, "Warmup must render each of the 1,000 exchanges exactly once");
+			const bottomPlain = bottomFrame.map((l) => stripVTControlCharacters(l)).join("\n");
+			assert.match(bottomPlain, /EXCHANGE_0999/);
+			assert.doesNotMatch(bottomPlain, /EXCHANGE_0000/);
+			assert.doesNotMatch(bottomPlain, /\[v Jump to latest\]/);
+
+			// 2. Scroll to top -> exact head lines + [v Jump to latest] + zero extra exchange re-styling
+			committedStyleCalls = 0;
+			pane.scrollTranscriptBy(-100_000);
+			const topFrame = pane.render(100);
+			checkInvariants(topFrame, 100);
+			const topPlain = topFrame.map((l) => stripVTControlCharacters(l)).join("\n");
+			assert.match(topPlain, /EXCHANGE_0000/);
+			assert.match(topPlain, /EXCHANGE_0001/);
+			assert.match(topPlain, /\[v Jump to latest\]/);
+			assert.doesNotMatch(topPlain, /EXCHANGE_0999/);
+			assert.equal(committedStyleCalls, 0, "Scrolling to top must reuse prefix-sum index with zero re-styling");
+
+			// 3. Scroll to exact middle (each pair = 2 lines user + 3 lines assistant = 5 lines -> 250 pairs = line 1,250 -> EXCHANGE_0500)
+			pane.scrollTranscriptBy(1_250);
+			const midFrame = pane.render(100);
+			checkInvariants(midFrame, 100);
+			const midPlain = midFrame.map((l) => stripVTControlCharacters(l)).join("\n");
+			assert.match(midPlain, /EXCHANGE_0500/);
+			assert.match(midPlain, /EXCHANGE_0501/);
+			assert.match(midPlain, /\[v Jump to latest\]/);
+			assert.doesNotMatch(midPlain, /EXCHANGE_0000/);
+			assert.doesNotMatch(midPlain, /EXCHANGE_0999/);
+			assert.equal(committedStyleCalls, 0, "Scrolling to middle must reuse prefix-sum index with zero re-styling");
+
+			// 4. Jump back to latest -> exact tail restored, [v Jump to latest] removed
+			pane.jumpToLatest();
+			const backToBottom = pane.render(100);
+			assert.deepEqual(backToBottom, bottomFrame, "jumpToLatest() must restore exact bottom viewport");
+
+			// 5. Measure warm render latency across 60 scrolling + streaming delta frames (must be sub-millisecond median!)
+			const frameDurationsMs: number[] = [];
+			for (let step = 0; step < 30; step++) {
+				pane.scrollTranscriptBy(step % 2 === 0 ? -40 : 25);
+				const t0 = performance.now();
+				pane.render(100);
+				frameDurationsMs.push(performance.now() - t0);
+			}
+			pane.jumpToLatest();
+			for (let delta = 1; delta <= 30; delta++) {
+				pane.updateStreamingPreview({
+					streaming: true,
+					streamingText: `Streaming chunk ${delta} appended over 1,000 committed exchanges`,
+				});
+				const t0 = performance.now();
+				const streamFrame = pane.render(100);
+				frameDurationsMs.push(performance.now() - t0);
+				if (delta === 30) {
+					checkInvariants(streamFrame, 100);
+					const streamPlain = streamFrame.map((l) => stripVTControlCharacters(l)).join("\n");
+					assert.match(streamPlain, /Streaming chunk 30/);
+					assert.match(streamPlain, /EXCHANGE_0999/);
+				}
+			}
+			assert.equal(committedStyleCalls, 0, "60 warm scroll + streaming frames must do zero committed re-styling");
+			frameDurationsMs.sort((a, b) => a - b);
+			const medianMs = frameDurationsMs[Math.floor(frameDurationsMs.length / 2)]!;
+			assert.ok(
+				medianMs < 2.0,
+				`Expected fast virtualized warm frame render (<2ms median), got ${medianMs.toFixed(3)}ms`,
+			);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

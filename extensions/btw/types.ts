@@ -7,6 +7,26 @@ export type BtwThreadMode = "readonly" | "promoted" | "debate";
 export type BtwThreadLifecycle = "ephemeral" | "saved" | "promoted";
 export type BtwAnchorState = "aligned" | "drifted" | "compacted" | "orphaned";
 export type BtwDebateTransport = "auto" | "subagents" | "direct";
+export type BtwRecoveryMode = "live" | "snapshot" | "legacy_text" | "cross_session" | "orphan_parent";
+
+export interface BtwRetryState {
+	attempt: number;
+	maxAttempts: number;
+	delayMs: number;
+	errorMessage?: string;
+}
+
+export interface BtwStoreDoctorReport {
+	rootDir: string;
+	scannedFiles: number;
+	validThreads: number;
+	repairedOrphans: string[];
+	migratedThreads: string[];
+	corruptedFiles: Array<{ path: string; reason: string }>;
+	cleanedStaleLocks: string[];
+	cleanedTempFiles: string[];
+	indexRebuilt: boolean;
+}
 
 export interface BtwModelRef {
 	provider: string;
@@ -70,6 +90,7 @@ export interface BtwDebateConfig {
 
 export interface BtwThreadRecord {
 	version: 1;
+	schemaVersion?: 1 | 2;
 	id: string;
 	title?: string;
 	lifecycle: BtwThreadLifecycle;

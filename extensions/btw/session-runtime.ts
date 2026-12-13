@@ -35,6 +35,7 @@ import {
 	type BtwConfig,
 	type BtwExchangeEntry,
 	type BtwParentPrefixSnapshot,
+	type BtwRetryState,
 	type BtwThreadRecord,
 	type BtwToolActivity,
 	type BtwUsageTotals,
@@ -43,12 +44,15 @@ import {
 	truncateAscii,
 } from "./types.ts";
 
+export type BtwHydrationSource = "live" | "snapshot" | "legacy_text" | "orphan_parent";
+
 export interface BtwRuntimeCallbacks {
 	onStreamStart?: () => void;
 	onStreamEnd?: () => void;
 	onTextDelta?: (accumulatedText: string) => void;
 	onThinkingDelta?: (accumulatedThinking: string) => void;
 	onToolActivity?: (activities: readonly BtwToolActivity[]) => void;
+	onRuntimeStateChange?: () => void;
 	onTurnComplete?: (exchange: BtwExchangeEntry) => void;
 	onSessionEntriesChange?: (entries: FileEntry[]) => void;
 	onError?: (message: string) => void;
@@ -498,20 +502,29 @@ export function buildSeedMessagesForThread(
 export class BtwChildSessionRuntime {
 	readonly thread: BtwThreadRecord;
 	private readonly session: AgentSession;
+	private readonly hydrationSource: BtwHydrationSource;
 	private readonly unsubEvents: () => void;
 	private streaming = false;
 	private startingRun = false;
 	private currentText = "";
 	private currentThinking = "";
 	private currentTools: BtwToolActivity[] = [];
-	private pendingPrompts: string[] = [];
+	private retryState: BtwRetryState | undefined;
+	private compacting = false;
+	private pendingPrompts: Array<{ text: string; behavior: "followUp" | "steer" }> = [];
 	private pendingErrorExchange: BtwExchangeEntry | undefined;
 	private callbacks: BtwRuntimeCallbacks;
 	private disposed = false;
 
-	private constructor(thread: BtwThreadRecord, session: AgentSession, callbacks: BtwRuntimeCallbacks) {
+	private constructor(
+		thread: BtwThreadRecord,
+		session: AgentSession,
+		hydrationSource: BtwHydrationSource,
+		callbacks: BtwRuntimeCallbacks,
+	) {
 		this.thread = thread;
 		this.session = session;
+		this.hydrationSource = hydrationSource;
 		this.callbacks = callbacks;
 		this.unsubEvents = session.subscribe((ev) => this.handleSessionEvent(ev));
 	}
@@ -597,7 +610,9 @@ export class BtwChildSessionRuntime {
 		await loader.reload();
 
 		let sessionManager: SessionManager;
+		let hydrationSource: BtwHydrationSource;
 		if (thread.sessionEntries && thread.sessionEntries.length > 0) {
+			hydrationSource = "snapshot";
 			// Clone before passing to SessionManager.inMemory because Pi 1.9.0 assigns the array without copying
 			sessionManager = SessionManager.inMemory(cwd, undefined, structuredClone(thread.sessionEntries));
 			const outOfBand = buildOutOfBandExchangeMessages(ctx, thread, thread.sessionEntries, excludeExchangeIds);
@@ -605,6 +620,14 @@ export class BtwChildSessionRuntime {
 				appendSeedMessage(sessionManager, msg);
 			}
 		} else {
+			const isSameParentSession = thread.anchor.parentSessionId === ctx.sessionManager.getSessionId();
+			if (!isSameParentSession) {
+				const hasParentFile = Boolean(thread.anchor.parentSessionFile && existsSync(thread.anchor.parentSessionFile));
+				hydrationSource = hasParentFile ? "legacy_text" : "orphan_parent";
+			} else {
+				const hasPriorCommittedExchanges = thread.exchanges.some((ex) => !excludeExchangeIds?.has(ex.id));
+				hydrationSource = hasPriorCommittedExchanges ? "legacy_text" : "live";
+			}
 			sessionManager = SessionManager.inMemory(cwd);
 			const seedMessages = buildSeedMessagesForThread(ctx, thread, excludeExchangeIds);
 			for (const msg of seedMessages) {
@@ -626,11 +649,29 @@ export class BtwChildSessionRuntime {
 			sessionStartEvent: { type: "session_start", reason: "startup" },
 		});
 
-		return new BtwChildSessionRuntime(thread, session, callbacks);
+		return new BtwChildSessionRuntime(thread, session, hydrationSource, callbacks);
 	}
 
 	getSession(): AgentSession {
 		return this.session;
+	}
+
+	getHydrationSource(): BtwHydrationSource {
+		return this.hydrationSource;
+	}
+
+	getQueuedCount(): number {
+		if (this.disposed) return 0;
+		const sdkPending = typeof this.session.pendingMessageCount === "number" ? this.session.pendingMessageCount : 0;
+		return this.pendingPrompts.length + Math.max(0, sdkPending);
+	}
+
+	getRetryState(): BtwRetryState | undefined {
+		return this.retryState ? { ...this.retryState } : undefined;
+	}
+
+	isCompacting(): boolean {
+		return !this.disposed && (this.compacting || Boolean(this.session.isCompacting));
 	}
 
 	exportSessionEntries(): FileEntry[] {
@@ -672,12 +713,18 @@ export class BtwChildSessionRuntime {
 
 	private finishStreaming(): void {
 		const wasStreaming = this.streaming;
+		const hadRuntimeState = this.retryState !== undefined || this.compacting;
 		this.streaming = false;
 		this.startingRun = false;
 		this.currentText = "";
 		this.currentThinking = "";
 		this.currentTools = [];
+		this.retryState = undefined;
+		this.compacting = false;
 		this.pendingErrorExchange = undefined;
+		if (hadRuntimeState) {
+			this.callbacks.onRuntimeStateChange?.();
+		}
 		if (wasStreaming) {
 			this.callbacks.onStreamEnd?.();
 		}
@@ -686,8 +733,10 @@ export class BtwChildSessionRuntime {
 	private async drainPendingPromptsToActiveRun(): Promise<void> {
 		while (!this.disposed && this.session.isStreaming && this.pendingPrompts.length > 0) {
 			const next = this.pendingPrompts.shift()!;
+			this.callbacks.onRuntimeStateChange?.();
 			try {
-				await this.session.prompt(next, { streamingBehavior: "followUp" });
+				await this.session.prompt(next.text, { streamingBehavior: next.behavior });
+				this.callbacks.onRuntimeStateChange?.();
 			} catch (error) {
 				const msg = error instanceof Error ? error.message : String(error);
 				this.callbacks.onError?.(msg);
@@ -747,6 +796,7 @@ export class BtwChildSessionRuntime {
 		if (this.session.isStreaming) {
 			try {
 				await this.session.prompt(text, { streamingBehavior: "followUp" });
+				this.callbacks.onRuntimeStateChange?.();
 			} catch (error) {
 				const msg = error instanceof Error ? error.message : String(error);
 				this.callbacks.onError?.(msg);
@@ -759,16 +809,49 @@ export class BtwChildSessionRuntime {
 
 		// Preflight in progress or non-idle session (e.g. manual compaction): buffer locally and drain on settlement
 		if (this.startingRun || !this.session.isIdle) {
-			this.pendingPrompts.push(text);
+			this.pendingPrompts.push({ text, behavior: "followUp" });
+			this.callbacks.onRuntimeStateChange?.();
 			return;
 		}
 
 		await this.startIdlePrompt(text, true);
 	}
 
+	async steer(text: string): Promise<void> {
+		if (this.disposed) throw new Error("BTW runtime has been disposed.");
+
+		// Active run in Pi: steer immediately via Pi SDK streamingBehavior: "steer"
+		if (this.session.isStreaming) {
+			try {
+				await this.session.prompt(text, { streamingBehavior: "steer" });
+				this.callbacks.onRuntimeStateChange?.();
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				this.callbacks.onError?.(msg);
+				if (!this.disposed && this.session.isIdle && !this.session.isStreaming && !this.startingRun) {
+					this.finishStreaming();
+				}
+			}
+			return;
+		}
+
+		// Preflight in progress or non-idle session: buffer as steer so it preempts once active
+		if (this.startingRun || !this.session.isIdle) {
+			this.pendingPrompts.push({ text, behavior: "steer" });
+			this.callbacks.onRuntimeStateChange?.();
+			return;
+		}
+
+		// Idle session: fall back cleanly to normal prompt
+		await this.prompt(text);
+	}
+
 	async abort(): Promise<void> {
 		if (this.disposed) return;
 		this.pendingPrompts = [];
+		this.retryState = undefined;
+		this.compacting = false;
+		this.callbacks.onRuntimeStateChange?.();
 		try {
 			await this.session.abort();
 		} catch {
@@ -883,12 +966,42 @@ export class BtwChildSessionRuntime {
 			return;
 		}
 
+		if (ev.type === "queue_update") {
+			this.callbacks.onRuntimeStateChange?.();
+			return;
+		}
+
+		if (ev.type === "auto_retry_start") {
+			this.retryState = {
+				attempt: ev.attempt,
+				maxAttempts: ev.maxAttempts,
+				delayMs: ev.delayMs,
+				...(ev.errorMessage ? { errorMessage: ev.errorMessage } : {}),
+			};
+			this.callbacks.onRuntimeStateChange?.();
+			return;
+		}
+
+		if (ev.type === "auto_retry_end") {
+			this.retryState = undefined;
+			this.callbacks.onRuntimeStateChange?.();
+			return;
+		}
+
+		if (ev.type === "compaction_start") {
+			this.compacting = true;
+			this.callbacks.onRuntimeStateChange?.();
+			return;
+		}
+
 		if (ev.type === "turn_end") {
 			this.syncSessionEntries();
 			return;
 		}
 
 		if (ev.type === "compaction_end") {
+			this.compacting = false;
+			this.callbacks.onRuntimeStateChange?.();
 			this.syncSessionEntries();
 			if (
 				!this.disposed &&
@@ -899,15 +1012,21 @@ export class BtwChildSessionRuntime {
 				this.pendingPrompts.length > 0
 			) {
 				const next = this.pendingPrompts.shift()!;
+				this.callbacks.onRuntimeStateChange?.();
 				queueMicrotask(() => {
 					if (this.disposed) return;
-					void this.startIdlePrompt(next, !this.streaming);
+					void this.startIdlePrompt(next.text, !this.streaming);
 				});
 			}
 			return;
 		}
 
 		if (ev.type === "agent_settled") {
+			if (this.retryState !== undefined || this.compacting) {
+				this.retryState = undefined;
+				this.compacting = false;
+				this.callbacks.onRuntimeStateChange?.();
+			}
 			if (this.pendingErrorExchange) {
 				const errEx = this.pendingErrorExchange;
 				this.pendingErrorExchange = undefined;
@@ -927,9 +1046,10 @@ export class BtwChildSessionRuntime {
 			}
 			if (!this.disposed && this.pendingPrompts.length > 0) {
 				const next = this.pendingPrompts.shift()!;
+				this.callbacks.onRuntimeStateChange?.();
 				queueMicrotask(() => {
 					if (this.disposed) return;
-					void this.startIdlePrompt(next, false);
+					void this.startIdlePrompt(next.text, false);
 				});
 				return;
 			}
@@ -948,6 +1068,8 @@ export class BtwChildSessionRuntime {
 		}
 		this.disposed = true;
 		this.pendingPrompts = [];
+		this.retryState = undefined;
+		this.compacting = false;
 		this.pendingErrorExchange = undefined;
 		try {
 			this.unsubEvents();
