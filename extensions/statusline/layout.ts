@@ -803,6 +803,9 @@ function buildGitFullFlags(theme: Theme, g: StatusSnapshot["git"], cfg: Statusli
 			flags.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
 		}
 	}
+	if (g.scanTruncated || (g.unhashedLargeCount ?? 0) > 0) {
+		flags.push(theme.fg("dim", "~?"));
+	}
 	if (flags.length > 0) return `  ${flags.join("  ")}`;
 	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
 }
@@ -825,6 +828,9 @@ function buildGitCompactSuffix(
 			parts.push(paintTone(theme, "amber", iconLabel(ICONS.behind, String(g.behind))));
 		}
 	}
+	if (g.scanTruncated || (g.unhashedLargeCount ?? 0) > 0) {
+		parts.push(theme.fg("dim", "~?"));
+	}
 	if (parts.length > 0) return ` ${parts.join(" ")}`;
 	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
 }
@@ -837,6 +843,7 @@ function buildGitMinDirty(
 ): string {
 	if (hasConflictOrOp) return ` ${theme.fg("error", ICONS.warning)}`;
 	if (dirtyTotal > 0) return ` ${paintTone(theme, "amber", ICONS.unstaged)}`;
+	if (g.scanTruncated || (g.unhashedLargeCount ?? 0) > 0) return ` ${theme.fg("dim", "~?")}`;
 	return g.scanned ? ` ${theme.fg("success", ICONS.clean)}` : "";
 }
 
