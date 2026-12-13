@@ -144,12 +144,18 @@ export function shouldAcceptQuotaWrite(
  * status-aware Negative Cache records across sessions.
  */
 export class SharedQuotaCache {
+	private readonly cacheDir: string;
 	private readonly quotasDir: string;
 	private readonly locksDir: string;
 
 	constructor(cacheDir = join(getPiAgentDir(), "cache")) {
+		this.cacheDir = cacheDir;
 		this.quotasDir = join(cacheDir, QUOTAS_SUBDIR);
 		this.locksDir = join(cacheDir, "locks");
+	}
+
+	getCacheDir(): string {
+		return this.cacheDir;
 	}
 
 	private partitionPath(key: string): string {

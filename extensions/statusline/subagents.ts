@@ -716,6 +716,14 @@ function findAsyncDirOnDisk(runId: string): string | undefined {
  *    reload recovery via `PI_SUBAGENTS_TEMP_ROOT` / `tmpdir()`, and authoritative RPC `status` reconciliation.
  * 3. Scheduled runs: `<cwd>/.pi/subagents/schedules/<id>/schedule.json` + `fs.watch` + RPC `manage` (`schedule.list`).
  */
+export interface SubagentTrackerDiagnostics {
+	asyncWatchers: number;
+	scheduleWatcherActive: boolean;
+	activeTasks: number;
+	totalTasks: number;
+	schedulesCount: number;
+}
+
 export class SubagentTracker {
 	private readonly tasks = new Map<string, TrackedTask>();
 	private readonly asyncDirs = new Map<string, string>();
@@ -1698,6 +1706,23 @@ export class SubagentTracker {
 			if (!item.coordinator && isActiveSubagentState(item.state)) return true;
 		}
 		return false;
+	}
+
+	getDiagnostics(): SubagentTrackerDiagnostics {
+		let activeTasks = 0;
+		let totalTasks = 0;
+		for (const item of this.tasks.values()) {
+			if (item.coordinator) continue;
+			totalTasks += 1;
+			if (isActiveSubagentState(item.state)) activeTasks += 1;
+		}
+		return {
+			asyncWatchers: this.asyncWatchers.size,
+			scheduleWatcherActive: this.scheduleWatcher !== undefined,
+			activeTasks,
+			totalTasks,
+			schedulesCount: this.schedules.size,
+		};
 	}
 
 	getSnapshot(nowMs = Date.now()): SubagentSnapshot {

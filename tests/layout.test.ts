@@ -1389,4 +1389,101 @@ describe("responsive multi-line statusline layout", () => {
 		const withUndefined = renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, shimmerPhaseMs: 0 }, DEFAULT_CONFIG, 160);
 		assert.deepEqual(withFalse, withUndefined);
 	});
+
+	it("renders subtle dim ~? marker only when scanTruncated or unhashedLargeCount > 0 with zero bold SGR and zero overflow", () => {
+		const truncatedCleanSnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			shimmerPhaseMs: 0,
+			subagents: { activeCount: 0, attentionCount: 0, items: [] },
+			git: {
+				...RICH_SNAPSHOT.git,
+				staged: 0,
+				unstaged: 0,
+				untracked: 0,
+				conflicted: 0,
+				ahead: 0,
+				behind: 0,
+				scanTruncated: true,
+				unhashedLargeCount: 0,
+			},
+		};
+		const unhashedDirtySnap: StatusSnapshot = {
+			...RICH_SNAPSHOT,
+			shimmerPhaseMs: 0,
+			subagents: { activeCount: 0, attentionCount: 0, items: [] },
+			git: {
+				...RICH_SNAPSHOT.git,
+				staged: 0,
+				unstaged: 2,
+				untracked: 0,
+				conflicted: 0,
+				ahead: 1,
+				behind: 0,
+				scanTruncated: false,
+				unhashedLargeCount: 2,
+			},
+		};
+
+		// Wide layout: truncated clean repo shows dim ~? instead of clean checkmark
+		const truncWide = renderStatusline(DARK_THEME, truncatedCleanSnap, DEFAULT_CONFIG, 140);
+		for (const line of truncWide) {
+			assert.equal(/\x1b\[1m/.test(line), false, "Truncated scan marker must never emit bold SGR");
+			assert.ok(visibleWidth(line) <= 140);
+		}
+		const truncRow3 = stripVTControlCharacters(truncWide[2]!);
+		assert.match(truncRow3, /\uE725 main {2}~\?/);
+		assert.doesNotMatch(truncRow3, /\uF00C/);
+		assert.equal(truncWide[2]!.includes(DARK_THEME.fg("dim", "~?")), true);
+
+		// Wide layout: unhashedLargeCount > 0 appends dim ~? alongside dirty flags
+		const unhashedWide = renderStatusline(DARK_THEME, unhashedDirtySnap, DEFAULT_CONFIG, 140);
+		for (const line of unhashedWide) {
+			assert.equal(/\x1b\[1m/.test(line), false);
+			assert.ok(visibleWidth(line) <= 140);
+		}
+		const unhashedRow3 = stripVTControlCharacters(unhashedWide[2]!);
+		assert.match(unhashedRow3, /\uE725 main {2}\uF459 {2}2 {2}\uF062 1 {2}~\?/);
+		assert.equal(unhashedWide[2]!.includes(DARK_THEME.fg("dim", "~?")), true);
+
+		// Compact & narrow widths: zero bold SGR and zero overflow for both truncated and unhashedLargeCount
+		for (const snap of [truncatedCleanSnap, unhashedDirtySnap]) {
+			for (const width of [90, 64, 48, 32]) {
+				const compactLines = renderStatusline(
+					DARK_THEME,
+					snap,
+					{ ...DEFAULT_CONFIG, layout: "compact", maxLines: 1 },
+					width,
+				);
+				for (const line of compactLines) {
+					assert.equal(/\x1b\[1m/.test(line), false);
+					assert.ok(visibleWidth(line) <= width, `Overflow at width=${width}: ${stripVTControlCharacters(line)}`);
+				}
+			}
+		}
+		// Balanced width with compact git variant renders dim ~? cleanly
+		const compactGitLine = renderStatusline(
+			DARK_THEME,
+			truncatedCleanSnap,
+			{ ...DEFAULT_CONFIG, layout: "compact", maxLines: 1 },
+			120,
+		)[0]!;
+		assert.ok(stripVTControlCharacters(compactGitLine).includes("~?"));
+		assert.equal(compactGitLine.includes(DARK_THEME.fg("dim", "~?")), true);
+
+		// Explicit `scanTruncated: false, unhashedLargeCount: 0` is 100% byte-identical to omitted/undefined
+		for (const cfg of [DEFAULT_CONFIG, { ...DEFAULT_CONFIG, layout: "compact" as const, maxLines: 1 }]) {
+			const withExplicitFalse = renderStatusline(
+				DARK_THEME,
+				{
+					...RICH_SNAPSHOT,
+					shimmerPhaseMs: 0,
+					git: { ...RICH_SNAPSHOT.git, scanTruncated: false, unhashedLargeCount: 0 },
+				},
+				cfg,
+				160,
+			);
+			const withOmitted = renderStatusline(DARK_THEME, { ...RICH_SNAPSHOT, shimmerPhaseMs: 0 }, cfg, 160);
+			assert.deepEqual(withExplicitFalse, withOmitted);
+		}
+	});
 });

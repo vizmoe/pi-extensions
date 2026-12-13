@@ -32,6 +32,14 @@ const MAGPIE_USAGE_WATCH_MIN_GAP_MS = 8_000;
 const BLURRED_POLL_MULTIPLIER = 3;
 const TOKEN_BUCKET_REFILLED_GRACE_MS = 15_000;
 
+export interface QuotaManagerDiagnostics {
+	activeWatchers: number;
+	activeTimers: number;
+	cacheDir: string;
+	lastError?: string;
+	diagnostic: QuotaDiagnostic | undefined;
+}
+
 interface QuotaContextInput {
 	model: Model<Api> | undefined;
 	modelRegistry: ModelRegistry;
@@ -58,6 +66,7 @@ export class QuotaManager {
 	private focused = true;
 	private inFlightController: AbortController | undefined;
 	private pollTimer: ReturnType<typeof setInterval> | undefined;
+	private postTurnTimer: ReturnType<typeof setTimeout> | undefined;
 	private magpieWatcher: FSWatcher | undefined;
 	private watcherDebounce: ReturnType<typeof setTimeout> | undefined;
 	private usageWatcherDebounce: ReturnType<typeof setTimeout> | undefined;
@@ -65,6 +74,7 @@ export class QuotaManager {
 	private sharedCacheWatcher: FSWatcher | undefined;
 	private sharedCacheDebounce: ReturnType<typeof setTimeout> | undefined;
 	private contextProvider: (() => QuotaContextInput) | undefined;
+	private lastError: string | undefined;
 	private disposed = false;
 
 	private readonly sharedCache: SharedQuotaCache;
@@ -137,6 +147,26 @@ export class QuotaManager {
 		};
 	}
 
+	/** Lightweight resource + diagnostic summary for `/statusline info` and debugging. */
+	getDiagnostics(nowMs = Date.now()): QuotaManagerDiagnostics {
+		const activeWatchers = (this.magpieWatcher ? 1 : 0) + (this.sharedCacheWatcher ? 1 : 0);
+		const activeTimers = [
+			this.pollTimer,
+			this.postTurnTimer,
+			this.watcherDebounce,
+			this.usageWatcherDebounce,
+			this.settingsWatcherDebounce,
+			this.sharedCacheDebounce,
+		].filter(Boolean).length;
+		return {
+			activeWatchers,
+			activeTimers,
+			cacheDir: this.sharedCache.getCacheDir(),
+			...(this.lastError ? { lastError: this.lastError } : {}),
+			diagnostic: this.getDiagnostic(nowMs),
+		};
+	}
+
 	start(contextProvider: () => QuotaContextInput): void {
 		this.contextProvider = contextProvider;
 		this.disposed = false;
@@ -157,6 +187,9 @@ export class QuotaManager {
 		const targetKey = model ? `${model.provider}/${model.id}` : "";
 		const targetChanged = targetKey !== this.activeTargetKey;
 		this.activeTargetKey = targetKey;
+		if (targetChanged) {
+			this.lastError = undefined;
+		}
 
 		if (!model) {
 			this.clearWatchers();
@@ -372,10 +405,12 @@ export class QuotaManager {
 		}
 		const now = Date.now();
 		if (now - this.lastFetchAtMs < POST_TURN_COOLDOWN_MS) return;
-		const timer = setTimeout(() => {
+		if (this.postTurnTimer) clearTimeout(this.postTurnTimer);
+		this.postTurnTimer = setTimeout(() => {
+			this.postTurnTimer = undefined;
 			if (!this.disposed) void this.refresh(true);
 		}, 1_500);
-		timer.unref?.();
+		this.postTurnTimer.unref?.();
 	}
 
 	/**
@@ -457,6 +492,10 @@ export class QuotaManager {
 		if (this.pollTimer) {
 			clearInterval(this.pollTimer);
 			this.pollTimer = undefined;
+		}
+		if (this.postTurnTimer) {
+			clearTimeout(this.postTurnTimer);
+			this.postTurnTimer = undefined;
 		}
 		this.contextProvider = undefined;
 	}
@@ -541,9 +580,15 @@ export class QuotaManager {
 			let entries: MagpieQuotaEntryRaw[];
 			try {
 				entries = await fetchMagpieQuotasHttp(endpoint, apiKey, controller.signal);
-			} catch {
+				this.lastError = undefined;
+			} catch (err) {
 				if (controller.signal.aborted) return this.snapshot;
 				entries = readMagpieQuotasFromDisk();
+				if (entries.length === 0) {
+					this.lastError = err instanceof Error ? err.message : String(err);
+				} else {
+					this.lastError = undefined;
+				}
 			}
 
 			const fetchedFastModels = await modelsPromise;
@@ -569,9 +614,12 @@ export class QuotaManager {
 			const next = selectMagpieQuota(entries, model.id, { nowMs: Date.now(), latestResponseId });
 			this.updateSnapshot(next);
 			return this.snapshot;
-		} catch {
-			if (!controller.signal.aborted && !this.disposed && this.snapshot && this.activeTargetKey === fetchTargetKey) {
-				this.updateSnapshot({ ...this.snapshot, stale: true });
+		} catch (err) {
+			if (!controller.signal.aborted && !this.disposed && this.activeTargetKey === fetchTargetKey) {
+				this.lastError = err instanceof Error ? err.message : String(err);
+				if (this.snapshot) {
+					this.updateSnapshot({ ...this.snapshot, stale: true });
+				}
 			}
 			return this.snapshot;
 		} finally {
@@ -670,6 +718,7 @@ export class QuotaManager {
 
 			const doneMs = Date.now();
 			if (outcome.status === "ok") {
+				this.lastError = undefined;
 				this.circuitBreaker.recordSuccess(partitionKey);
 				breakerSettled = true;
 				this.sharedCache.clearNegative(partitionKey);
@@ -689,6 +738,7 @@ export class QuotaManager {
 			}
 
 			if (outcome.status === "schema_drift") {
+				this.lastError = outcome.reason ?? "schema_drift";
 				this.lastSchemaDriftAt.set(partitionKey, doneMs);
 				this.circuitBreaker.recordFailure(partitionKey, "schema_drift", doneMs);
 				breakerSettled = true;
@@ -710,6 +760,7 @@ export class QuotaManager {
 			}
 
 			if (outcome.status === "error") {
+				this.lastError = outcome.message ?? outcome.kind;
 				this.circuitBreaker.recordFailure(partitionKey, outcome.kind, doneMs);
 				breakerSettled = true;
 				this.sharedCache.writeNegative(partitionKey, {
@@ -730,16 +781,12 @@ export class QuotaManager {
 			}
 
 			return this.snapshot;
-		} catch {
-			if (
-				controller &&
-				!controller.signal.aborted &&
-				!this.disposed &&
-				this.snapshot &&
-				this.activeTargetKey === fetchTargetKey &&
-				this.snapshot.acquisition === "active_poll"
-			) {
-				this.updateSnapshot({ ...this.snapshot, stale: true });
+		} catch (err) {
+			if (controller && !controller.signal.aborted && !this.disposed && this.activeTargetKey === fetchTargetKey) {
+				this.lastError = err instanceof Error ? err.message : String(err);
+				if (this.snapshot && this.snapshot.acquisition === "active_poll") {
+					this.updateSnapshot({ ...this.snapshot, stale: true });
+				}
 			}
 			return this.snapshot;
 		} finally {

@@ -7,7 +7,10 @@ import { stripVTControlCharacters } from "node:util";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { Theme, type ThemeBg, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { DEFAULT_CONFIG } from "../extensions/statusline/config.ts";
 import statuslineExtension from "../extensions/statusline/index.ts";
+import { QuotaManager } from "../extensions/statusline/quota/index.ts";
+import { SubagentTracker } from "../extensions/statusline/subagents.ts";
 
 function loadDarkTheme(): Theme {
 	const raw = JSON.parse(
@@ -43,14 +46,22 @@ type FooterComponent = Component & {
 	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
 };
 
-function createHarness(tuiMode: "fullscreen" | "regular") {
+function createHarness(
+	tuiMode: "fullscreen" | "regular",
+	options: {
+		cwd?: string;
+		model?: { provider: string; id: string; api: string; reasoning: boolean; contextWindow: number };
+	} = {},
+) {
 	const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
 	const terminalWrites: string[] = [];
 	const notifications: Array<{ msg: string; level: string }> = [];
 	let currentThinking: ThinkingLevel = "high";
 	let mountedFooter: FooterComponent | undefined;
 	let renderRequests = 0;
 	let inputListener: ((data: string) => unknown) | undefined;
+	const workDir = options.cwd ?? "/tmp/demo-project";
 
 	const entries = [
 		{
@@ -114,10 +125,10 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 	const fakeCtx = {
 		mode: "tui",
 		hasUI: true,
-		cwd: "/tmp/demo-project",
+		cwd: workDir,
 		isProjectTrusted: () => false,
 		isIdle: () => true,
-		model: {
+		model: options.model ?? {
 			provider: "magpie",
 			id: "codex/gpt-6.2-astra",
 			api: "openai-responses",
@@ -134,13 +145,15 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 		}),
 		modelRegistry: {
 			getAvailable: () => [{ provider: "magpie", id: "codex/gpt-6.2-astra", reasoning: true, contextWindow: 500_000 }],
+			isUsingOAuth: () => false,
+			getApiKeyAndHeaders: async () => ({ ok: false as const }),
 		},
 		sessionManager: {
 			getEntries: () => entries,
 			getBranch: () => entries,
 			getSessionId: () => "sess-int",
 			getLeafId: () => "a1",
-			getCwd: () => "/tmp/demo-project",
+			getCwd: () => workDir,
 			getSessionName: () => undefined,
 		},
 		ui: {
@@ -187,7 +200,9 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 			handlers.set(event, list);
 			return () => {};
 		},
-		registerCommand() {},
+		registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+			commands.set(name, def);
+		},
 		getThinkingLevel: () => currentThinking,
 		setThinkingLevel(level: ThinkingLevel) {
 			currentThinking = level;
@@ -211,6 +226,11 @@ function createHarness(tuiMode: "fullscreen" | "regular") {
 	return {
 		emit,
 		events: fakeEvents,
+		runCommand: async (name: string, args = "") => {
+			const cmd = commands.get(name);
+			assert.ok(cmd, `Expected command '${name}' to be registered`);
+			await cmd.handler(args, fakeCtx);
+		},
 		getFooter: () => mountedFooter!,
 		setModel: (next: typeof fakeCtx.model) => {
 			fakeCtx.model = next;
@@ -640,6 +660,123 @@ describe("fullscreen mouse interaction & DECSET 1004 ownership", () => {
 			else process.env.PI_STATUSLINE_SHIMMER_PHASE_MS = prevPhase;
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(isoAgentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("renders structured diagnostics in /statusline info covering runtime, resources, Git accuracy, and quota state", async () => {
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const prevPhase = process.env.PI_STATUSLINE_SHIMMER_PHASE_MS;
+		const isoAgentDir = mkdtempSync(join(tmpdir(), "pi-sl-info-agent-"));
+		process.env.PI_CODING_AGENT_DIR = isoAgentDir;
+		process.env.PI_STATUSLINE_SHIMMER_PHASE_MS = "0";
+
+		// Use the current repository itself (read-only) so GitStatusMonitor resolves a real repo with active watchers
+		const h = createHarness("fullscreen", {
+			cwd: process.cwd(),
+			model: {
+				provider: "anthropic",
+				id: "claude-sonnet-4-6",
+				api: "anthropic-messages",
+				reasoning: true,
+				contextWindow: 200_000,
+			},
+		});
+		try {
+			// Refresh git monitor once so lastScanMs and accuracy are populated
+			await h.runCommand("statusline", "refresh");
+			h.notifications.length = 0;
+
+			await h.runCommand("statusline", "info");
+			const infoMsg = h.notifications.at(-1)?.msg ?? "";
+			assert.ok(infoMsg.length > 0, "Expected /statusline info to emit a notification");
+
+			// Existing summary line remains intact
+			assert.match(infoMsg, /^Quota: .* \| Git: .* \| Last: .* \| Rate: .* \| Total: \$0\.160/m);
+			// Runtime diagnostics
+			assert.match(infoMsg, new RegExp(`Runtime: pi \\S+ · node ${process.version.replaceAll(".", "\\.")}`));
+			// Resource counters + agentDir
+			assert.match(
+				infoMsg,
+				/Resources: watchers=\d+ \(git=\d+ quota=\d+ subagent=\d+ sched=[01]\) · timers=\d+ · agentDir=/,
+			);
+			assert.ok(infoMsg.includes(`agentDir=${isoAgentDir}`), `Expected agentDir in info: ${infoMsg}`);
+			// Git diagnostics: scan time, accuracy, caches
+			assert.match(infoMsg, /Git diag: scan=\d+\.\dms · accuracy=exact · cache=blobs:\d+,commits:\d+/);
+			// Quota diagnostics: provider, partition, source, circuit breaker, negative cache
+			assert.match(
+				infoMsg,
+				/Quota diag: provider=anthropic \(api_key\) · partition=[^·]+ · source=[^·]+ · cb=closed · neg=none/,
+			);
+
+			// Verify QuotaManager.getDiagnostics() and SubagentTracker.getDiagnostics() expose exact live resource counts
+			const cacheDir = mkdtempSync(join(tmpdir(), "pi-sl-qdiag-"));
+			const schedDir = mkdtempSync(join(tmpdir(), "pi-sl-sdiag-"));
+			try {
+				const qm = new QuotaManager({
+					getConfig: () => DEFAULT_CONFIG.quota,
+					onChange: () => {},
+					sharedCacheDir: cacheDir,
+				});
+				try {
+					qm.start(() => ({
+						model: {
+							provider: "anthropic",
+							id: "claude-sonnet-4-6",
+							api: "anthropic-messages",
+							baseUrl: "https://api.anthropic.com",
+						} as never,
+						modelRegistry: {
+							isUsingOAuth: () => false,
+							getApiKeyAndHeaders: async () => ({ ok: false as const }),
+						} as never,
+					}));
+					const qd = qm.getDiagnostics();
+					assert.equal(qd.cacheDir, cacheDir);
+					assert.ok(qd.activeTimers >= 1, "Started QuotaManager should report active poll timer");
+					assert.ok(qd.activeWatchers >= 1, "Built-in provider should report sharedCache watcher");
+					assert.equal(qd.diagnostic?.providerId, "anthropic");
+					assert.equal(qd.diagnostic?.circuitState, "closed");
+				} finally {
+					qm.dispose();
+				}
+				assert.equal(qm.getDiagnostics().activeWatchers, 0);
+				assert.equal(qm.getDiagnostics().activeTimers, 0);
+
+				mkdirSync(join(schedDir, ".pi", "subagents", "schedules", "nightly"), { recursive: true });
+				writeFileSync(
+					join(schedDir, ".pi", "subagents", "schedules", "nightly", "schedule.json"),
+					JSON.stringify({
+						id: "nightly",
+						name: "nightly-audit",
+						status: "active",
+						nextRunAt: Date.now() + 60_000,
+					}),
+				);
+				const tracker = new SubagentTracker(() => {});
+				try {
+					tracker.setCwd(schedDir);
+					tracker.onToolStart("tc-diag-1", "subagent", { agent: "scout", task: "Inspect" });
+					const sd = tracker.getDiagnostics();
+					assert.equal(sd.asyncWatchers, 0);
+					assert.equal(sd.scheduleWatcherActive, true);
+					assert.equal(sd.activeTasks, 1);
+					assert.equal(sd.totalTasks, 1);
+					assert.equal(sd.schedulesCount, 1);
+				} finally {
+					tracker.detach();
+				}
+				assert.equal(tracker.getDiagnostics().scheduleWatcherActive, false);
+			} finally {
+				rmSync(cacheDir, { recursive: true, force: true });
+				rmSync(schedDir, { recursive: true, force: true });
+			}
+		} finally {
+			h.cleanup();
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			if (prevPhase === undefined) delete process.env.PI_STATUSLINE_SHIMMER_PHASE_MS;
+			else process.env.PI_STATUSLINE_SHIMMER_PHASE_MS = prevPhase;
 			rmSync(isoAgentDir, { recursive: true, force: true });
 		}
 	});

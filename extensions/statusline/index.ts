@@ -7,6 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { BTW_OPEN_EVENT } from "../shared/btw-protocol.ts";
+import { getPiRuntimeVersion, resolvePiAgentDir } from "../shared/config.ts";
 import { loadStatuslineConfig } from "./config.ts";
 import {
 	formatCompactNumber,
@@ -310,13 +311,20 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 				? ` [${g.linkedWorktreeCount} wt]`
 				: "";
 		const abSummary = g.aheadBehindTruncated ? "↑? ↓?" : `↑${g.ahead} ↓${g.behind}`;
-		return `Git: ${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ${abSummary})`;
+		const accuracyNotes: string[] = [];
+		if (g.scanTruncated) accuracyNotes.push("scan=partial");
+		if ((g.unhashedLargeCount ?? 0) > 0) accuracyNotes.push(`unhashedLarge=${g.unhashedLargeCount}`);
+		const accuracySuffix = accuracyNotes.length > 0 ? ` [${accuracyNotes.join(", ")}]` : "";
+		return `Git: ${g.branch}${wtNote} (+${g.staged} ~${g.unstaged} ?${g.untracked} ${abSummary})${accuracySuffix}`;
 	};
 
 	const showInfoNotification = (ctx: ExtensionContext): void => {
 		const nowMs = Date.now();
 		const q = quotaManager?.getSnapshot();
-		const diag = quotaManager?.getDiagnostic(nowMs);
+		const quotaDiag = quotaManager?.getDiagnostics(nowMs);
+		const diag = quotaDiag?.diagnostic;
+		const gitDiag = gitMonitor?.getDiagnostics();
+		const subDiag = subagents.getDiagnostics();
 		const diagFlags: string[] = [];
 		if (diag) {
 			if (diag.circuitState === "open") {
@@ -364,10 +372,70 @@ export default function statuslineExtension(pi: ExtensionAPI): void {
 			: "";
 		const fm = resolveFastModeSnapshot(ctx.model);
 		const fastSummary = fm ? ` | Fast: ${fm.enabled ? "on" : "off"} (${fm.source})` : "";
-		ctx.ui.notify(
+
+		const gitWatchers = gitDiag?.activeWatchers ?? 0;
+		const quotaWatchers = quotaDiag?.activeWatchers ?? 0;
+		const subWatchers = subDiag.asyncWatchers;
+		const schedWatcher = subDiag.scheduleWatcherActive ? 1 : 0;
+		const totalWatchers = gitWatchers + quotaWatchers + subWatchers + schedWatcher;
+		const localTimers =
+			(executionTimer ? 1 : 0) +
+			(subagentTimer ? 1 : 0) +
+			(shimmerTimer ? 1 : 0) +
+			(subagentExpiryTimer ? 1 : 0) +
+			(countdownTimer ? 1 : 0) +
+			(hoverClearTimer ? 1 : 0) +
+			flashTimers.size;
+		const activeTimers = localTimers + (quotaDiag?.activeTimers ?? 0) + (gitDiag?.activeTimers ?? 0);
+		const agentDir = resolvePiAgentDir();
+
+		const gitDiagParts: string[] = [];
+		if (gitDiag) {
+			gitDiagParts.push(`scan=${gitDiag.lastScanMs !== undefined ? `${gitDiag.lastScanMs.toFixed(1)}ms` : "n/a"}`);
+			const accuracyFlags: string[] = [];
+			if (gitDiag.scanTruncated) accuracyFlags.push("partial");
+			if (gitDiag.unhashedLargeCount > 0) accuracyFlags.push(`unhashedLarge=${gitDiag.unhashedLargeCount}`);
+			if (gitDiag.aheadBehindTruncated) accuracyFlags.push("ab=truncated");
+			gitDiagParts.push(`accuracy=${accuracyFlags.length > 0 ? accuracyFlags.join(",") : "exact"}`);
+			gitDiagParts.push(`cache=blobs:${gitDiag.blobHashCacheSize},commits:${gitDiag.commitHeaderCacheSize}`);
+			if (gitDiag.aheadBehindCached) gitDiagParts.push("ab=cached");
+			if (gitDiag.lastError) gitDiagParts.push(`err=${gitDiag.lastError}`);
+		} else {
+			gitDiagParts.push("disabled");
+		}
+
+		const quotaDiagParts: string[] = [];
+		if (diag) {
+			quotaDiagParts.push(`provider=${diag.providerId} (${diag.authMode})`);
+			if (diag.partitionKey) quotaDiagParts.push(`partition=${diag.partitionKey}`);
+			const source = diag.activeAcquisition ?? q?.acquisition ?? q?.source ?? diag.capabilityAcquisition;
+			quotaDiagParts.push(`source=${source}`);
+			const cbState = diag.circuitState ?? "closed";
+			const cbRem =
+				cbState === "open" && diag.circuitReopensAtMs
+					? `(${formatResetCountdown(diag.circuitReopensAtMs, nowMs)})`
+					: "";
+			quotaDiagParts.push(`cb=${cbState}${cbRem}`);
+			if (diag.negativeKind) {
+				const negRem = diag.negativeUntilMs ? `(${formatResetCountdown(diag.negativeUntilMs, nowMs)})` : "";
+				quotaDiagParts.push(`neg=${diag.negativeKind}${negRem}`);
+			} else {
+				quotaDiagParts.push("neg=none");
+			}
+			if (quotaDiag?.lastError) quotaDiagParts.push(`err=${quotaDiag.lastError}`);
+		} else {
+			quotaDiagParts.push("none");
+			if (quotaDiag?.lastError) quotaDiagParts.push(`err=${quotaDiag.lastError}`);
+		}
+
+		const lines = [
 			`Quota: ${qSummary}${fastSummary} | Git: ${gSummary} | ${telemetry}${subSummary}${schedSummary}`,
-			"info",
-		);
+			`Runtime: pi ${getPiRuntimeVersion()} · node ${process.version}`,
+			`Resources: watchers=${totalWatchers} (git=${gitWatchers} quota=${quotaWatchers} subagent=${subWatchers} sched=${schedWatcher}) · timers=${activeTimers} · agentDir=${agentDir}`,
+			`Git diag: ${gitDiagParts.join(" · ")}`,
+			`Quota diag: ${quotaDiagParts.join(" · ")}`,
+		];
+		ctx.ui.notify(lines.join("\n"), "info");
 	};
 
 	const disableFocusReporting = () => {

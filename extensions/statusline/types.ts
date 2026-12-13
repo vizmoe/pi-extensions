@@ -341,6 +341,10 @@ export interface GitStatusSnapshot {
 	behind: number;
 	/** True when ahead/behind commit-graph traversal hit the safety cap before converging. */
 	aheadBehindTruncated?: boolean;
+	/** True when MAX_SCAN_MS or MAX_WORKTREE_ENTRIES truncated tracked-file or untracked scanning. */
+	scanTruncated?: boolean;
+	/** Count of modified/smudged tracked files exceeding MAX_STREAM_HASH_BYTES (or hash budget) conservatively treated as unstaged. */
+	unhashedLargeCount?: number;
 	hasUpstream: boolean;
 }
 

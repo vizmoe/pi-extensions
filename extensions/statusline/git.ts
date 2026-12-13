@@ -25,6 +25,7 @@ const MAX_SCAN_MS = 250;
 const MAX_STREAM_HASH_BYTES = 64 * 1024 * 1024;
 const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
 const MAX_BLOB_HASH_CACHE_ENTRIES = 256;
+const MAX_COMMIT_HEADER_CACHE_ENTRIES = 2_048;
 const TRACKED_STAT_CONCURRENCY = 32;
 const EMPTY_BLOB_OID_SHA1 = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 const EMPTY_BLOB_OID_SHA256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
@@ -74,8 +75,34 @@ export interface GitObject {
 	data: Buffer;
 }
 
+export interface CommitHeaderMeta {
+	tree?: string;
+	parents: string[];
+	committerTimestamp: number;
+}
+
 export interface GitObjectReader {
 	readObject(oid: string): GitObject | undefined;
+	readCommitHeaders?(oid: string): CommitHeaderMeta | null;
+}
+
+export interface GitMonitorDiagnostics {
+	activeWatchers: number;
+	activeTimers: number;
+	lastScanMs?: number;
+	lastError?: string;
+	blobHashCacheSize: number;
+	commitHeaderCacheSize: number;
+	aheadBehindCached: boolean;
+	scanTruncated: boolean;
+	unhashedLargeCount: number;
+	aheadBehindTruncated: boolean;
+}
+
+interface TrackedEntryCheckResult {
+	dirty: boolean;
+	unhashedLarge: boolean;
+	budgetExceeded: boolean;
 }
 
 interface PackIndex {
@@ -109,6 +136,8 @@ export const EMPTY_GIT_SNAPSHOT: GitStatusSnapshot = {
 	ahead: 0,
 	behind: 0,
 	aheadBehindTruncated: false,
+	scanTruncated: false,
+	unhashedLargeCount: 0,
 	hasUpstream: false,
 };
 
@@ -521,15 +550,46 @@ export class GitObjectStore implements GitObjectReader {
 	private readonly oidLength: 20 | 32;
 	private packs: PackIndex[] | undefined;
 	private packsDirMtimeMs = -1;
+	private readonly commitHeaderCache = new Map<string, CommitHeaderMeta | null>();
 
 	constructor(commonDir: string, oidLength: 20 | 32) {
 		this.objectsDir = join(commonDir, "objects");
 		this.oidLength = oidLength;
 	}
 
+	getCommitHeaderCacheSize(): number {
+		return this.commitHeaderCache.size;
+	}
+
 	invalidatePacks(): void {
 		this.packs = undefined;
 		this.packsDirMtimeMs = -1;
+		for (const [oid, meta] of this.commitHeaderCache) {
+			if (meta === null) this.commitHeaderCache.delete(oid);
+		}
+	}
+
+	readCommitHeaders(oid: string): CommitHeaderMeta | null {
+		if (this.commitHeaderCache.has(oid)) {
+			const cached = this.commitHeaderCache.get(oid) ?? null;
+			this.commitHeaderCache.delete(oid);
+			this.commitHeaderCache.set(oid, cached);
+			return cached;
+		}
+		const obj = this.readObject(oid);
+		if (!obj) return null;
+		const meta: CommitHeaderMeta | null = obj.type === "commit" ? parseCommitHeaders(obj.data) : null;
+		this.setCommitHeaderCache(oid, meta);
+		return meta;
+	}
+
+	private setCommitHeaderCache(oid: string, meta: CommitHeaderMeta | null): void {
+		this.commitHeaderCache.delete(oid);
+		this.commitHeaderCache.set(oid, meta);
+		if (this.commitHeaderCache.size > MAX_COMMIT_HEADER_CACHE_ENTRIES) {
+			const oldest = this.commitHeaderCache.keys().next().value;
+			if (oldest !== undefined) this.commitHeaderCache.delete(oldest);
+		}
 	}
 
 	readObject(oid: string): GitObject | undefined {
@@ -780,11 +840,7 @@ function applyGitDelta(base: Buffer, delta: Buffer): Buffer | undefined {
 	return outPos === dstSize ? out : undefined;
 }
 
-export function parseCommitHeaders(data: Buffer): {
-	tree?: string;
-	parents: string[];
-	committerTimestamp: number;
-} {
+export function parseCommitHeaders(data: Buffer): CommitHeaderMeta {
 	const text = data.toString("utf8");
 	const headerEnd = text.indexOf("\n\n");
 	const header = headerEnd >= 0 ? text.slice(0, headerEnd) : text;
@@ -917,6 +973,12 @@ export function computeAheadBehind(
 	const getCommit = (oid: string): { parents: string[]; committerTimestamp: number } | null => {
 		const cached = commitCache.get(oid);
 		if (cached !== undefined) return cached;
+		if (store.readCommitHeaders) {
+			const headers = store.readCommitHeaders(oid);
+			const meta = headers ? { parents: headers.parents, committerTimestamp: headers.committerTimestamp } : null;
+			commitCache.set(oid, meta);
+			return meta;
+		}
 		const obj = store.readObject(oid);
 		if (obj?.type !== "commit") {
 			commitCache.set(oid, null);
@@ -1189,6 +1251,7 @@ export class GitStatusMonitor {
 	private cwd: string;
 	private repo: ResolvedGitRepo | null = null;
 	private store: GitObjectStore | undefined;
+	private storeObjectsDir: string | undefined;
 	private cachedIndex: ParsedIndex | undefined;
 	private cachedHeadOid: string | undefined;
 	private cachedHeadTree: Map<string, TreeEntry> | undefined;
@@ -1203,6 +1266,8 @@ export class GitStatusMonitor {
 		| undefined;
 	private readonly blobHashCache = new Map<string, { mtimeNs: bigint; size: bigint; oid: string }>();
 	private snapshot: GitStatusSnapshot = EMPTY_GIT_SNAPSHOT;
+	private lastScanMs: number | undefined;
+	private lastError: string | undefined;
 
 	private watchers: FSWatcher[] = [];
 	private watchingWorktreesDir = false;
@@ -1218,6 +1283,9 @@ export class GitStatusMonitor {
 	private readonly showUntracked: () => boolean;
 	private readonly refreshIntervalMs: () => number;
 	private readonly onChange: (snapshot: GitStatusSnapshot) => void;
+	private readonly maxScanMs: number;
+	private readonly maxWorktreeEntries: number;
+	private readonly maxStreamHashBytes: number;
 
 	constructor(options: {
 		cwd: string;
@@ -1225,17 +1293,38 @@ export class GitStatusMonitor {
 		showUntracked: () => boolean;
 		refreshIntervalMs: () => number;
 		onChange: (snapshot: GitStatusSnapshot) => void;
+		maxScanMs?: number;
+		maxWorktreeEntries?: number;
+		maxStreamHashBytes?: number;
 	}) {
 		this.cwd = options.cwd;
 		this.showAheadBehind = options.showAheadBehind;
 		this.showUntracked = options.showUntracked;
 		this.refreshIntervalMs = options.refreshIntervalMs;
 		this.onChange = options.onChange;
+		this.maxScanMs = options.maxScanMs ?? MAX_SCAN_MS;
+		this.maxWorktreeEntries = options.maxWorktreeEntries ?? MAX_WORKTREE_ENTRIES;
+		this.maxStreamHashBytes = options.maxStreamHashBytes ?? MAX_STREAM_HASH_BYTES;
 		this.initRepo(options.cwd);
 	}
 
 	getSnapshot(): GitStatusSnapshot {
 		return this.snapshot;
+	}
+
+	getDiagnostics(): GitMonitorDiagnostics {
+		return {
+			activeWatchers: this.watchers.length,
+			activeTimers: (this.pollTimer ? 1 : 0) + (this.debounceTimer ? 1 : 0),
+			...(this.lastScanMs !== undefined ? { lastScanMs: this.lastScanMs } : {}),
+			...(this.lastError ? { lastError: this.lastError } : {}),
+			blobHashCacheSize: this.blobHashCache.size,
+			commitHeaderCacheSize: this.store?.getCommitHeaderCacheSize() ?? 0,
+			aheadBehindCached: this.cachedAheadBehind !== undefined,
+			scanTruncated: Boolean(this.snapshot.scanTruncated),
+			unhashedLargeCount: this.snapshot.unhashedLargeCount ?? 0,
+			aheadBehindTruncated: Boolean(this.snapshot.aheadBehindTruncated),
+		};
 	}
 
 	start(): void {
@@ -1256,10 +1345,14 @@ export class GitStatusMonitor {
 			clearTimeout(this.debounceTimer);
 			this.debounceTimer = undefined;
 		}
+		this.store = undefined;
+		this.storeObjectsDir = undefined;
 		this.cachedIndex = undefined;
 		this.cachedHeadOid = undefined;
 		this.cachedHeadTree = undefined;
 		this.cachedAheadBehind = undefined;
+		this.lastScanMs = undefined;
+		this.lastError = undefined;
 		this.blobHashCache.clear();
 		this.initRepo(cwd);
 		if (!this.disposed && this.repo) {
@@ -1302,13 +1395,20 @@ export class GitStatusMonitor {
 
 		let run: Promise<GitStatusSnapshot> | undefined;
 		run = (async (): Promise<GitStatusSnapshot> => {
+			const startedAt = performance.now();
 			try {
 				const next = await this.scan(repo);
 				if (!this.disposed && this.generation === gen) {
+					this.lastScanMs = performance.now() - startedAt;
+					this.lastError = undefined;
 					this.updateSnapshot(next);
 				}
 				return this.snapshot;
-			} catch {
+			} catch (err) {
+				if (!this.disposed && this.generation === gen) {
+					this.lastScanMs = performance.now() - startedAt;
+					this.lastError = err instanceof Error ? err.message : String(err);
+				}
 				return this.snapshot;
 			} finally {
 				if (this.activeScan === run) this.activeScan = undefined;
@@ -1338,8 +1438,12 @@ export class GitStatusMonitor {
 
 	private initRepo(cwd: string): void {
 		this.repo = resolveGitRepo(cwd);
-		this.store = this.repo ? new GitObjectStore(this.repo.commonDir, this.repo.oidLength) : undefined;
 		if (this.repo) {
+			const nextObjectsDir = join(this.repo.commonDir, "objects");
+			if (!this.store || this.storeObjectsDir !== nextObjectsDir) {
+				this.store = new GitObjectStore(this.repo.commonDir, this.repo.oidLength);
+				this.storeObjectsDir = nextObjectsDir;
+			}
 			const head = readHeadInfo(this.repo.gitDir);
 			this.snapshot = {
 				...EMPTY_GIT_SNAPSHOT,
@@ -1355,6 +1459,8 @@ export class GitStatusMonitor {
 				linkedWorktreeCount: countLinkedWorktrees(this.repo.commonDir),
 			};
 		} else {
+			this.store = undefined;
+			this.storeObjectsDir = undefined;
 			this.snapshot = EMPTY_GIT_SNAPSHOT;
 		}
 	}
@@ -1453,6 +1559,8 @@ export class GitStatusMonitor {
 			prev.ahead !== next.ahead ||
 			prev.behind !== next.behind ||
 			Boolean(prev.aheadBehindTruncated) !== Boolean(next.aheadBehindTruncated) ||
+			Boolean(prev.scanTruncated) !== Boolean(next.scanTruncated) ||
+			(prev.unhashedLargeCount ?? 0) !== (next.unhashedLargeCount ?? 0) ||
 			prev.hasUpstream !== next.hasUpstream;
 		this.snapshot = next;
 		if (changed) this.onChange(next);
@@ -1502,16 +1610,15 @@ export class GitStatusMonitor {
 		if (this.cachedHeadOid === headOid && this.cachedHeadTree) {
 			return this.cachedHeadTree;
 		}
-		let commitObj = this.store.readObject(headOid);
-		if (!commitObj) {
+		let headers = this.store.readCommitHeaders(headOid);
+		if (!headers) {
 			// Packs may have been repacked since startup
 			this.store.invalidatePacks();
-			commitObj = this.store.readObject(headOid);
+			headers = this.store.readCommitHeaders(headOid);
 		}
 		const tree = new Map<string, TreeEntry>();
-		if (commitObj && commitObj.type === "commit") {
-			const { tree: treeOid } = parseCommitHeaders(commitObj.data);
-			if (treeOid) flattenTree(this.store, treeOid, repo.oidLength, "", tree);
+		if (headers?.tree) {
+			flattenTree(this.store, headers.tree, repo.oidLength, "", tree);
 		}
 		this.cachedHeadOid = headOid;
 		this.cachedHeadTree = tree;
@@ -1603,6 +1710,8 @@ export class GitStatusMonitor {
 		// 3. Worktree vs Index -> unstaged (batched with shared scan budget)
 		const scanStartedAt = performance.now();
 		let unstaged = 0;
+		let scanTruncated = false;
+		let unhashedLargeCount = 0;
 		const trackedEntries: IndexEntry[] = [];
 		for (const [entryPath, entry] of index.stage0) {
 			if (entry.assumeValid || entry.skipWorktree || index.conflictedPaths.has(entryPath)) continue;
@@ -1615,26 +1724,43 @@ export class GitStatusMonitor {
 		}
 
 		for (let i = 0; i < trackedEntries.length; i += TRACKED_STAT_CONCURRENCY) {
-			if (performance.now() - scanStartedAt >= MAX_SCAN_MS) break;
+			if (performance.now() - scanStartedAt >= this.maxScanMs) {
+				scanTruncated = true;
+				break;
+			}
 			const batch = trackedEntries.slice(i, i + TRACKED_STAT_CONCURRENCY);
 			const results = await Promise.all(
 				batch.map((entry) => this.isTrackedEntryUnstaged(repo, index, entry, fileMode, scanStartedAt)),
 			);
-			for (const dirty of results) {
-				if (dirty) unstaged += 1;
+			for (const res of results) {
+				if (res.dirty) unstaged += 1;
+				if (res.unhashedLarge) unhashedLargeCount += 1;
+				if (res.budgetExceeded) scanTruncated = true;
 			}
 		}
 
 		// 4. Untracked files (respecting global excludes, .git/info/exclude & .gitignore, shared time/count budget)
 		let untracked = 0;
-		if (this.showUntracked() && performance.now() - scanStartedAt < MAX_SCAN_MS) {
-			const globalExcludes = resolveGlobalExcludesPath(configTexts);
-			const baseRules: IgnoreRule[] = [
-				...(globalExcludes ? parseIgnoreFile(globalExcludes, "") : []),
-				...parseIgnoreFile(join(repo.commonDir, "info", "exclude"), ""),
-				...parseIgnoreFile(join(repo.repoRoot, ".gitignore"), ""),
-			];
-			untracked = await this.countUntracked(repo.repoRoot, index, index.indexedDirs, baseRules, scanStartedAt);
+		if (this.showUntracked()) {
+			if (performance.now() - scanStartedAt < this.maxScanMs) {
+				const globalExcludes = resolveGlobalExcludesPath(configTexts);
+				const baseRules: IgnoreRule[] = [
+					...(globalExcludes ? parseIgnoreFile(globalExcludes, "") : []),
+					...parseIgnoreFile(join(repo.commonDir, "info", "exclude"), ""),
+					...parseIgnoreFile(join(repo.repoRoot, ".gitignore"), ""),
+				];
+				const untrackedResult = await this.countUntracked(
+					repo.repoRoot,
+					index,
+					index.indexedDirs,
+					baseRules,
+					scanStartedAt,
+				);
+				untracked = untrackedResult.count;
+				if (untrackedResult.truncated) scanTruncated = true;
+			} else {
+				scanTruncated = true;
+			}
 		}
 
 		return {
@@ -1656,6 +1782,8 @@ export class GitStatusMonitor {
 			ahead,
 			behind,
 			aheadBehindTruncated,
+			scanTruncated,
+			unhashedLargeCount,
 			hasUpstream,
 		};
 	}
@@ -1666,33 +1794,35 @@ export class GitStatusMonitor {
 		entry: IndexEntry,
 		fileMode: boolean,
 		scanStartedAt: number,
-	): Promise<boolean> {
+	): Promise<TrackedEntryCheckResult> {
+		const clean: TrackedEntryCheckResult = { dirty: false, unhashedLarge: false, budgetExceeded: false };
+		const dirty: TrackedEntryCheckResult = { dirty: true, unhashedLarge: false, budgetExceeded: false };
 		const fullPath = join(repo.repoRoot, entry.path);
 		try {
 			const st = await lstat(fullPath, { bigint: true });
 			const isSymlinkEntry = (entry.mode & 0o170000) === 0o120000;
 			if (isSymlinkEntry) {
-				if (!st.isSymbolicLink()) return true;
+				if (!st.isSymbolicLink()) return dirty;
 				const target = await readlink(fullPath);
 				const oid = hashGitBlob(Buffer.from(target, "utf8"), repo.oidLength);
-				return oid !== entry.oid;
+				return oid !== entry.oid ? dirty : clean;
 			}
-			if (!st.isFile()) return true;
+			if (!st.isFile()) return dirty;
 			if (fileMode && isExecutableMode(Number(st.mode)) !== isExecutableMode(entry.mode)) {
-				return true;
+				return dirty;
 			}
 
 			const emptyBlobOid = repo.oidLength === 32 ? EMPTY_BLOB_OID_SHA256 : EMPTY_BLOB_OID_SHA1;
 			if (st.size === 0n) {
-				return entry.oid !== emptyBlobOid;
+				return entry.oid !== emptyBlobOid ? dirty : clean;
 			}
 			if (entry.oid === emptyBlobOid) {
-				return true;
+				return dirty;
 			}
 
 			const isSmudged = entry.fileSize === 0;
 			if (!isSmudged && Number(st.size & 0xffffffffn) !== entry.fileSize) {
-				return true;
+				return dirty;
 			}
 
 			const entryMtimeNs = BigInt(entry.mtimeSec) * 1_000_000_000n + BigInt(entry.mtimeNsec);
@@ -1702,7 +1832,7 @@ export class GitStatusMonitor {
 				(entry.mtimeNsec === 0 && BigInt(entry.mtimeSec) >= index.mtimeNs / 1_000_000_000n);
 
 			if (!isSmudged && !mtimeChanged && !isRacy) {
-				return false;
+				return clean;
 			}
 
 			const nowNs = BigInt(Date.now()) * 1_000_000n;
@@ -1712,30 +1842,35 @@ export class GitStatusMonitor {
 				if (cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size) {
 					this.blobHashCache.delete(entry.path);
 					this.blobHashCache.set(entry.path, cached);
-					return cached.oid !== entry.oid;
+					return cached.oid !== entry.oid ? dirty : clean;
 				}
 			}
 
-			if (st.size > BigInt(MAX_STREAM_HASH_BYTES)) {
-				return mtimeChanged || isSmudged;
+			if (st.size > BigInt(this.maxStreamHashBytes)) {
+				const conservativeDirty = mtimeChanged || isSmudged;
+				return { dirty: conservativeDirty, unhashedLarge: conservativeDirty, budgetExceeded: false };
 			}
 
-			const deadlineMs = scanStartedAt + MAX_SCAN_MS;
+			const deadlineMs = scanStartedAt + this.maxScanMs;
 			if (performance.now() >= deadlineMs) {
-				return mtimeChanged || isSmudged;
+				const conservativeDirty = mtimeChanged || isSmudged;
+				return { dirty: conservativeDirty, unhashedLarge: conservativeDirty, budgetExceeded: true };
 			}
 
 			const hashed = await hashGitBlobFile(fullPath, st.size, repo.oidLength, deadlineMs);
-			if (hashed === "size_changed") return true;
-			if (hashed === "budget_exceeded") return mtimeChanged || isSmudged;
+			if (hashed === "size_changed") return dirty;
+			if (hashed === "budget_exceeded") {
+				const conservativeDirty = mtimeChanged || isSmudged;
+				return { dirty: conservativeDirty, unhashedLarge: conservativeDirty, budgetExceeded: true };
+			}
 
 			if (!inRacyWindow) {
 				this.setBlobHashCache(entry.path, { mtimeNs: st.mtimeNs, size: st.size, oid: hashed.oid });
 			}
-			return hashed.oid !== entry.oid;
+			return hashed.oid !== entry.oid ? dirty : clean;
 		} catch {
 			// File deleted in worktree
-			return true;
+			return dirty;
 		}
 	}
 
@@ -1745,12 +1880,16 @@ export class GitStatusMonitor {
 		indexedDirs: ReadonlySet<string>,
 		rootRules: IgnoreRule[],
 		startedAt: number,
-	): Promise<number> {
+	): Promise<{ count: number; truncated: boolean }> {
 		let untracked = 0;
 		let visited = 0;
+		let truncated = false;
 
 		const walk = async (relDir: string, rules: IgnoreRule[]): Promise<void> => {
-			if (visited >= MAX_WORKTREE_ENTRIES || performance.now() - startedAt > MAX_SCAN_MS) return;
+			if (visited >= this.maxWorktreeEntries || performance.now() - startedAt >= this.maxScanMs) {
+				truncated = true;
+				return;
+			}
 			const absDir = relDir ? join(repoRoot, relDir) : repoRoot;
 			let entries: Dirent[];
 			try {
@@ -1769,7 +1908,10 @@ export class GitStatusMonitor {
 			}
 
 			for (const entry of entries) {
-				if (visited >= MAX_WORKTREE_ENTRIES || performance.now() - startedAt > MAX_SCAN_MS) return;
+				if (visited >= this.maxWorktreeEntries || performance.now() - startedAt >= this.maxScanMs) {
+					truncated = true;
+					return;
+				}
 				visited += 1;
 				if (entry.name === ".git") continue;
 				const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
@@ -1788,6 +1930,6 @@ export class GitStatusMonitor {
 		};
 
 		await walk("", rootRules);
-		return untracked;
+		return { count: untracked, truncated };
 	}
 }

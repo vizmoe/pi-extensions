@@ -544,4 +544,199 @@ describe("pure-TS zero-subprocess GitStatusMonitor", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("reports scanTruncated on worktree/time limits without falsely marking unvisited tracked files deleted", async () => {
+		const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+		process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-trunc-"));
+		try {
+			runGit(dir, "init", "-b", "main");
+			for (let i = 0; i < 8; i++) {
+				writeFileSync(join(dir, `tracked-${i}.txt`), `tracked-${i}\n`);
+			}
+			runGit(dir, "add", "-A");
+			runGit(dir, "commit", "-m", "seed tracked");
+			for (let i = 0; i < 6; i++) {
+				writeFileSync(join(dir, `extra-${i}.txt`), `extra-${i}\n`);
+			}
+
+			// 1. Worktree entry cap triggers scanTruncated=true in untracked walk while keeping tracked files clean
+			const entryLimited = new GitStatusMonitor({
+				cwd: dir,
+				showAheadBehind: () => true,
+				showUntracked: () => true,
+				refreshIntervalMs: () => 60_000,
+				onChange: () => {},
+				maxWorktreeEntries: 5,
+			});
+			try {
+				const snap = await entryLimited.refresh();
+				assert.equal(snap.isRepo, true);
+				assert.equal(snap.scanned, true);
+				assert.equal(snap.unstaged, 0, "Worktree cap must not mark tracked files unstaged/deleted");
+				assert.equal(snap.scanTruncated, true);
+				assert.equal(snap.unhashedLargeCount, 0);
+				const diag = entryLimited.getDiagnostics();
+				assert.equal(diag.scanTruncated, true);
+				assert.equal(diag.unhashedLargeCount, 0);
+				assert.equal(typeof diag.lastScanMs, "number");
+			} finally {
+				entryLimited.dispose();
+			}
+
+			// 2. Scan time budget expiry (`maxScanMs: 0`) aborts Step 3 early without falsely marking unvisited tracked files deleted
+			const timeLimited = new GitStatusMonitor({
+				cwd: dir,
+				showAheadBehind: () => true,
+				showUntracked: () => true,
+				refreshIntervalMs: () => 60_000,
+				onChange: () => {},
+				maxScanMs: 0,
+			});
+			try {
+				const snap = await timeLimited.refresh();
+				assert.equal(snap.isRepo, true);
+				assert.equal(snap.scanned, true);
+				assert.equal(snap.unstaged, 0, "Early budget exit must never falsely mark unvisited tracked files deleted");
+				assert.equal(snap.scanTruncated, true);
+				assert.equal(timeLimited.getDiagnostics().scanTruncated, true);
+			} finally {
+				timeLimited.dispose();
+			}
+
+			// 3. Normal generous budgets complete with exact accuracy (`scanTruncated: false`)
+			const exactSnap = await scanOnce(dir);
+			assert.equal(exactSnap.scanTruncated, false);
+			assert.equal(exactSnap.unhashedLargeCount, 0);
+			assert.equal(exactSnap.unstaged, 0);
+			assert.equal(exactSnap.untracked, 6);
+		} finally {
+			if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+			else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("tracks unhashedLargeCount when modified tracked files exceed maxStreamHashBytes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-unhashed-"));
+		try {
+			runGit(dir, "init", "-b", "main");
+			const largeA = join(dir, "blob-a.bin");
+			const largeB = join(dir, "blob-b.bin");
+			const payload = Buffer.alloc(512, 0x61); // 512 bytes > test cap (128 bytes)
+			writeFileSync(largeA, payload);
+			writeFileSync(largeB, payload);
+			runGit(dir, "add", "-A");
+			runGit(dir, "commit", "-m", "add blobs");
+
+			const monitor = new GitStatusMonitor({
+				cwd: dir,
+				showAheadBehind: () => true,
+				showUntracked: () => true,
+				refreshIntervalMs: () => 60_000,
+				onChange: () => {},
+				maxStreamHashBytes: 128,
+			});
+			try {
+				// Clean files with unchanged mtime & size do not trigger unhashedLargeCount
+				const cleanSnap = await monitor.refresh();
+				assert.equal(cleanSnap.unstaged, 0);
+				assert.equal(cleanSnap.unhashedLargeCount, 0);
+				assert.equal(cleanSnap.scanTruncated, false);
+
+				// Modify content in-place (same size, bumped mtime) on largeA -> exceeds 128B cap -> conservative dirty + unhashedLargeCount=1
+				const baseSec = Math.floor(statSync(largeA).mtimeMs / 1000);
+				const modified = Buffer.alloc(512, 0x62);
+				writeFileSync(largeA, modified);
+				utimesSync(largeA, baseSec + 10, baseSec + 10);
+
+				const dirtySnap = await monitor.refresh();
+				assert.equal(dirtySnap.unstaged, 1);
+				assert.equal(dirtySnap.unhashedLargeCount, 1);
+				assert.equal(dirtySnap.scanTruncated, false);
+				assert.equal(monitor.getDiagnostics().unhashedLargeCount, 1);
+			} finally {
+				monitor.dispose();
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("caches immutable commit headers in GitObjectStore and reports accurate GitStatusMonitor.getDiagnostics()", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-sl-diag-"));
+		try {
+			runGit(dir, "init", "-b", "base");
+			writeFileSync(join(dir, "f.txt"), "v1\n");
+			runGit(dir, "add", "f.txt");
+			runGit(dir, "commit", "-m", "c1");
+			runGit(dir, "checkout", "-b", "feat");
+			runGit(dir, "branch", "--set-upstream-to=base", "feat");
+			writeFileSync(join(dir, "f.txt"), "v2\n");
+			runGit(dir, "add", "f.txt");
+			runGit(dir, "commit", "-m", "c2");
+			const headOid = runGit(dir, "rev-parse", "HEAD");
+			const baseOid = runGit(dir, "rev-parse", "base");
+
+			const repo = resolveGitRepo(dir);
+			assert.ok(repo);
+			const store = new GitObjectStore(repo.commonDir, repo.oidLength);
+			assert.equal(store.getCommitHeaderCacheSize(), 0);
+
+			let readObjectCalls = 0;
+			const origReadObject = store.readObject.bind(store);
+			store.readObject = (oid: string) => {
+				readObjectCalls += 1;
+				return origReadObject(oid);
+			};
+
+			const first = store.readCommitHeaders(headOid);
+			assert.ok(first);
+			assert.deepEqual(first.parents, [baseOid]);
+			assert.equal(readObjectCalls, 1);
+			assert.equal(store.getCommitHeaderCacheSize(), 1);
+
+			// Second read hits commitHeaderCache with zero readObject calls and identical result
+			const second = store.readCommitHeaders(headOid);
+			assert.deepEqual(second, first);
+			assert.equal(readObjectCalls, 1);
+
+			// computeAheadBehind reuses cached commit headers on repeated calls
+			const ab1 = computeAheadBehind(store, headOid, baseOid);
+			const callsAfterFirstWalk = readObjectCalls;
+			const ab2 = computeAheadBehind(store, headOid, baseOid);
+			assert.deepEqual(ab1, { ahead: 1, behind: 0, truncated: false });
+			assert.deepEqual(ab2, ab1);
+			assert.equal(readObjectCalls, callsAfterFirstWalk, "Repeated walk should hit commitHeaderCache");
+
+			// GitStatusMonitor.getDiagnostics() reflects watchers, scan timing, caches, and accuracy flags
+			const monitor = new GitStatusMonitor({
+				cwd: dir,
+				showAheadBehind: () => true,
+				showUntracked: () => true,
+				refreshIntervalMs: () => 60_000,
+				onChange: () => {},
+			});
+			try {
+				monitor.start();
+				const snap = await monitor.refresh();
+				assert.equal(snap.ahead, 1);
+				assert.equal(snap.behind, 0);
+				const diag = monitor.getDiagnostics();
+				assert.ok(diag.activeWatchers >= 1, "Started monitor should report active fs watchers");
+				assert.ok(diag.lastScanMs !== undefined && diag.lastScanMs >= 0);
+				assert.equal(diag.lastError, undefined);
+				assert.equal(diag.aheadBehindCached, true);
+				assert.ok(diag.commitHeaderCacheSize >= 2, "Should cache walked commit headers across scans");
+				assert.equal(diag.scanTruncated, false);
+				assert.equal(diag.unhashedLargeCount, 0);
+				assert.equal(diag.aheadBehindTruncated, false);
+			} finally {
+				monitor.dispose();
+			}
+			assert.equal(monitor.getDiagnostics().activeWatchers, 0, "Disposed monitor must close all watchers");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
