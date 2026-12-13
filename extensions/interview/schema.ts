@@ -8,6 +8,7 @@ export const MAX_SHORT_LABEL_LENGTH = 32;
 export const MAX_MEDIA_BLOCKS_PER_QUESTION = 10;
 export const MAX_ATTACHMENTS_PER_QUESTION = 4;
 export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MiB per attached image
+export const MAX_TOTAL_ATTACHMENT_BYTES = 24 * 1024 * 1024; // 24 MiB raw across all questions in a single interview
 export const MAX_LOCAL_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MiB for local preview images
 
 export const ALLOWED_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;

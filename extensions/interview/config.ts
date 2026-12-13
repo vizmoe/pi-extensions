@@ -163,12 +163,17 @@ function applyRawConfig(base: InterviewConfig, raw: Record<string, unknown> | un
 	return next;
 }
 
-export function loadInterviewConfig(
+export interface LoadedInterviewConfig {
+	config: InterviewConfig;
+	sources: string[];
+}
+
+export function loadInterviewConfigWithSources(
 	cwd: string,
 	projectTrusted: boolean,
 	agentDir = resolvePiAgentDir(),
 	env: NodeJS.ProcessEnv = process.env,
-): InterviewConfig {
+): LoadedInterviewConfig {
 	const loaded = loadHostExtensionSettings({
 		section: "interview",
 		cwd,
@@ -204,7 +209,16 @@ export function loadInterviewConfig(
 		}
 	}
 
-	return cfg;
+	return { config: cfg, sources: loaded.sources };
+}
+
+export function loadInterviewConfig(
+	cwd: string,
+	projectTrusted: boolean,
+	agentDir = resolvePiAgentDir(),
+	env: NodeJS.ProcessEnv = process.env,
+): InterviewConfig {
+	return loadInterviewConfigWithSources(cwd, projectTrusted, agentDir, env).config;
 }
 
 export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = process.env): boolean {

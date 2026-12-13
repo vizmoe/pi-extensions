@@ -34,6 +34,8 @@ import {
 import {
 	extractImageContentsFromOutcome,
 	type InterviewOutcome,
+	MAX_ATTACHMENT_BYTES,
+	MAX_TOTAL_ATTACHMENT_BYTES,
 	normalizeInterviewRequest,
 } from "../extensions/interview/schema.ts";
 import {
@@ -841,6 +843,405 @@ describe("Pure-Node loopback HTTP/SSE Web surface and remote SSH tunnel support"
 		} finally {
 			tab1.close();
 			tab2.close();
+		}
+	});
+
+	it("supports dedicated POST /api/attachments, DELETE /api/attachments/:id, attachmentIds resolution, and 24 MiB total byte budget (413)", async () => {
+		const req = normalizeInterviewRequest({
+			title: "Dedicated Attachments & Budget",
+			questions: [
+				{ id: "q1", type: "text", label: "Q1", question: "Q1?", required: false },
+				{ id: "q2", type: "text", label: "Q2", question: "Q2?", required: false },
+				{ id: "q3", type: "text", label: "Q3", question: "Q3?", required: false },
+				{ id: "q4", type: "text", label: "Q4", question: "Q4?", required: false },
+			],
+		});
+
+		let webInfo: { port: number; url: string; token: string } | undefined;
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 100, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+		const fakeCtx = {
+			mode: "tui" as const,
+			hasUI: true,
+			ui: {
+				theme: DARK_THEME,
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+				): Promise<T> {
+					return new Promise<T>((resolve) => {
+						const mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+							mounted.dispose?.();
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as Pick<ExtensionContext, "mode" | "hasUI" | "ui">;
+
+		const interviewPromise = runInterview(req, fakeCtx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "off", web: "always", webPort: 0, emitBell: false },
+			onWebStarted: (info) => {
+				webInfo = info;
+			},
+		});
+
+		for (let i = 0; i < 40 && !webInfo; i++) {
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		assert.ok(webInfo);
+
+		const openSse = (clientId: string) =>
+			new Promise<{ events: Array<{ event: string; data: string }>; close: () => void }>((resolve, reject) => {
+				const events: Array<{ event: string; data: string }> = [];
+				let buf = "";
+				let settledInit = false;
+				const clientReq = http.get(
+					{
+						hostname: "127.0.0.1",
+						port: webInfo!.port,
+						path: `/api/events?token=${webInfo!.token}&clientId=${clientId}`,
+						headers: { Host: `127.0.0.1:${webInfo!.port}` },
+					},
+					(res) => {
+						res.on("data", (chunk: Buffer) => {
+							buf += chunk.toString("utf8");
+							while (buf.includes("\n\n")) {
+								const idx = buf.indexOf("\n\n");
+								const rawFrame = buf.slice(0, idx);
+								buf = buf.slice(idx + 2);
+								let event = "message";
+								let data = "";
+								for (const line of rawFrame.split("\n")) {
+									if (line.startsWith("event: ")) event = line.slice(7);
+									else if (line.startsWith("data: ")) data = line.slice(6);
+								}
+								events.push({ event, data });
+							}
+							if (!settledInit && events.length >= 1) {
+								settledInit = true;
+								resolve({ events, close: () => clientReq.destroy() });
+							}
+						});
+					},
+				);
+				clientReq.on("error", (err) => {
+					if (!settledInit) reject(err);
+				});
+			});
+
+		const tab1 = await openSse("tab-1");
+		const tab2 = await openSse("tab-2");
+		try {
+			const postAtt = (body: unknown, clientId = "tab-1", tokenOverride?: string, hostOverride?: string) =>
+				rawHttpRequest({
+					port: webInfo!.port,
+					path: tokenOverride === undefined ? `/api/attachments?token=${webInfo!.token}` : `/api/attachments`,
+					method: "POST",
+					headers: {
+						Host: hostOverride ?? `127.0.0.1:${webInfo!.port}`,
+						"Content-Type": "application/json",
+						...(tokenOverride === undefined ? { "X-Interview-Token": webInfo!.token } : {}),
+						"X-Interview-Client-Id": clientId,
+					},
+					body: JSON.stringify(body),
+				});
+
+			// 1. Auth & validation checks
+			assert.equal((await postAtt({ questionId: "q1", attachment: {} }, "tab-1", "")).status, 401);
+			assert.equal(
+				(await postAtt({ questionId: "q1", attachment: {} }, "tab-1", undefined, "evil.example:8377")).status,
+				403,
+			);
+			assert.equal(
+				(
+					await postAtt({
+						questionId: "no_such_q",
+						attachment: { name: "a.png", mimeType: "image/png", data: TINY_PNG_BASE64 },
+					})
+				).status,
+				400,
+			);
+			assert.equal(
+				(
+					await postAtt({
+						questionId: "q1",
+						attachment: { name: "a.svg", mimeType: "image/svg+xml", data: "PHN2Zz4=" },
+					})
+				).status,
+				400,
+			);
+			const over2MiB = Buffer.alloc(MAX_ATTACHMENT_BYTES + 128, 0x55).toString("base64");
+			assert.equal(
+				(
+					await postAtt({
+						questionId: "q1",
+						attachment: { name: "too-big.png", mimeType: "image/png", data: over2MiB },
+					})
+				).status,
+				413,
+			);
+
+			// 2. Upload 12 x 2 MiB across q1, q2, q3 = exact 24 MiB (MAX_TOTAL_ATTACHMENT_BYTES)
+			const twoMiBB64 = Buffer.alloc(MAX_ATTACHMENT_BYTES, 0x2a).toString("base64");
+			const uploadedIds: Record<string, string[]> = { q1: [], q2: [], q3: [], q4: [] };
+
+			const tab1EventsBefore = tab1.events.length;
+			const tab2EventsBefore = tab2.events.length;
+
+			for (const qid of ["q1", "q2", "q3"] as const) {
+				for (let n = 1; n <= 4; n++) {
+					const explicitId = n === 1 && qid === "q1" ? undefined : `${qid}-att-${n}`;
+					const res = await postAtt({
+						questionId: qid,
+						attachment: {
+							...(explicitId ? { id: explicitId } : {}),
+							name: `${qid}-${n}.png`,
+							mimeType: "image/png",
+							data: twoMiBB64,
+						},
+					});
+					assert.equal(res.status, 200);
+					const json = JSON.parse(res.body) as {
+						ok: boolean;
+						id: string;
+						bytes: number;
+						totalBytes: number;
+						maxTotalBytes: number;
+					};
+					assert.equal(json.ok, true);
+					assert.ok(json.id.length > 0);
+					assert.equal(json.bytes, MAX_ATTACHMENT_BYTES);
+					assert.equal(json.maxTotalBytes, MAX_TOTAL_ATTACHMENT_BYTES);
+					uploadedIds[qid]!.push(json.id);
+				}
+			}
+
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(tab1.events.length, tab1EventsBefore, "Uploading tab must not receive SSE self-echo");
+			assert.ok(tab2.events.length > tab2EventsBefore, "Peer tab must receive SSE update for uploaded attachments");
+
+			// 3. Per-question limit (5th on q1) returns 400; 13th across interview on q4 returns 413 (budget exceeded)
+			const fifthQ1 = await postAtt({
+				questionId: "q1",
+				attachment: { name: "q1-5.png", mimeType: "image/png", data: TINY_PNG_BASE64 },
+			});
+			assert.equal(fifthQ1.status, 400);
+
+			const overTotalRes = await postAtt({
+				questionId: "q4",
+				attachment: { id: "q4-over", name: "q4.png", mimeType: "image/png", data: TINY_PNG_BASE64 },
+			});
+			assert.equal(overTotalRes.status, 413);
+			const overTotalJson = JSON.parse(overTotalRes.body) as {
+				ok: boolean;
+				error: string;
+				totalBytes: number;
+				maxTotalBytes: number;
+			};
+			assert.equal(overTotalJson.ok, false);
+			assert.match(overTotalJson.error, /budget/i);
+			assert.equal(overTotalJson.totalBytes, MAX_TOTAL_ATTACHMENT_BYTES);
+			assert.equal(overTotalJson.maxTotalBytes, MAX_TOTAL_ATTACHMENT_BYTES);
+
+			// 4. DELETE one 2 MiB attachment from q1 -> frees budget -> upload on q4 succeeds (200 OK)
+			const deletedId = uploadedIds.q1!.shift()!;
+			const delRes = await rawHttpRequest({
+				port: webInfo.port,
+				path: `/api/attachments/${encodeURIComponent(deletedId)}?token=${webInfo.token}`,
+				method: "DELETE",
+				headers: {
+					Host: `127.0.0.1:${webInfo.port}`,
+					"X-Interview-Token": webInfo.token,
+					"X-Interview-Client-Id": "tab-1",
+				},
+			});
+			assert.equal(delRes.status, 200);
+			const delJson = JSON.parse(delRes.body) as { ok: boolean; id: string; totalBytes: number };
+			assert.equal(delJson.ok, true);
+			assert.equal(delJson.id, deletedId);
+			assert.equal(delJson.totalBytes, 22 * 1024 * 1024);
+
+			const q4Upload = await postAtt({
+				questionId: "q4",
+				attachment: { id: "q4-shot", name: "q4-shot.png", mimeType: "image/png", data: TINY_PNG_BASE64 },
+			});
+			assert.equal(q4Upload.status, 200);
+			const q4Json = JSON.parse(q4Upload.body) as { ok: boolean; id: string; bytes: number; totalBytes: number };
+			assert.equal(q4Json.ok, true);
+			assert.equal(q4Json.id, "q4-shot");
+			assert.equal(q4Json.totalBytes, 22 * 1024 * 1024 + q4Json.bytes);
+			uploadedIds.q4!.push("q4-shot");
+
+			// 5. Submit with attachmentIds (including unknown ID + cross-question ID that must be ignored!)
+			const submitRes = await rawHttpRequest({
+				port: webInfo.port,
+				path: `/api/message?token=${webInfo.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${webInfo.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": webInfo.token,
+					"X-Interview-Client-Id": "tab-1",
+				},
+				body: JSON.stringify({
+					v: 1,
+					type: "submit",
+					drafts: {
+						q1: {
+							textValue: "q1 done",
+							attachmentIds: [...uploadedIds.q1!, "unknown-id", uploadedIds.q2![0]!],
+						},
+						q2: { textValue: "q2 done", attachmentIds: uploadedIds.q2! },
+						q3: { textValue: "q3 done", attachmentIds: uploadedIds.q3! },
+						q4: { textValue: "q4 done", attachmentIds: uploadedIds.q4! },
+					},
+				}),
+			});
+			assert.equal(submitRes.status, 200);
+
+			const outcome = await interviewPromise;
+			assert.equal(outcome.action, "accept");
+			assert.equal(outcome.surface, "web");
+			if (outcome.action === "accept") {
+				assert.equal(outcome.answers.q1?.type === "text" ? outcome.answers.q1.attachments?.length : 0, 3);
+				assert.equal(outcome.answers.q2?.type === "text" ? outcome.answers.q2.attachments?.length : 0, 4);
+				assert.equal(outcome.answers.q3?.type === "text" ? outcome.answers.q3.attachments?.length : 0, 4);
+				assert.equal(outcome.answers.q4?.type === "text" ? outcome.answers.q4.attachments?.length : 0, 1);
+				assert.equal(
+					outcome.answers.q4?.type === "text" ? outcome.answers.q4.attachments?.[0]?.dataBase64 : "",
+					TINY_PNG_BASE64,
+				);
+			}
+		} finally {
+			tab1.close();
+			tab2.close();
+		}
+	});
+
+	it("returns 409 Conflict when a peer tab edits the same question with stale baseRevision while allowing edits to different questions", async () => {
+		const req = normalizeInterviewRequest({
+			title: "Optimistic Concurrency",
+			questions: [
+				{ id: "q1", type: "text", label: "First", question: "First?" },
+				{ id: "q2", type: "text", label: "Second", question: "Second?" },
+			],
+		});
+
+		let webInfo: { port: number; url: string; token: string } | undefined;
+		const fakeTui = {
+			mode: "fullscreen",
+			terminal: { columns: 100, rows: 32, write() {} },
+			requestRender() {},
+		} as unknown as TUI;
+		const fakeCtx = {
+			mode: "tui" as const,
+			hasUI: true,
+			ui: {
+				theme: DARK_THEME,
+				custom<T>(
+					factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+				): Promise<T> {
+					return new Promise<T>((resolve) => {
+						const mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+							mounted.dispose?.();
+							resolve(res);
+						});
+					});
+				},
+			},
+		} as unknown as Pick<ExtensionContext, "mode" | "hasUI" | "ui">;
+
+		const interviewPromise = runInterview(req, fakeCtx, {
+			config: { ...DEFAULT_INTERVIEW_CONFIG, glimpse: "off", web: "always", webPort: 0, emitBell: false },
+			onWebStarted: (info) => {
+				webInfo = info;
+			},
+		});
+
+		for (let i = 0; i < 40 && !webInfo; i++) {
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		assert.ok(webInfo);
+
+		const postMsg = (clientId: string, body: unknown) =>
+			rawHttpRequest({
+				port: webInfo!.port,
+				path: `/api/message?token=${webInfo!.token}`,
+				method: "POST",
+				headers: {
+					Host: `127.0.0.1:${webInfo!.port}`,
+					"Content-Type": "application/json",
+					"X-Interview-Token": webInfo!.token,
+					"X-Interview-Client-Id": clientId,
+				},
+				body: JSON.stringify(body),
+			});
+
+		// 1. Tab 1 edits q1 at baseRevision 0 -> 200 OK
+		const r1 = await postMsg("tab-1", {
+			v: 1,
+			type: "sync",
+			baseRevision: 0,
+			drafts: { q1: { textValue: "tab-1-wins" } },
+		});
+		assert.equal(r1.status, 200);
+		const j1 = JSON.parse(r1.body) as { ok: boolean; revision: number };
+		assert.equal(j1.ok, true);
+		assert.ok(j1.revision >= 1);
+
+		// 2. Tab 2 edits SAME question q1 with stale baseRevision 0 -> 409 Conflict, preserves Tab 1's answer!
+		const rConflict = await postMsg("tab-2", {
+			v: 1,
+			type: "sync",
+			baseRevision: 0,
+			drafts: { q1: { textValue: "tab-2-stale-overwrite" } },
+		});
+		assert.equal(rConflict.status, 409);
+		const jConflict = JSON.parse(rConflict.body) as {
+			ok: boolean;
+			conflict: boolean;
+			conflictQuestionIds: string[];
+			state: { revision: number; drafts: Record<string, { textValue: string }> };
+		};
+		assert.equal(jConflict.ok, false);
+		assert.equal(jConflict.conflict, true);
+		assert.deepEqual(jConflict.conflictQuestionIds, ["q1"]);
+		assert.equal(jConflict.state.drafts.q1?.textValue, "tab-1-wins");
+
+		// 3. Tab 2 edits DIFFERENT question q2 STILL with stale baseRevision 0 -> 200 OK!
+		const rDiffQ = await postMsg("tab-2", {
+			v: 1,
+			type: "sync",
+			baseRevision: 0,
+			drafts: { q2: { textValue: "tab-2-on-q2" } },
+		});
+		assert.equal(rDiffQ.status, 200);
+
+		// 4. Tab 1 editing q1 again with baseRevision 0 must NOT self-conflict
+		const rSelf = await postMsg("tab-1", {
+			v: 1,
+			type: "sync",
+			baseRevision: 0,
+			drafts: { q1: { textValue: "tab-1-refined" } },
+		});
+		assert.equal(rSelf.status, 200);
+
+		// 5. Submit preserves Tab 1's q1 and Tab 2's q2
+		const rSubmit = await postMsg("tab-1", {
+			v: 1,
+			type: "submit",
+			drafts: {},
+		});
+		assert.equal(rSubmit.status, 200);
+
+		const outcome = await interviewPromise;
+		assert.equal(outcome.action, "accept");
+		if (outcome.action === "accept") {
+			assert.equal(outcome.answers.q1?.type === "text" && outcome.answers.q1.value, "tab-1-refined");
+			assert.equal(outcome.answers.q2?.type === "text" && outcome.answers.q2.value, "tab-2-on-q2");
 		}
 	});
 });

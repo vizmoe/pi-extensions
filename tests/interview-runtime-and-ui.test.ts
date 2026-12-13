@@ -31,6 +31,7 @@ import { runNoninteractiveInterviewFallback, runRpcInterviewFallback } from "../
 import { type InterviewOutcome, normalizeInterviewRequest } from "../extensions/interview/schema.ts";
 import { createInitialModel, reduceInterview } from "../extensions/interview/state.ts";
 import { InterviewTuiComponent } from "../extensions/interview/tui-surface.ts";
+import { getPiRuntimeVersion } from "../extensions/shared/config.ts";
 
 function loadDarkTheme(): Theme {
 	const raw = JSON.parse(
@@ -1256,5 +1257,161 @@ describe("InterviewTuiComponent rendering invariants, Safe Area, and Pi 1.8.0 ex
 		mounted.dispose!();
 		await pDemoDispose;
 		assert.equal(notifyAttemptsWhileStale, 0);
+	});
+
+	it("reports structured runtime diagnostics via /interview status (versions, trust, configSources, budget, queue, lastError)", async () => {
+		const tmpDir = mkdtempSync(join(tmpdir(), "pi-interview-diag-"));
+		try {
+			const projSettingsDir = join(tmpDir, ".pi");
+			mkdirSync(projSettingsDir, { recursive: true });
+			const projSettingsPath = join(projSettingsDir, "settings.json");
+			writeFileSync(projSettingsPath, JSON.stringify({ interview: { web: "on-demand", webPort: 8484 } }), "utf8");
+
+			const tools: Array<{
+				name: string;
+				execute: (
+					id: string,
+					params: unknown,
+					sig: AbortSignal | undefined,
+					onUpdate: unknown,
+					ctx: ExtensionContext,
+				) => Promise<{ details: { outcome: InterviewOutcome } }>;
+			}> = [];
+			const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+			const hooks = new Map<string, Array<(ev: unknown, ctx: unknown) => void>>();
+			const notifications: string[] = [];
+
+			const fakeApi = {
+				events: { on() {}, emit() {} },
+				on(ev: string, fn: (e: unknown, c: unknown) => void) {
+					const list = hooks.get(ev) ?? [];
+					list.push(fn);
+					hooks.set(ev, list);
+				},
+				registerTool(tool: (typeof tools)[number]) {
+					tools.push(tool);
+				},
+				registerCommand(name: string, opts: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+					commands.set(name, opts);
+				},
+				sendUserMessage() {},
+			} as unknown as ExtensionAPI;
+
+			interviewExtension(fakeApi);
+			const cmd = commands.get("interview")!;
+			const tool = tools[0]!;
+			const startHandlers = hooks.get("session_start") ?? [];
+
+			let trusted = false;
+			let mounted: (Component & { handleInput?(d: string): void; dispose?(): void }) | undefined;
+			const fakeTui = {
+				mode: "fullscreen",
+				terminal: { columns: 100, rows: 32, write() {} },
+				requestRender() {},
+			} as unknown as TUI;
+
+			const fakeCtx = {
+				mode: "tui" as const,
+				hasUI: true,
+				isIdle: () => true,
+				isProjectTrusted: () => trusted,
+				cwd: tmpDir,
+				sessionManager: { getCwd: () => tmpDir },
+				ui: {
+					theme: DARK_THEME,
+					notify(msg: string) {
+						notifications.push(msg);
+					},
+					custom<T>(
+						factory: (tui: TUI, theme: Theme, kb: unknown, done: (res: T) => void) => Component & { dispose?(): void },
+					): Promise<T> {
+						return new Promise<T>((resolve) => {
+							mounted = factory(fakeTui, DARK_THEME, {}, (res) => {
+								mounted?.dispose?.();
+								mounted = undefined;
+								resolve(res);
+							});
+						});
+					},
+				},
+			} as unknown as ExtensionContext;
+
+			// 1. Untrusted project: trusted=false, omits project settings path, reports versions/budget/queue/lastError
+			for (const h of startHandlers) h({}, fakeCtx);
+			await cmd.handler("glimpse off", fakeCtx);
+			notifications.length = 0;
+			await cmd.handler("status", fakeCtx);
+			assert.equal(notifications.length, 1);
+			const untrustedStatus = notifications[0]!;
+			assert.ok(untrustedStatus.includes(`pi=${getPiRuntimeVersion()}`));
+			assert.ok(untrustedStatus.includes(`node=${process.version}`));
+			assert.ok(untrustedStatus.includes("trusted=false"));
+			assert.equal(untrustedStatus.includes(projSettingsPath), false);
+			assert.ok(untrustedStatus.includes("attachmentBudget=24MiB (2MiB/file, 4/q)"));
+			assert.ok(untrustedStatus.includes("queue=0/0"));
+			assert.ok(untrustedStatus.includes("lastError=none"));
+
+			// 2. Trusted project: trusted=true, loads project settings source & port=8484
+			trusted = true;
+			for (const h of startHandlers) h({}, fakeCtx);
+			await cmd.handler("glimpse off", fakeCtx);
+			notifications.length = 0;
+			await cmd.handler("status", fakeCtx);
+			const trustedStatus = notifications[0]!;
+			assert.ok(trustedStatus.includes("trusted=true"));
+			assert.ok(trustedStatus.includes(projSettingsPath));
+			assert.ok(trustedStatus.includes("port=8484"));
+
+			// 3. While an interview is actively running, /interview status reports queue=1/0
+			const pRun = tool.execute(
+				"tc-diag",
+				{
+					title: "Active Diag",
+					questions: [{ id: "q1", type: "confirm", label: "OK", question: "Continue?" }],
+				},
+				undefined,
+				undefined,
+				fakeCtx,
+			);
+			await new Promise((r) => setTimeout(r, 15));
+			assert.ok(mounted);
+			notifications.length = 0;
+			await cmd.handler("status", fakeCtx);
+			assert.ok(notifications[0]!.includes("queue=1/0"));
+
+			// Complete active interview -> queue returns to 0/0
+			mounted.handleInput!("y");
+			await pRun;
+			notifications.length = 0;
+			await cmd.handler("status", fakeCtx);
+			assert.ok(notifications[0]!.includes("queue=0/0"));
+
+			// 4. Error during interview execution is captured and surfaced in lastError=
+			const failingCtx = {
+				...fakeCtx,
+				ui: {
+					...fakeCtx.ui,
+					custom() {
+						return Promise.reject(new Error("synthetic UI mount error"));
+					},
+				},
+			} as unknown as ExtensionContext;
+			await assert.rejects(
+				() =>
+					tool.execute(
+						"tc-err",
+						{ title: "Err", questions: [{ id: "q1", type: "confirm", question: "Fail?" }] },
+						undefined,
+						undefined,
+						failingCtx,
+					),
+				/synthetic UI mount error/,
+			);
+			notifications.length = 0;
+			await cmd.handler("status", fakeCtx);
+			assert.ok(notifications[0]!.includes("lastError=synthetic UI mount error"));
+		} finally {
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

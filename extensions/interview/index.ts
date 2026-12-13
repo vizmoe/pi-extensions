@@ -1,15 +1,17 @@
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
+import { getPiRuntimeVersion, loadHostExtensionSettings } from "../shared/config.ts";
 import { ICONS, iconGap, paintTone, renderSep } from "../shared/icons.ts";
 import {
 	DEFAULT_INTERVIEW_CONFIG,
 	type GlimpseMode,
+	type InterviewCapabilities,
 	type InterviewConfig,
-	loadInterviewConfig,
+	loadInterviewConfigWithSources,
 	probeInterviewCapabilities,
 	type WebMode,
 } from "./config.ts";
-import { InterviewQueue, runInterview } from "./controller.ts";
+import { InterviewQueue, type RunInterviewOptions, runInterview } from "./controller.ts";
 import {
 	extractImageContentsFromOutcome,
 	formatAnswerSummary,
@@ -19,6 +21,9 @@ import {
 	type InterviewOutcome,
 	type InterviewRequest,
 	type InterviewToolParams,
+	MAX_ATTACHMENT_BYTES,
+	MAX_ATTACHMENTS_PER_QUESTION,
+	MAX_TOTAL_ATTACHMENT_BYTES,
 	normalizeInterviewRequest,
 	outcomeToStructuredContent,
 	prepareInterviewArguments,
@@ -196,12 +201,53 @@ function isSessionDisposedOutcome(outcome: InterviewOutcome, signal: AbortSignal
 	return signal.aborted || (outcome.action === "cancel" && outcome.reason === "Interview UI disposed");
 }
 
+function isTrustedProject(ctx: Partial<Pick<ExtensionContext, "isProjectTrusted">>): boolean {
+	return typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() === true : false;
+}
+
 export default function interviewExtension(pi: ExtensionAPI): void {
 	let config: InterviewConfig = { ...DEFAULT_INTERVIEW_CONFIG };
+	let configSources: string[] = [];
+	let lastError: string | undefined;
+	let activeTransport: InterviewCapabilities["recommendedTransport"] | undefined;
+	let activeWebPort: number | undefined;
+	let activeRunToken = 0;
 	const queue = new InterviewQueue();
 	let sessionAbortController = new AbortController();
 	let lastCancelled: SavedCancelledInterview | undefined;
 	const draftsByFingerprint = new Map<string, SavedCancelledInterview>();
+
+	const runTrackedInterview = async (
+		request: InterviewRequest,
+		ctx: Pick<ExtensionContext, "mode" | "hasUI" | "ui">,
+		opts: Omit<RunInterviewOptions, "config" | "queue" | "onCapabilitiesResolved" | "onWebStarted" | "onError">,
+	): Promise<InterviewOutcome> => {
+		const token = ++activeRunToken;
+		try {
+			return await runInterview(request, ctx, {
+				...opts,
+				config,
+				queue,
+				onCapabilitiesResolved: (caps) => {
+					if (activeRunToken === token) activeTransport = caps.recommendedTransport;
+				},
+				onWebStarted: (info) => {
+					if (activeRunToken === token) activeWebPort = info.port;
+				},
+				onError: (errMsg) => {
+					lastError = errMsg;
+				},
+			});
+		} catch (err) {
+			lastError = err instanceof Error ? err.message : String(err);
+			throw err;
+		} finally {
+			if (activeRunToken === token) {
+				activeTransport = undefined;
+				activeWebPort = undefined;
+			}
+		}
+	};
 
 	const saveCancelledDraft = (
 		request: InterviewRequest,
@@ -234,7 +280,10 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 		}
 		sessionAbortController = new AbortController();
 		const cwd = ctx.sessionManager.getCwd() || ctx.cwd;
-		config = loadInterviewConfig(cwd, ctx.isProjectTrusted());
+		const loaded = loadInterviewConfigWithSources(cwd, isTrustedProject(ctx));
+		config = loaded.config;
+		configSources = loaded.sources;
+		lastError = undefined;
 	});
 
 	pi.on("session_shutdown", () => {
@@ -286,12 +335,10 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 			const matchingSaved = draftsByFingerprint.get(requestFingerprint(request));
 			const sessionSignal = sessionAbortController.signal;
 			const runSignal = signal ? AbortSignal.any([signal, sessionSignal]) : sessionSignal;
-			const outcome = await runInterview(request, ctx, {
-				config,
+			const outcome = await runTrackedInterview(request, ctx, {
 				cwd,
-				projectTrusted: ctx.isProjectTrusted(),
+				projectTrusted: isTrustedProject(ctx),
 				signal: runSignal,
-				queue,
 				initialDraft: matchingSaved?.snapshot,
 				onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "tool"),
 				onDraftCleared: (req) => clearSavedDraft(req),
@@ -448,12 +495,10 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				const sessionSignal = sessionAbortController.signal;
-				const outcome = await runInterview(saved.request, ctx, {
-					config,
+				const outcome = await runTrackedInterview(saved.request, ctx, {
 					cwd,
-					projectTrusted: ctx.isProjectTrusted(),
+					projectTrusted: isTrustedProject(ctx),
 					signal: sessionSignal,
-					queue,
 					initialDraft: saved.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, saved.origin),
 					onDraftCleared: (req) => clearSavedDraft(req),
@@ -487,12 +532,10 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 				const demoReq = buildDemoInterviewRequest();
 				const matchingSaved = draftsByFingerprint.get(requestFingerprint(demoReq));
 				const sessionSignal = sessionAbortController.signal;
-				const outcome = await runInterview(demoReq, ctx, {
-					config,
+				const outcome = await runTrackedInterview(demoReq, ctx, {
 					cwd,
-					projectTrusted: ctx.isProjectTrusted(),
+					projectTrusted: isTrustedProject(ctx),
 					signal: sessionSignal,
-					queue,
 					initialDraft: matchingSaved?.snapshot,
 					onDraftSaved: (req, snap, hasContent) => saveCancelledDraft(req, snap, hasContent, "demo"),
 					onDraftCleared: (req) => clearSavedDraft(req),
@@ -517,23 +560,36 @@ export default function interviewExtension(pi: ExtensionAPI): void {
 			}
 
 			const sessionSignal = sessionAbortController.signal;
+			const projectTrusted = isTrustedProject(ctx);
+			const loadedSettings = loadHostExtensionSettings({
+				section: "interview",
+				cwd,
+				projectTrusted,
+				standaloneFile: "pi-interview.json",
+			});
+			configSources = loadedSettings.sources;
 			const caps = await probeInterviewCapabilities({
 				mode: ctx.mode,
 				hasUI: ctx.hasUI,
 				config,
 				cwd,
-				projectTrusted: ctx.isProjectTrusted(),
+				projectTrusted,
 			});
 			if (sessionSignal.aborted) {
 				return;
 			}
+			const totalMiB = Math.round(MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024));
+			const perFileMiB = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+			const sourcesSummary =
+				configSources.length > 0 ? `${configSources.length} (${configSources.join(", ")})` : "0 (defaults)";
+			const activeNote = activeTransport ? ` active=${activeTransport}` : "";
+			const webListeningNote = activeWebPort !== undefined ? ` listening=127.0.0.1:${activeWebPort}` : "";
 			const summary = [
-				`pi-interview (${config.enabled ? "enabled" : "disabled"})`,
-				`mode=${caps.mode} transport=${caps.recommendedTransport}`,
-				`glimpse=${config.glimpse} float=${config.glimpseFloating} noDock=${config.glimpseNoDock} avail=${caps.glimpseAvailable} (${caps.glimpseReason})`,
-				`web=${config.web} port=${config.webPort}`,
-				`resumable=${lastCancelled ? `"${lastCancelled.request.title}"` : "none"}`,
-			].join(" | ");
+				`pi-interview status | pi=${getPiRuntimeVersion()} node=${process.version}`,
+				`config: enabled=${config.enabled} trusted=${projectTrusted} configSources=${sourcesSummary}`,
+				`transport: mode=${caps.mode} transport=${caps.recommendedTransport}${activeNote} glimpse=${config.glimpse} float=${config.glimpseFloating} noDock=${config.glimpseNoDock} avail=${caps.glimpseAvailable} (${caps.glimpseReason}) web=${config.web} port=${config.webPort}${webListeningNote}`,
+				`limits: attachmentBudget=${totalMiB}MiB (${perFileMiB}MiB/file, ${MAX_ATTACHMENTS_PER_QUESTION}/q) queue=${queue.activeCount()}/${queue.pendingCount()} resumable=${lastCancelled ? `"${lastCancelled.request.title}"` : "none"} lastError=${lastError ?? "none"}`,
+			].join("\n");
 			safeNotify(ctx, summary, "info");
 		},
 	});
