@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { loadHostExtensionSettings, resolvePiAgentDir } from "../shared/config.ts";
 import type { BtwConfig, BtwDebateTransport, BtwLayoutMode } from "./types.ts";
+
+export { resolvePiAgentDir };
 
 export const DEFAULT_READONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
 
@@ -20,25 +20,6 @@ export const DEFAULT_BTW_CONFIG: BtwConfig = {
 	debateDefaultModels: [],
 	debateTransport: "auto",
 };
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
-}
-
-function readJsonFile(path: string): Record<string, unknown> | undefined {
-	try {
-		return asRecord(JSON.parse(readFileSync(path, "utf8")));
-	} catch {
-		return undefined;
-	}
-}
-
-export function resolvePiAgentDir(): string {
-	const envDir = process.env.PI_CODING_AGENT_DIR?.trim();
-	return envDir && envDir.length > 0 ? envDir : join(homedir(), ".pi", "agent");
-}
 
 function parseLayout(raw: unknown): BtwLayoutMode | undefined {
 	if (raw === "center" || raw === "full") return raw;
@@ -107,22 +88,22 @@ function applyRawConfig(base: BtwConfig, raw: Record<string, unknown> | undefine
 }
 
 export function loadBtwConfig(cwd: string, projectTrusted: boolean, agentDir = resolvePiAgentDir()): BtwConfig {
+	const loaded = loadHostExtensionSettings({
+		section: "btw",
+		cwd,
+		projectTrusted,
+		agentDir,
+		standaloneFile: "pi-btw.json",
+	});
 	let cfg: BtwConfig = {
 		...DEFAULT_BTW_CONFIG,
 		readonlyTools: [...DEFAULT_BTW_CONFIG.readonlyTools],
 		debateDefaultModels: [...DEFAULT_BTW_CONFIG.debateDefaultModels],
 	};
 
-	const globalSettings = readJsonFile(join(agentDir, "settings.json"));
-	cfg = applyRawConfig(cfg, asRecord(globalSettings?.btw));
-
-	const globalBtwFile = readJsonFile(join(agentDir, "pi-btw.json"));
-	cfg = applyRawConfig(cfg, globalBtwFile);
-
-	if (projectTrusted && cwd) {
-		const projectSettings = readJsonFile(join(cwd, ".pi", "settings.json"));
-		cfg = applyRawConfig(cfg, asRecord(projectSettings?.btw));
-	}
+	cfg = applyRawConfig(cfg, loaded.globalSection);
+	cfg = applyRawConfig(cfg, loaded.standalone);
+	cfg = applyRawConfig(cfg, loaded.projectSection);
 
 	const envRetention = process.env.PI_CACHE_RETENTION?.trim().toLowerCase();
 	if (envRetention === "long") {

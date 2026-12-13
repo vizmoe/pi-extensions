@@ -1,6 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { loadHostExtensionSettings, resolvePiAgentDir } from "../shared/config.ts";
 import type { LayoutMode, QuotaDisplayMode, StatuslineConfig } from "./types.ts";
 
 export const DEFAULT_CONFIG: StatuslineConfig = {
@@ -168,22 +166,20 @@ export function parseStatuslineConfig(globalRoot: unknown, projectRoot?: unknown
 	};
 }
 
-function readJsonSafe(filePath: string): unknown {
-	try {
-		if (!existsSync(filePath)) return undefined;
-		return JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-	} catch {
-		return undefined;
-	}
-}
-
 export function getPiAgentDir(): string {
-	const override = process.env.PI_CODING_AGENT_DIR?.trim();
-	return override && override.length > 0 ? override : join(homedir(), ".pi", "agent");
+	return resolvePiAgentDir();
 }
 
-export function loadStatuslineConfig(cwd: string, projectTrusted: boolean): StatuslineConfig {
-	const globalSettings = readJsonSafe(join(getPiAgentDir(), "settings.json"));
-	const projectSettings = projectTrusted ? readJsonSafe(join(cwd, ".pi", "settings.json")) : undefined;
-	return parseStatuslineConfig(globalSettings, projectSettings);
+export function loadStatuslineConfig(
+	cwd: string,
+	projectTrusted: boolean,
+	agentDir = resolvePiAgentDir(),
+): StatuslineConfig {
+	const loaded = loadHostExtensionSettings({
+		section: "statusline",
+		cwd,
+		projectTrusted,
+		agentDir,
+	});
+	return parseStatuslineConfig(loaded.globalSettings, loaded.projectSettings);
 }

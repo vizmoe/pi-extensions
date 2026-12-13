@@ -1,7 +1,7 @@
 {
   "name": "pi-extensions",
   "version": "0.1.0",
-  "description": "Zero-subprocess extensions for Pi coding agent (v1.9+): minimalist statusline with Magpie & hybrid built-in quotas, prefix-sharing pi-btw modal workspace, and terminal-first pi-interview structured elicitation.",
+  "description": "Zero-subprocess extensions for Pi coding agent: minimalist statusline with Magpie & hybrid built-in quotas, prefix-sharing pi-btw modal workspace, and terminal-first pi-interview structured elicitation.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -54,9 +54,9 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@earendil-works/pi-ai": "1.9.0",
-    "@earendil-works/pi-coding-agent": "1.9.0",
-    "@earendil-works/pi-tui": "1.9.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-tui": "^1.10.0",
     "@types/node": "^22.19.0",
     "typescript": "^5.9.3"
   },
