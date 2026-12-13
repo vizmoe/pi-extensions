@@ -418,6 +418,15 @@ class TerminalScreen:
 # ---------------------------------------------------------------------------
 
 
+def _has_custom_statusline(screen: TerminalScreen) -> bool:
+    """Return True once Pi has entered TUI raw mode and mounted the custom statusline footer."""
+    r0, r1 = find_footer_bounds(screen)
+    for r in range(r0, r1):
+        if "\uf2db" in screen.row_text(r):
+            return True
+    return False
+
+
 def run_pi_pty(
     repo_root: str,
     cwd: str,
@@ -450,31 +459,49 @@ def run_pi_pty(
         os.execvpe("pi", args, env)
 
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    raw_chunks: list[bytes] = []
+    screen = TerminalScreen(cols, rows)
 
     def drain_for(duration: float) -> None:
         end = time.time() + duration
+        buf = bytearray()
         while time.time() < end:
             r, _, _ = select.select(
-                [fd], [], [], min(0.12, max(0.01, end - time.time()))
+                [fd], [], [], min(0.08, max(0.01, end - time.time()))
             )
             if r:
                 try:
                     chunk = os.read(fd, 65536)
                     if not chunk:
                         break
-                    raw_chunks.append(chunk)
+                    buf.extend(chunk)
                 except OSError:
                     break
+        if buf:
+            screen.feed(buf.decode("utf-8", errors="replace"))
 
-    drain_for(settle_sec)
+    def drain_until_ready(min_wait: float, max_wait: float) -> None:
+        start = time.time()
+        mounted_at: float | None = None
+        while True:
+            drain_for(0.15)
+            now = time.time()
+            if mounted_at is None and _has_custom_statusline(screen):
+                mounted_at = now
+            elapsed = now - start
+            if (
+                mounted_at is not None
+                and elapsed >= min_wait
+                and (now - mounted_at) >= 0.55
+            ):
+                return
+            if elapsed >= max_wait:
+                return
+
+    drain_until_ready(settle_sec, max(settle_sec + 5.5, 8.5))
     if commands:
         for wait_after, cmd in commands:
             os.write(fd, cmd.encode("utf-8"))
             drain_for(wait_after)
-
-    screen = TerminalScreen(cols, rows)
-    screen.feed(b"".join(raw_chunks).decode("utf-8", errors="replace"))
 
     try:
         os.write(fd, b"\x03\x03")
@@ -575,7 +602,25 @@ def run_pi_pty_session(
             os.write(fd, data.encode("utf-8"))
         drain_for(wait_sec)
 
-    drain_for(settle_sec)
+    def drain_until_ready(min_wait: float, max_wait: float) -> None:
+        start = time.time()
+        mounted_at: float | None = None
+        while True:
+            drain_for(0.15)
+            now = time.time()
+            if mounted_at is None and _has_custom_statusline(screen):
+                mounted_at = now
+            elapsed = now - start
+            if (
+                mounted_at is not None
+                and elapsed >= min_wait
+                and (now - mounted_at) >= 0.55
+            ):
+                return
+            if elapsed >= max_wait:
+                return
+
+    drain_until_ready(settle_sec, max(settle_sec + 5.5, 8.5))
     if driver is not None:
         driver(screen, send_and_drain)
 

@@ -1,8 +1,15 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	asConfigRecord,
+	getHostConfigDirName,
+	loadHostExtensionSettings,
+	resolvePiAgentDir,
+} from "../shared/config.ts";
+
+export { resolvePiAgentDir };
 
 export type InterviewHostMode = ExtensionContext["mode"];
 export type GlimpseMode = "on-demand" | "auto" | "off";
@@ -93,25 +100,6 @@ export interface InterviewCapabilities {
 	recommendedTransport: "tui+glimpse" | "tui+web" | "tui" | "rpc" | "noninteractive";
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
-}
-
-function readJsonFile(path: string): Record<string, unknown> | undefined {
-	try {
-		return asRecord(JSON.parse(readFileSync(path, "utf8")));
-	} catch {
-		return undefined;
-	}
-}
-
-export function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
-	const envDir = env.PI_CODING_AGENT_DIR?.trim();
-	return envDir && envDir.length > 0 ? envDir : join(homedir(), ".pi", "agent");
-}
-
 function parseGlimpseMode(raw: unknown): GlimpseMode | undefined {
 	if (typeof raw !== "string") return undefined;
 	const lower = raw.trim().toLowerCase();
@@ -168,7 +156,7 @@ function applyRawConfig(base: InterviewConfig, raw: Record<string, unknown> | un
 	if (typeof raw.preselectRecommended === "boolean") next.preselectRecommended = raw.preselectRecommended;
 	const noninteractivePolicy = parseNoninteractivePolicy(raw.noninteractivePolicy);
 	if (noninteractivePolicy) next.noninteractivePolicy = noninteractivePolicy;
-	const preseeded = asRecord(raw.preseededAnswers);
+	const preseeded = asConfigRecord(raw.preseededAnswers);
 	if (preseeded) next.preseededAnswers = { ...preseeded };
 	if (typeof raw.emitBell === "boolean") next.emitBell = raw.emitBell;
 
@@ -181,18 +169,19 @@ export function loadInterviewConfig(
 	agentDir = resolvePiAgentDir(),
 	env: NodeJS.ProcessEnv = process.env,
 ): InterviewConfig {
+	const loaded = loadHostExtensionSettings({
+		section: "interview",
+		cwd,
+		projectTrusted,
+		agentDir,
+		standaloneFile: "pi-interview.json",
+		env,
+	});
 	let cfg: InterviewConfig = { ...DEFAULT_INTERVIEW_CONFIG };
 
-	const globalSettings = readJsonFile(join(agentDir, "settings.json"));
-	cfg = applyRawConfig(cfg, asRecord(globalSettings?.interview));
-
-	const globalInterviewFile = readJsonFile(join(agentDir, "pi-interview.json"));
-	cfg = applyRawConfig(cfg, globalInterviewFile);
-
-	if (projectTrusted && cwd) {
-		const projectSettings = readJsonFile(join(cwd, ".pi", "settings.json"));
-		cfg = applyRawConfig(cfg, asRecord(projectSettings?.interview));
-	}
+	cfg = applyRawConfig(cfg, loaded.globalSection);
+	cfg = applyRawConfig(cfg, loaded.standalone);
+	cfg = applyRawConfig(cfg, loaded.projectSection);
 
 	const envGlimpse = parseGlimpseMode(env.PI_INTERVIEW_GLIMPSE);
 	if (envGlimpse) cfg.glimpse = envGlimpse;
@@ -208,7 +197,7 @@ export function loadInterviewConfig(
 
 	if (env.PI_INTERVIEW_PRESEED?.trim()) {
 		try {
-			const parsed = asRecord(JSON.parse(env.PI_INTERVIEW_PRESEED));
+			const parsed = asConfigRecord(JSON.parse(env.PI_INTERVIEW_PRESEED));
 			if (parsed) cfg.preseededAnswers = parsed;
 		} catch {
 			// Ignore malformed env preseed JSON cleanly
@@ -248,7 +237,7 @@ function resolveGlimpseCandidatesWithRoots(
 	if (projectTrusted === true && cwd) {
 		candidates.push(
 			{
-				filePath: join(cwd, ".pi", "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
+				filePath: join(cwd, getHostConfigDirName(), "npm", "node_modules", "glimpseui", "src", "glimpse.mjs"),
 				trustedRoot: cwd,
 			},
 			{

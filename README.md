@@ -1,6 +1,6 @@
 # pi-extensions
 
-Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (`@earendil-works/pi-coding-agent` v1.9+, Node `>=22.19.0`).
+Zero-subprocess extensions for [Pi coding agent](https://pi.dev) (always targeting the latest `@earendil-works/pi-coding-agent`, Node `>=22.19.0`).
 
 | Extension | Entrypoint | Interface | Summary |
 | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ A minimalist, zero-subprocess multi-line footer designed for high-density live o
 - **Model, Rainbow Shimmer & Fast Mode**: Active model name rendered with a live Pi Radius-style smoothstep sRGB rainbow shimmer (`20 fps`, auto-paused on focus loss), smart `provider/model` disambiguation, Pi native `thinking*` badges across all 7 levels (`off` -> `max`), and a Fast Mode toggle/indicator for supported OpenAI Responses / Codex / Magpie models.
 - **Context Window**: Dynamic severity coloring (`<60%` / `60-79%` / `>=80%`), optional micro progress bar, percentage, `used/window` token readout, branch compaction cycle count (`c2`, shown when `>=1`), and O(1) live streaming context overlays during generation.
 - **Hybrid Quota Telemetry & Reset Countdowns**:
-  - **Built-in Pi 1.9.0 providers (45 capability entries)**: Covers all 44 built-in hosted providers (including `google-ai-ultra`) plus the local `llama.cpp` router, combining in-process active polling (including GitHub Copilot Enterprise and regional OpenRouter URLs) with zero-overhead passive in-band capture (`after_provider_response` IETF `RateLimit`/`RateLimit-Policy`, `anthropic-ratelimit-*`, `x-codex-*`, `x-ratelimit-*`, and 429 reset/spend-cap windows).
+  - **Built-in Pi providers**: Covers every built-in hosted provider shipped with Pi plus the local `llama.cpp` router, combining in-process active polling (including GitHub Copilot Enterprise and regional OpenRouter URLs) with zero-overhead passive in-band capture (`after_provider_response` IETF `RateLimit`/`RateLimit-Policy`, `anthropic-ratelimit-*`, `x-codex-*`, `x-ratelimit-*`, and 429 reset/spend-cap windows).
   - **Optional Magpie local gateway**: Reads live quotas from `GET /v1/magpie/quotas` with automatic `~/.config/magpie/quotas.json` + `served.json` fallback, `fs.watch` updates, multi-pool filtering, and `group/*` last-served routing attribution.
   - **Cross-process coherence**: Partition-keyed atomic cache with transactional lock files, monotonic reset-epoch guards, token-owned singleflight fetch leases, status-aware negative caching, per-partition half-open circuit breakers, focus-in `stale-while-revalidate`, and auto-ticking reset countdowns.
 - **Execution Supervision, Telemetry & Spend (Auto-Collapsing Row 2)**:
@@ -233,7 +233,7 @@ npm run secrets:scan             # Gitleaks working-tree and git-history secret 
 
 ### Visual Regression Suite (macOS)
 
-Runs real Pi 1.9.0 PTY captures across scenarios `S01`-`S17` (`S01`-`S13` for `statusline`, `S14`-`S17` for `pi-btw`), rendered at 2x Retina via macOS CoreText with automated cell-grid audits (zero overflow, zero bold SGR, wide-icon spacing, zero `U+2026` ellipsis) and pixel-diff reports:
+Runs real Pi PTY captures across scenarios `S01`-`S17` (`S01`-`S13` for `statusline`, `S14`-`S17` for `pi-btw`), rendered at 2x Retina via macOS CoreText with automated cell-grid audits (zero overflow, zero bold SGR, wide-icon spacing, zero `U+2026` ellipsis) and pixel-diff reports:
 
 ```bash
 npm run verify:visual            # Run affected scenarios based on git diff
